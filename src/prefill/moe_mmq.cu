@@ -3,6 +3,7 @@
 // few host symbols of ggml-cuda.cu it references.
 #include "strata/prefill/moe_mmq.hpp"
 #if defined(__HIPCC__)
+#include "tile_rows.hpp"
 #include "strata/prefill/moe_q4.hpp"   // Q4_0 / Q4_1 experts: Strata's own RDNA2 kernel, reached through this contract
 #endif
 
@@ -337,10 +338,11 @@ __device__ __forceinline__ int iq_grid_sign(unsigned grid, unsigned signs) {
 }
 
 // IQ2_S uses the exact signed grid bytes and 16-value scales of MMQ's loader.
-// Decode 128 weights per thread, then reuse them across 16 token rows. The
+// Decode 128 weights per thread, then reuse them across TJ token rows. The
 // activation address is uniform across the workgroup, allowing scalar loads.
-__global__ void __launch_bounds__(256) iq2s_sload_kernel(ArgsQ51 a) {
-    constexpr int TJ = 16, NT = 256, CW = sizeof(block_q8_1_mmq) / sizeof(int);
+template<int TJ, int NT>
+__global__ void __launch_bounds__(NT) iq2s_sload_kernel(ArgsQ51 a) {
+    constexpr int CW = sizeof(block_q8_1_mmq) / sizeof(int);
     const int e = blockIdx.z;
     const int j0 = a.bounds[e] + (int) blockIdx.y * TJ;
     const int nj = min(TJ, a.bounds[e + 1] - j0);
@@ -392,14 +394,14 @@ __global__ void __launch_bounds__(256) iq2s_sload_kernel(ArgsQ51 a) {
 
 // IQ3 uses one weight scale per 32 values. Keep MMQ's integer dots and
 // floating expression, with the same positive-grid packed sign operation.
-template<bool XXS>
-__global__ void __launch_bounds__(256) iq3_sload_kernel(ArgsQ51 a) {
-    constexpr int TJ = 16, CW = sizeof(block_q8_1_mmq) / sizeof(int);
+template<bool XXS, int TJ, int NT>
+__global__ void __launch_bounds__(NT) iq3_sload_kernel(ArgsQ51 a) {
+    constexpr int CW = sizeof(block_q8_1_mmq) / sizeof(int);
     const int e = blockIdx.z;
     const int j0 = a.bounds[e] + (int) blockIdx.y * TJ;
     const int nj = min(TJ, a.bounds[e+1] - j0);
     if (nj <= 0) return;
-    const int i = (int) blockIdx.x*256 + threadIdx.x;
+    const int i = (int) blockIdx.x*NT + threadIdx.x;
     using Block = std::conditional_t<XXS, block_iq3_xxs, block_iq3_s>;
     const Block* wr = (const Block*) a.w[e] + (size_t) (i < a.w_rows ? i : 0)*(a.w_cols/QK_K);
     float acc[TJ] = {};
@@ -455,6 +457,72 @@ __global__ void __launch_bounds__(256) iq3_sload_kernel(ArgsQ51 a) {
         if (i < a.w_rows && jj < nj) a.dst[(int64_t) a.ids[j0+jj]*a.ld_dst+i] = acc[jj];
 }
 
+// Q2_0 uses two 64-value blocks per step. MMQ expands each crumb to
+// {-1, 0, 1, 2}; keep its 32-value dot and increasing-K FP32 sum order.
+template<int TJ, int NT>
+__global__ void __launch_bounds__(NT) q20_sload_kernel(ArgsQ51 a) {
+    constexpr int CW = sizeof(block_q8_1_mmq) / sizeof(int);
+    const int e = blockIdx.z;
+    const int j0 = a.bounds[e] + (int) blockIdx.y * TJ;
+    const int nj = min(TJ, a.bounds[e+1] - j0);
+    if (nj <= 0) return;
+    const int i = (int) blockIdx.x*NT + threadIdx.x;
+    const block_q2_0* wr = (const block_q2_0*) a.w[e] + (size_t) (i < a.w_rows ? i : 0)*(a.w_cols/QK2_0);
+    float acc[TJ] = {};
+    for (int c = 0; c < a.w_cols/128; ++c) {
+        int w[32];
+        float d[4];
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            const block_q2_0* bx = wr+2*c+b/2;
+            d[b] = bx->d;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const unsigned q = bx->qs[(b%2)*8+k];
+                const unsigned indices = (q & 3) | ((q & 12)<<6) | ((q & 48)<<12) | ((q & 192)<<18);
+                w[8*b+k] = __builtin_amdgcn_perm(0x020100ff, 0x020100ff, indices);
+            }
+        }
+        const int* aj = a.y+((size_t) c*a.ncols_y+j0)*CW;
+#pragma unroll
+        for (int jj = 0; jj < TJ; ++jj, aj += CW) {
+            if (jj < nj) {
+#pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    int u[8];
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) u[k] = aj[4+8*b+k];
+                    float dy;
+                    __builtin_memcpy(&dy, aj+b, 4);
+                    acc[jj] += vec_dot_q8_0_q8_1_impl<float,8>(w+8*b, u, d[b], dy);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int jj = 0; jj < TJ; ++jj)
+        if (i < a.w_rows && jj < nj) a.dst[(int64_t) a.ids[j0+jj]*a.ld_dst+i] = acc[jj];
+}
+
+bool q20_tile_fits(const Product& p) {
+    return p.type == GGML_TYPE_Q2_0 && p.w_cols == 640 &&
+        p.n <= kGatherGroupMax && p.ids && !p.each && !p.tab &&
+        ((uintptr_t) p.xq & 3) == 0 && q4::gfx103x() && prompt_tile_rows_on();
+}
+
+void q20_tile_run(const Product& p, cudaStream_t s) {
+    ArgsQ51 a{};
+    for (int e = 0; e < p.n; ++e) a.w[e] = (const char*) p.w + e*p.expert_bytes;
+    a.y = (const int*) p.xq; a.bounds = p.bounds; a.ids = p.ids;
+    a.dst = p.dst; a.ld_dst = p.ld_dst; a.ncols_y = p.total_rows;
+    a.w_rows = (int) p.w_rows; a.w_cols = (int) p.w_cols;
+    // V620, 16 experts x 40 rows: 24 token rows and 64 weight rows per
+    // workgroup measured faster than a single 40-row tile.
+    const dim3 g((p.w_rows+63)/64, (p.max_rows+23)/24, p.n);
+    q20_sload_kernel<24, 64><<<g, 64, 0, s>>>(a);
+    ck(cudaGetLastError(), "product (q2_0 tile)");
+}
+
 bool iq_tile_fits(const Product& p) {
     static const bool on = [] { const char* v = std::getenv("STRATA_PF_IQ2S"); return v && v[0] == '1'; }();
     static const bool iq3 = [] { const char* v = std::getenv("STRATA_PF_IQ3"); return v && v[0] == '1'; }();
@@ -472,11 +540,19 @@ bool iq_tile_fits(const Product& p) {
     return true;
 }
 
+template<int TYPE, int TJ, int NT>
+void iq_tile_launch(const Product& p, const ArgsQ51& a, cudaStream_t s) {
+    const dim3 g((p.w_rows+NT-1)/NT, (p.max_rows+TJ-1)/TJ, p.n);
+    if constexpr (TYPE == GGML_TYPE_IQ2_S) iq2s_sload_kernel<TJ, NT><<<g, NT, 0, s>>>(a);
+    else iq3_sload_kernel<TYPE == GGML_TYPE_IQ3_XXS, TJ, NT><<<g, NT, 0, s>>>(a);
+}
+
 void iq_tile_run(const Product& p, cudaStream_t s) {
     static const bool said = [] {
         const char* iq2 = std::getenv("STRATA_PF_IQ2S");
         const char* iq3 = std::getenv("STRATA_PF_IQ3");
-        std::fprintf(stderr, "strata: prompt kernels: IQ experts on 256 x 16 tiles (STRATA_PF_IQ2S=%s, STRATA_PF_IQ3=%s)\n",
+        std::fprintf(stderr, "strata: prompt kernels: IQ experts on %s tiles (STRATA_PF_IQ2S=%s, STRATA_PF_IQ3=%s)\n",
+                     prompt_tile_rows_on() ? "IQ2_S 256 x 14 / IQ3 128 x 14" : "256 x 16",
                      iq2 ? iq2 : "0", iq3 ? iq3 : "0");
         return true;
     }();
@@ -486,10 +562,17 @@ void iq_tile_run(const Product& p, cudaStream_t s) {
     a.y = (const int*) p.xq; a.bounds = p.bounds; a.ids = p.ids;
     a.dst = p.dst; a.ld_dst = p.ld_dst; a.ncols_y = p.total_rows;
     a.w_rows = (int) p.w_rows; a.w_cols = (int) p.w_cols;
-    const dim3 g((p.w_rows+255)/256, (p.max_rows+15)/16, p.n);
-    if (p.type == GGML_TYPE_IQ2_S) iq2s_sload_kernel<<<g, 256, 0, s>>>(a);
-    else if (p.type == GGML_TYPE_IQ3_XXS) iq3_sload_kernel<true><<<g, 256, 0, s>>>(a);
-    else iq3_sload_kernel<false><<<g, 256, 0, s>>>(a);
+    if (prompt_tile_rows_on()) {
+        // At 40 rows, three 14-row tiles split the work as 14/14/12,
+        // instead of 16/16/8. Keep the arithmetic of each output unchanged.
+        if (p.type == GGML_TYPE_IQ2_S) iq_tile_launch<GGML_TYPE_IQ2_S, 14, 256>(p, a, s);
+        else if (p.type == GGML_TYPE_IQ3_XXS) iq_tile_launch<GGML_TYPE_IQ3_XXS, 14, 128>(p, a, s);
+        else iq_tile_launch<GGML_TYPE_IQ3_S, 14, 128>(p, a, s);
+    } else {
+        if (p.type == GGML_TYPE_IQ2_S) iq_tile_launch<GGML_TYPE_IQ2_S, 16, 256>(p, a, s);
+        else if (p.type == GGML_TYPE_IQ3_XXS) iq_tile_launch<GGML_TYPE_IQ3_XXS, 16, 256>(p, a, s);
+        else iq_tile_launch<GGML_TYPE_IQ3_S, 16, 256>(p, a, s);
+    }
     ck(cudaGetLastError(), "product (iq tile)");
 }
 
@@ -804,6 +887,10 @@ void Context::run(const Product& p, void* stream) {
 #if defined(__HIPCC__)
     if (q4::nl_fits(p.type, p.w_cols)) {   // STRATA_PF_NL=1: IQ4_NL on Strata's tiles, MMQ's activations and bits
         q4::nl_run(p, stream);
+        return;
+    }
+    if (q20_tile_fits(p)) {
+        q20_tile_run(p, (cudaStream_t) stream);
         return;
     }
     if (iq_tile_fits(p)) {

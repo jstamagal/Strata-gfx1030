@@ -22,6 +22,7 @@
 //   - 8 float accumulators a thread, no shared-memory writes in the hot loop, no atomics, one store per output.
 // LDS is 5.1 KB a workgroup, so the tile does not bound how many workgroups a CU keeps resident.
 #include "strata/prefill/moe_q4.hpp"
+#include "tile_rows.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 
 #include <cuda_fp16.h>
@@ -506,8 +507,8 @@ struct ArgsN {
     int w_rows, w_cols, split;
 };
 
-template <int TJ>
-__global__ void __launch_bounds__(WI) nl_sload_kernel(ArgsN a) {
+template <int TJ, int NT = WI>
+__global__ void __launch_bounds__(NT) nl_sload_kernel(ArgsN a) {
     constexpr int BLOCK_BYTES = 18;
     const int t = threadIdx.x;
     const int e = blockIdx.z;
@@ -515,7 +516,7 @@ __global__ void __launch_bounds__(WI) nl_sload_kernel(ArgsN a) {
     const int j0 = r0 + (int) blockIdx.y * TJ;
     if (j0 >= r1) return;
     const int nj = min(TJ, r1 - j0);
-    const int i = (int) blockIdx.x * WI + t;
+    const int i = (int) blockIdx.x * NT + t;
     const int chunks = a.w_cols / CHUNK;
     const size_t w_row = (size_t) (a.w_cols / 32) * BLOCK_BYTES;
     const int ii = i < a.w_rows ? i : 0;
@@ -618,8 +619,8 @@ void nl_run(const mmq::Product& p, void* stream) {
     static bool said = false;
     if (!said) {
         said = true;
-        std::fprintf(stderr, "strata: prompt kernels: IQ4_NL experts on the 256-row tiles (STRATA_PF_NL=1: MMQ's output "
-                             "bits)\n");
+        std::fprintf(stderr, "strata: prompt kernels: IQ4_NL experts on the %s tiles (STRATA_PF_NL=1: MMQ's output "
+                             "bits)\n", prompt_tile_rows_on() ? "128 x 16" : "256-row");
     }
     ArgsN a{};
     for (int e = 0; e < p.n; ++e) {
@@ -639,11 +640,16 @@ void nl_run(const mmq::Product& p, void* stream) {
     // 32 token rows a tile.  48 and 64 (an expert's weights decoded once for more rows) were measured on a V620 and
     // lose: 16 experts x 40 rows of down take 0.095 ms at 32, 0.145 at 48, 0.147 at 64 (the accumulators and the
     // decoded weights no longer fit the registers).  set_nl_tile keeps them for a test.
-    const int tj = g_nl_tj > 0 ? g_nl_tj : 32;
-    const dim3 g((unsigned) ((p.w_rows + WI - 1) / WI), (unsigned) ((p.max_rows + tj - 1) / tj), (unsigned) p.n);
-    if (tj == 64) nl_sload_kernel<64><<<g, WI, 0, s>>>(a);
-    else if (tj == 48) nl_sload_kernel<48><<<g, WI, 0, s>>>(a);
-    else nl_sload_kernel<32><<<g, WI, 0, s>>>(a);
+    if (g_nl_tj == 0 && prompt_tile_rows_on()) {
+        const dim3 g((p.w_rows+127)/128, (p.max_rows+15)/16, p.n);
+        nl_sload_kernel<16, 128><<<g, 128, 0, s>>>(a);
+    } else {
+        const int tj = g_nl_tj > 0 ? g_nl_tj : 32;
+        const dim3 g((p.w_rows+WI-1)/WI, (p.max_rows+tj-1)/tj, p.n);
+        if (tj == 64) nl_sload_kernel<64><<<g, WI, 0, s>>>(a);
+        else if (tj == 48) nl_sload_kernel<48><<<g, WI, 0, s>>>(a);
+        else nl_sload_kernel<32><<<g, WI, 0, s>>>(a);
+    }
     ck(cudaGetLastError(), "product (iq4_nl)");
 }
 

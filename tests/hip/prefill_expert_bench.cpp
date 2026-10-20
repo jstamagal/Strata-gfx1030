@@ -9,7 +9,8 @@
 // --write-reference PREFIX saves every output; --check-reference PREFIX compares every output against it.
 // Run with STRATA_PF_IQ2S=0 STRATA_PF_IQ3=0, then both =1 with otherwise identical arguments.
 // STRATA_PF_DIRECT=1 exercises separate expert blobs too. IQ down tests use 768 columns: 640 is not block-aligned.
-// Product timings are best of five after one warmup. --rows 40 models the usual two-card 2K chunk.
+// --bitwise requires exact reference equality; --tile-edges adds row-tile boundary cases.
+// Product timings (host and HIP events) are best of five after one warmup. --rows 40 models the usual two-card 2K chunk.
 #include "strata/prefill/moe_mmq.hpp"
 #include "strata/prefill/moe_q4.hpp"
 #include "ggml.h"
@@ -31,6 +32,7 @@
 namespace {
 std::string reference_prefix;
 bool write_reference = false;
+bool require_bitwise = false;
 int reference_case = 0;
 using namespace strata::prefill;
 
@@ -75,7 +77,7 @@ struct Case {
     std::vector<int> counts;
 };
 
-struct Result { double rel = 0, ms_q = 0, ms_p = 0; uint64_t hash = 0; bool finite = true; };
+struct Result { double rel = 0, ms_q = 0, ms_p = 0, ms_gpu = 0; uint64_t hash = 0; bool finite = true; };
 
 uint64_t fnv(const void* p, size_t n) {
     uint64_t h = 1469598103934665603ull;
@@ -147,17 +149,27 @@ Result run_case(const Case& c, bool check, unsigned seed, int reps, bool each = 
         p.w = nullptr;
     }
     Result r;
-    r.ms_q = r.ms_p = 1e30;
+    r.ms_q = r.ms_p = r.ms_gpu = 1e30;
+    struct Events {
+        hipEvent_t start{}, stop{};
+        Events() { ok(hipEventCreate(&start), "event start"); ok(hipEventCreate(&stop), "event stop"); }
+        ~Events() { hipEventDestroy(start); hipEventDestroy(stop); }
+    } events;
     for (int rep = 0; rep < reps; ++rep) {
         ok(hipDeviceSynchronize(), "sync");
         const auto t0 = std::chrono::steady_clock::now();
         mmq::quantize((const float*) dx.p, nullptr, dq.p, c.type, c.cols, c.cols, total, nullptr);
         ok(hipDeviceSynchronize(), "sync");
         const auto t1 = std::chrono::steady_clock::now();
+        ok(hipEventRecord(events.start), "record start");
         ctx.run(p, nullptr);
-        ok(hipDeviceSynchronize(), "sync");
+        ok(hipEventRecord(events.stop), "record stop");
+        ok(hipEventSynchronize(events.stop), "event sync");
+        float gpu_ms = 0;
+        ok(hipEventElapsedTime(&gpu_ms, events.start, events.stop), "event elapsed");
         const auto t2 = std::chrono::steady_clock::now();
         if (rep || reps == 1) {
+            r.ms_gpu = std::min(r.ms_gpu, (double) gpu_ms);
             r.ms_q = std::min(r.ms_q, std::chrono::duration<double, std::milli>(t1 - t0).count());
             r.ms_p = std::min(r.ms_p, std::chrono::duration<double, std::milli>(t2 - t1).count());
         }
@@ -190,6 +202,7 @@ Result run_case(const Case& c, bool check, unsigned seed, int reps, bool each = 
             }
             std::printf("MMQ parity %zu outputs: %zu different bits, rel L2 %.3e, max abs %.3e\n",
                         y.size(), different, std::sqrt(err2/std::max(ref2, 1e-30)), max_abs);
+            if (require_bitwise && different) throw std::runtime_error("bitwise parity failed");
         }
     }
     r.hash = fnv(y.data(), y.size() * 4);
@@ -228,7 +241,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "skip: no HIP device\n");
             return 77;
         }
-        bool only_time = false;
+        bool only_time = false, tile_edges = false;
         std::vector<ggml_type> types = {GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ2_S,
                                         GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_NL, GGML_TYPE_Q2_0,
                                         GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0};
@@ -236,7 +249,9 @@ int main(int argc, char** argv) {
         // pipeline routes 40 to an expert, where a kernel's per-expert weight decode weighs 8 times more)
         int uni_rows = 320;
         for (int i = 1; i < argc; ++i) {
-            if (std::strcmp(argv[i], "--time-only") == 0) only_time = true;
+            if (std::strcmp(argv[i], "--bitwise") == 0) require_bitwise = true;
+            else if (std::strcmp(argv[i], "--tile-edges") == 0) tile_edges = true;
+            else if (std::strcmp(argv[i], "--time-only") == 0) only_time = true;
             else if (std::strcmp(argv[i], "--write-reference") == 0 && i + 1 < argc) {
                 write_reference = true; reference_prefix = argv[++i];
             } else if (std::strcmp(argv[i], "--check-reference") == 0 && i + 1 < argc) reference_prefix = argv[++i];
@@ -250,6 +265,22 @@ int main(int argc, char** argv) {
         bool all = true;
         for (ggml_type t : types) {
             const bool iq_tile = t == GGML_TYPE_IQ2_S || t == GGML_TYPE_IQ3_XXS || t == GGML_TYPE_IQ3_S;
+            if (tile_edges && !only_time) {
+                const std::vector<int> counts = {0, 1, 7, 8, 9, 13, 14, 15, 16, 17, 23, 24, 25, 27, 28, 29,
+                    31, 32, 33, 39, 40, 41, 42, 43, 47, 48, 49, 55, 56, 57, 63, 64, 65, 79, 80, 81};
+                // Native tile argument tables hold at most 16 experts.
+                for (size_t start = 0; start < counts.size(); start += mmq::kGatherGroupMax) {
+                    const size_t end = std::min(counts.size(), start + mmq::kGatherGroupMax);
+                    const std::vector<int> group(counts.begin()+start, counts.begin()+end);
+                    const Result edge = run_case({t, 259,
+                        (t == GGML_TYPE_IQ4_NL || t == GGML_TYPE_Q2_0) ? 640 : 256, group}, true, 103+start, 1);
+                    const bool pass = edge.finite && edge.rel < 0.03;
+                    all &= pass;
+                    std::printf("%s %s tile boundaries group %zu: rel L2 %.3e, hash %016llx\n",
+                                pass ? "PASS" : "FAIL", ggml_type_name(t), start/mmq::kGatherGroupMax,
+                                edge.rel, (unsigned long long) edge.hash);
+                }
+            }
             if (iq_tile && !only_time) {
                 const Result edge = run_case({t, 259, 256, {0, 1, 15, 16, 17, 31, 32, 33, 40, 63, 64, 65}}, true, 101, 1);
                 const bool pass = edge.finite && edge.rel < 0.03;
@@ -290,6 +321,10 @@ int main(int argc, char** argv) {
                                 16.0 * (double) uni_rows * (double) w_rows * (double) cols / ue.ms_p / 1e6);
                 }
                 const Result u = run_case({t, w_rows, cols, std::vector<int>(16, uni_rows)}, false, 7, 6);
+                std::printf("hash %-8s %-7s uniform %016llx\n", ggml_type_name(t), shape_name(w_rows),
+                            (unsigned long long) u.hash);
+                std::printf("gpu  %-8s %-7s 16 x %d rows: %.6f ms\n", ggml_type_name(t), shape_name(w_rows),
+                            uni_rows, u.ms_gpu);
                 const Result s = run_case({t, w_rows, cols, skew}, false, 7, 6);
                 const double mac_u = 16.0 * (double) uni_rows * (double) w_rows * (double) cols;
                 double rows_s = 0;
