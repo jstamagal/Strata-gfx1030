@@ -53,8 +53,11 @@ class Routes:
         for e in range(NE):
             sel = order[bounds[e]: bounds[e + 1]]
             self.by_e[e] = (sel // K, w.reshape(-1)[sel].astype(np.float32))
-        xd = self.x.astype(np.float64)
-        self.glob = (xd.T @ xd) / max(len(self.x), 1)   # every step's input, unweighted, per sample
+        g = np.zeros((H, H), np.float64)
+        for i in range(0, len(self.x), 4096):   # every step's input, unweighted, per sample (chunked: no float64 copy)
+            c = self.x[i: i + 4096]
+            g += (c.T @ c).astype(np.float64)
+        self.glob = g / max(len(self.x), 1)
 
     def of(self, e: int):
         rows, w = self.by_e[e]
