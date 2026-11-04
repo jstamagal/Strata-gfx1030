@@ -50,7 +50,7 @@ echo "mtpq_ab1 start $(date +%H:%M)"
 for a in "${ARMS[@]}"; do run "mtpq1_${a%%|*}_agent_p1" "$AGENT" "${a#*|}"; run "mtpq1_${a%%|*}_edit_p1" "$EDIT" "${a#*|}"; done
 for (( i=${#ARMS[@]}-1; i>=0; i-- )); do a=${ARMS[$i]}
     run "mtpq1_${a%%|*}_edit_p2" "$EDIT" "${a#*|}"; run "mtpq1_${a%%|*}_agent_p2" "$AGENT" "${a#*|}"; done
-for a in "${PROF[@]}"; do run "mtpq1_prof_${a%%|*}" "$AGENT" "${a#*|}" "STRATA_DRAFT_TIMING=1" "STRATA_MTP_PROFILE=1" "STRATA_PIPELINE_TRACE=pipeline.tsv"; done
+for a in "${PROF[@]}"; do run "mtpq1_prof_${a%%|*}" "$AGENT" "${a#*|}" "STRATA_DRAFT_TIMING=1" "STRATA_MTP_PROFILE=1" "STRATA_PIPELINE_DEBUG=1" "STRATA_PIPELINE_TRACE=pipeline.tsv"; done
 python3 -I - "$H/ab" "${#ARMS[@]}" "${ARMS[@]}" "${PROF[@]}" <<'PY'
 import glob, hashlib, json, os, re, sys
 root = sys.argv[1]; na = int(sys.argv[2])

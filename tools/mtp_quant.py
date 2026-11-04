@@ -19,7 +19,8 @@ engine's native grouped kernels take, optionally activation-weighted (an imatrix
   --lo-from DIR, --hi-from DIR
                           take the S2 experts' blobs from DIR (an all-S2 rt dir) / the native ones from DIR (an
                           all-native rt dir of the same GU/D) instead of quantizing: a mixed table assembled from two
-                          finished builds
+                          finished builds (--experts native:q2_0/q2_0 --lo-from DIR: DIR's S2 weights, byte for
+                          byte, in the native Q2_0 layout)
   --gptq CAP[,CAP]        GPTQ (tools/mtp_gptq.py) for every Q2_0 / Q4_0 / Q8_0 expert matrix, each expert's Hessian
                           from its own recorded routes in these STRATA_MTP_CAPTURE dirs (--gptq-shrink toward the
                           diagonal, --gptq-beta blend with all steps' inputs, --gptq-damp, --gptq-act-order); experts with fewer than
@@ -192,6 +193,20 @@ def s2_blob(gq: np.ndarray, uq: np.ndarray, dq: np.ndarray) -> bytes:
     return out
 
 
+def s2_unblob(blob) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """cpu::BLOB -> (gate, up, down) Q2_0 row blocks (s2_blob's inverse: the same weights, the GGUF row layout)"""
+    b = np.asarray(blob, dtype=np.uint8)
+    ncg, ncd = 2 * FF * (H // 64), H * (FF // 64)
+    codes_gu = b[: ncg * 16].reshape(2 * FF, H // 64, 16)
+    codes_d = b[ncg * 16: ncg * 16 + ncd * 16].reshape(H, FF // 64, 16)
+    o = ncg * 16 + ncd * 16
+    sc_gu = b[o: o + ncg * 2].reshape(2 * FF, H // 64, 2)
+    sc_d = b[o + ncg * 2: o + ncg * 2 + ncd * 2].reshape(H, FF // 64, 2)
+    gu = np.concatenate([sc_gu, codes_gu], axis=2)
+    d = np.concatenate([sc_d, codes_d], axis=2).reshape(H, -1)
+    return gu[0::2].reshape(FF, -1), gu[1::2].reshape(FF, -1), d
+
+
 _CTX: dict = {}
 
 
@@ -300,6 +315,9 @@ def main() -> int:
             return bytes(hi_src[e * nb: (e + 1) * nb]), None, None
         if not native and lo_src is not None:
             return bytes(lo_src[e * BLOB: (e + 1) * BLOB]), None, None
+        if native and lo_src is not None and gu_t == 42 and d_t == 42:   # an S2 build's weights in the native Q2_0 layout
+            gq, uq, dq = s2_unblob(lo_src[e * BLOB: (e + 1) * BLOB])
+            return gq.tobytes() + uq.tobytes() + dq.tobytes(), None, None
         g, u, d = src.expert(e)
         ig, idn = imp_of("gu", e), imp_of("down", e)
         gt, dt = (gu_t, d_t) if native else (42, 42)
