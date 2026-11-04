@@ -18940,7 +18940,7 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (split_long_lookup && from_sfx)
-                    T = strata::core::lookup_budget_rows(T, p, std::min(o.max_context, p + max_new - produced_n));
+                    T = strata::core::lookup_budget_rows(T, p, std::min<int64_t>(o.max_context, p + max_new - produced_n));
                 if (T < 1) break;
                 const int T_mtp = T;
                 T += chain_n;
