@@ -118,9 +118,13 @@ const char* capture_dir() {
     static const char* d = [] { const char* v = std::getenv("STRATA_MTP_CAPTURE"); return v != nullptr && *v ? v : nullptr; }();
     return d;
 }
+// Nothing here blocks the decode or the GPU: the capture kernel overwrites the ring (a slow drain loses records, it
+// never stalls the drafter), and the decode thread only appends emitted tokens to a vector under a short lock; the
+// drain thread does all the file I/O.
+struct TokRec { int64_t cell; int32_t token, request; };
 struct CaptureSink {
     std::mutex m;
-    std::FILE* tokens = nullptr;
+    std::vector<TokRec> pending;   // emitted tokens not yet written (the drain thread writes them)
     int32_t request = -1;
     const uint8_t* ring = nullptr;
     const volatile uint32_t* ctr = nullptr;
@@ -129,13 +133,24 @@ struct CaptureSink {
     bool draining = false;
 };
 CaptureSink& capture_sink() { static CaptureSink s; return s; }
-void capture_drain() {   // one thread for the process: the ring's records to steps.bin as they land
+void capture_drain() {   // one thread for the process: the ring's records to steps.bin, the tokens to tokens.bin
     CaptureSink& c = capture_sink();
     std::FILE* f = std::fopen((std::string(capture_dir()) + "/steps.bin").c_str(), "ab");
-    if (f == nullptr) { std::fprintf(stderr, "strata mtp: STRATA_MTP_CAPTURE: cannot open steps.bin\n"); return; }
+    std::FILE* ft = std::fopen((std::string(capture_dir()) + "/tokens.bin").c_str(), "ab");
+    if (f == nullptr || ft == nullptr) { std::fprintf(stderr, "strata mtp: STRATA_MTP_CAPTURE: cannot open steps.bin / tokens.bin\n"); return; }
     uint32_t rd = *c.ctr;
     uint64_t lost = 0;
+    std::vector<TokRec> toks;
     for (;;) {
+        {
+            std::lock_guard<std::mutex> lk(c.m);
+            toks.swap(c.pending);
+        }
+        if (!toks.empty()) {
+            std::fwrite(toks.data(), sizeof(TokRec), toks.size(), ft);
+            std::fflush(ft);
+            toks.clear();
+        }
         const uint32_t w = *c.ctr;
         if (w == rd) { std::this_thread::sleep_for(std::chrono::milliseconds(2)); continue; }
         if (w - rd > (uint32_t) c.slots) {
@@ -147,14 +162,9 @@ void capture_drain() {   // one thread for the process: the ring's records to st
         std::fflush(f);
     }
 }
-struct TokRec { int64_t cell; int32_t token, request; };
-void capture_tok(int64_t cell, int32_t token) {
+void capture_tok(int64_t cell, int32_t token) {   // the caller holds c.m
     CaptureSink& c = capture_sink();
-    if (c.tokens == nullptr) c.tokens = std::fopen((std::string(capture_dir()) + "/tokens.bin").c_str(), "ab");
-    if (c.tokens == nullptr) return;
-    const TokRec r{cell, token, c.request};
-    std::fwrite(&r, sizeof r, 1, c.tokens);
-    std::fflush(c.tokens);
+    c.pending.push_back(TokRec{cell, token, c.request});
 }
 using Clock = std::chrono::steady_clock;
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
