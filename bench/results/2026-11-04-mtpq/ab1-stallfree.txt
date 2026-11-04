@@ -1,0 +1,39 @@
+
+== agent (stall-free per case; vs live)
+live      148.99 tok/s ( +0.0%)   15.24 ms/rd ( +0.0%)  2.271 tok/rd ( +0.0%)  draft acc rate 0.846  gates OK  | held-out cases 147.98 tok/s ( +0.0%), 2.247 tok/rd ( +0.0%)
+q2w       150.13 tok/s ( +0.8%)   15.43 ms/rd ( +1.2%)  2.316 tok/rd ( +2.0%)  draft acc rate 0.837  gates OK  | held-out cases 149.36 tok/s ( +0.9%), 2.299 tok/rd ( +2.3%)
+s2gptq    151.90 tok/s ( +2.0%)   15.25 ms/rd ( +0.1%)  2.317 tok/rd ( +2.0%)  draft acc rate 0.857  gates OK  | held-out cases 150.09 tok/s ( +1.4%), 2.289 tok/rd ( +1.9%)
+mixr15    150.85 tok/s ( +1.2%)   15.40 ms/rd ( +1.0%)  2.323 tok/rd ( +2.3%)  draft acc rate 0.856  gates OK  | held-out cases 149.67 tok/s ( +1.1%), 2.296 tok/rd ( +2.2%)
+mixr40    151.42 tok/s ( +1.6%)   15.40 ms/rd ( +1.0%)  2.332 tok/rd ( +2.7%)  draft acc rate 0.850  gates OK  | held-out cases 150.31 tok/s ( +1.6%), 2.308 tok/rd ( +2.7%)
+qo4       146.98 tok/s ( -1.3%)   15.28 ms/rd ( +0.3%)  2.246 tok/rd ( -1.1%)  draft acc rate 0.845  gates OK  | held-out cases 147.37 tok/s ( -0.4%), 2.221 tok/rd ( -1.1%)
+
+== edit (stall-free per case; vs live)
+live      363.92 tok/s ( +0.0%)   19.79 ms/rd ( +0.0%)  7.203 tok/rd ( +0.0%)  draft acc rate 0.947  gates OK
+q2w       368.51 tok/s ( +1.3%)   19.46 ms/rd ( -1.7%)  7.171 tok/rd ( -0.4%)  draft acc rate 0.949  gates OK
+s2gptq    366.56 tok/s ( +0.7%)   19.53 ms/rd ( -1.4%)  7.157 tok/rd ( -0.6%)  draft acc rate 0.948  gates OK
+mixr15    368.58 tok/s ( +1.3%)   19.65 ms/rd ( -0.7%)  7.243 tok/rd ( +0.6%)  draft acc rate 0.949  gates OK
+mixr40    369.45 tok/s ( +1.5%)   19.49 ms/rd ( -1.5%)  7.200 tok/rd ( -0.0%)  draft acc rate 0.950  gates OK
+qo4       368.47 tok/s ( +1.3%)   19.74 ms/rd ( -0.3%)  7.273 tok/rd ( +1.0%)  draft acc rate 0.950  gates OK
+
+stalls dropped:
+  live edit edit_py_rename p1: 311.5 vs 393.7 tok/s
+
+== profile arms (agent, one pass)
+live: 148.03 tok/s, 15.34 ms/rd, 2.271 tok/rd, gates OK
+    pipeline.tsv gaps > 300 ms: []
+q4n: 151.48 tok/s, 15.41 ms/rd, 2.335 tok/rd, gates OK
+    pipeline.tsv gaps > 300 ms: []
+mixr40: 150.50 tok/s, 15.49 ms/rd, 2.332 tok/rd, gates OK
+    pipeline.tsv gaps > 300 ms: []
+n2live: 91.42 tok/s, 25.19 ms/rd, 2.303 tok/rd, gates OK
+    pipeline.tsv gaps > 300 ms: [17063, 2126, 1385, 2927, 3029, 2236, 804]
+live_noprio: 147.94 tok/s, 15.35 ms/rd, 2.271 tok/rd, gates OK
+    pipeline.tsv gaps > 300 ms: []
+q4n_noprio: 151.03 tok/s, 15.40 ms/rd, 2.326 tok/rd, gates OK
+    pipeline.tsv gaps > 300 ms: []
+live         chain CL->CD 3.706 ms (n 3172) | stage1 L->F 10.059 ms | gaps >300 ms: 0, 0.0 s
+q4n          chain CL->CD 3.862 ms (n 3085) | stage1 L->F 10.158 ms | gaps >300 ms: 0, 0.0 s
+mixr40       chain CL->CD 3.991 ms (n 3089) | stage1 L->F 10.158 ms | gaps >300 ms: 0, 0.0 s
+n2live       chain CL->CD 3.755 ms (n 3123) | stage1 L->F 17.805 ms | gaps >300 ms: 7, 29.6 s
+live_noprio  chain CL->CD 3.690 ms (n 3171) | stage1 L->F 10.137 ms | gaps >300 ms: 0, 0.0 s
+q4n_noprio   chain CL->CD 3.836 ms (n 3096) | stage1 L->F 10.219 ms | gaps >300 ms: 0, 0.0 s
