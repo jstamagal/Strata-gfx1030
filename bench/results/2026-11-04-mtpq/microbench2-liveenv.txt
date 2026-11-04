@@ -1,0 +1,69 @@
+# device 1: AMD Radeon Pro V620, 36 CUs, L2 4096 KB; reps 200 x 5 rounds; pool >= 320 MB per arm
+# env STRATA_EXP_MODE=8
+# env STRATA_EXPERT_DOWN_L=1
+# env STRATA_EXP_IQ2S=1
+# arm S2/Q2_0: blob 1382400 B, pool 243 blobs (243 from /home/ronald_rump/Strata-data/mtp/rt/experts.bin)
+# arm N/IQ3_S/IQ4_NL: blob 2329600 B (3.792 bpw), pool 160 blobs
+# arm N/IQ2_S/Q2_0: blob 1510400 B (2.458 bpw), pool 223 blobs
+# arm N/IQ3_XXS/Q2_0: blob 1715200 B (2.792 bpw), pool 196 blobs
+# arm N/IQ3_S/Q2_0: blob 1868800 B (3.042 bpw), pool 180 blobs
+# arm N/IQ2_S/IQ4_NL: blob 1971200 B (3.208 bpw), pool 171 blobs
+quant T 1 q8_0_scaled(S2) 3.35 us  q8_1(native) 3.33 us
+quant T 2 q8_0_scaled(S2) 3.35 us  q8_1(native) 3.36 us
+quant T 3 q8_0_scaled(S2) 3.36 us  q8_1(native) 3.36 us
+quant T 4 q8_0_scaled(S2) 3.36 us  q8_1(native) 3.38 us
+quant T 5 q8_0_scaled(S2) 3.37 us  q8_1(native) 3.38 us
+quant T 6 q8_0_scaled(S2) 3.39 us  q8_1(native) 3.37 us
+quant T 7 q8_0_scaled(S2) 3.39 us  q8_1(native) 3.39 us
+quant T 8 q8_0_scaled(S2) 3.43 us  q8_1(native) 3.43 us
+# arm T shape groups entries all_us per_expert_us gu_us down_us GB/s
+S2/Q2_0 1 same 10 10 44.23 4.42 nan nan 312.5
+S2/Q2_0 2 same 10 20 56.33 5.63 nan nan 245.4
+S2/Q2_0 3 same 10 30 58.20 5.82 nan nan 237.5
+S2/Q2_0 4 same 10 40 62.49 6.25 nan nan 221.2
+S2/Q2_0 5 same 10 50 67.06 6.71 nan nan 206.1
+S2/Q2_0 6 same 10 60 72.97 7.30 nan nan 189.4
+S2/Q2_0 7 same 10 70 78.58 7.86 nan nan 175.9
+S2/Q2_0 8 same 10 80 88.55 8.85 nan nan 156.1
+N/IQ3_S/IQ4_NL 1 same 10 10 70.16 7.02 39.49 29.06 332.1
+N/IQ3_S/IQ4_NL 2 same 10 20 74.79 7.48 41.44 32.15 311.5
+N/IQ3_S/IQ4_NL 3 same 10 30 81.00 8.10 43.02 37.09 287.6
+N/IQ3_S/IQ4_NL 4 same 10 40 85.61 8.56 42.90 41.99 272.1
+N/IQ3_S/IQ4_NL 5 same 10 50 125.32 12.53 63.14 61.37 185.9
+N/IQ3_S/IQ4_NL 6 same 10 60 131.69 13.17 65.42 65.70 176.9
+N/IQ3_S/IQ4_NL 7 same 10 70 139.56 13.96 68.58 70.17 166.9
+N/IQ3_S/IQ4_NL 8 same 10 80 147.60 14.76 71.94 74.90 157.8
+N/IQ2_S/Q2_0 1 same 10 10 60.41 6.04 34.61 16.79 250.0
+N/IQ2_S/Q2_0 2 same 10 20 60.59 6.06 34.67 25.58 249.3
+N/IQ2_S/Q2_0 3 same 10 30 67.21 6.72 37.84 29.16 224.7
+N/IQ2_S/Q2_0 4 same 10 40 77.85 7.78 43.77 34.48 194.0
+N/IQ2_S/Q2_0 5 same 10 50 110.94 11.09 63.29 46.58 136.1
+N/IQ2_S/Q2_0 6 same 10 60 119.66 11.97 67.81 50.76 126.2
+N/IQ2_S/Q2_0 7 same 10 70 128.25 12.83 72.40 54.96 117.8
+N/IQ2_S/Q2_0 8 same 10 80 137.17 13.72 76.77 59.37 110.1
+N/IQ3_XXS/Q2_0 1 same 10 10 60.85 6.09 35.79 16.71 281.9
+N/IQ3_XXS/Q2_0 2 same 10 20 64.23 6.42 38.17 25.51 267.1
+N/IQ3_XXS/Q2_0 3 same 10 30 68.04 6.80 38.30 28.75 252.1
+N/IQ3_XXS/Q2_0 4 same 10 40 73.58 7.36 40.91 34.51 233.1
+N/IQ3_XXS/Q2_0 5 same 10 50 107.40 10.74 59.27 46.65 159.7
+N/IQ3_XXS/Q2_0 6 same 10 60 115.26 11.53 63.14 50.71 148.8
+N/IQ3_XXS/Q2_0 7 same 10 70 122.99 12.30 66.95 54.85 139.5
+N/IQ3_XXS/Q2_0 8 same 10 80 131.07 13.11 70.55 59.53 130.9
+N/IQ3_S/Q2_0 1 same 10 10 65.14 6.51 38.53 16.55 286.9
+N/IQ3_S/Q2_0 2 same 10 20 67.20 6.72 40.87 25.58 278.1
+N/IQ3_S/Q2_0 3 same 10 30 72.15 7.21 41.31 28.79 259.0
+N/IQ3_S/Q2_0 4 same 10 40 76.18 7.62 42.58 34.53 245.3
+N/IQ3_S/Q2_0 5 same 10 50 111.75 11.18 63.06 46.66 167.2
+N/IQ3_S/Q2_0 6 same 10 60 118.08 11.81 65.34 50.82 158.3
+N/IQ3_S/Q2_0 7 same 10 70 125.17 12.52 68.64 54.87 149.3
+N/IQ3_S/Q2_0 8 same 10 80 133.23 13.32 72.03 59.34 140.3
+N/IQ2_S/IQ4_NL 1 same 10 10 65.54 6.55 32.51 29.00 300.8
+N/IQ2_S/IQ4_NL 2 same 10 20 68.74 6.87 35.24 33.64 286.8
+N/IQ2_S/IQ4_NL 3 same 10 30 78.15 7.82 39.12 37.48 252.2
+N/IQ2_S/IQ4_NL 4 same 10 40 87.14 8.71 43.58 42.00 226.2
+N/IQ2_S/IQ4_NL 5 same 10 50 126.08 12.61 63.06 61.45 156.3
+N/IQ2_S/IQ4_NL 6 same 10 60 135.19 13.52 67.62 65.75 145.8
+N/IQ2_S/IQ4_NL 7 same 10 70 143.97 14.40 72.14 70.26 136.9
+N/IQ2_S/IQ4_NL 8 same 10 80 153.10 15.31 76.50 75.03 128.7
+mixed 9 x S2 + 1 x N/IQ2_S/Q2_0 T 1 all 59.25 us
+mtp_expert_bench: ok
