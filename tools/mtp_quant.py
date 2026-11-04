@@ -18,7 +18,7 @@ engine's native grouped kernels take, optionally activation-weighted (an imatrix
                           dense-only variant
   --gptq CAP[,CAP]        GPTQ (tools/mtp_gptq.py) for every Q2_0 / Q4_0 / Q8_0 expert matrix, each expert's Hessian
                           from its own recorded routes in these STRATA_MTP_CAPTURE dirs (--gptq-shrink toward the
-                          diagonal, --gptq-beta blend with all steps' inputs, --gptq-damp); experts with fewer than
+                          diagonal, --gptq-beta blend with all steps' inputs, --gptq-damp, --gptq-act-order); experts with fewer than
                           --gptq-min routes, and the other formats, keep the importance-weighted quantizers
 
 Q2_0 (S2 and native) is quantized here: per 64-block, the signed fp16 scale minimizing the (weighted) squared error
@@ -218,6 +218,7 @@ def main() -> int:
     ap.add_argument("--gptq-beta", type=float, default=0.1)
     ap.add_argument("--gptq-damp", type=float, default=0.01)
     ap.add_argument("--gptq-min", type=int, default=16)
+    ap.add_argument("--gptq-act-order", action="store_true")
     ap.add_argument("--draft-vocab", default=str(Path.home() / "Strata-data/mtp/rt/draft_vocab.bin"))
     a = ap.parse_args()
     out = Path(a.out)
@@ -268,7 +269,8 @@ def main() -> int:
         import mtp_gptq   # noqa: E402  (tools/mtp_gptq.py)
         routes = mtp_gptq.Routes(a.gptq.split(","))
         report["gptq"] = {"cap": a.gptq, "shrink": a.gptq_shrink, "beta": a.gptq_beta, "damp": a.gptq_damp,
-                          "min_routes": a.gptq_min, "steps": int(len(routes.x))}
+                          "min_routes": a.gptq_min, "act_order": a.gptq_act_order,
+                          "steps": int(len(routes.x))}
         print(f"gptq: {len(routes.x)} recorded steps from {a.gptq}", flush=True)
 
     def one(job):
@@ -280,7 +282,8 @@ def main() -> int:
         orel = None
         if routes is not None and gt in mtp_gptq.FMT and dt in mtp_gptq.FMT and len(routes.by_e[e][0]) >= a.gptq_min:
             X, w = routes.of(e)
-            gq, uq, dq, orel = mtp_gptq.expert(g, u, d, X, w, gt, dt, a.gptq_shrink, routes.glob, a.gptq_beta, a.gptq_damp)
+            gq, uq, dq, orel = mtp_gptq.expert(g, u, d, X, w, gt, dt, a.gptq_shrink, routes.glob, a.gptq_beta, a.gptq_damp,
+                                                      a.gptq_act_order)
         elif native:   # [gate rows | up rows | down rows], GGUF row blocks
             gq, uq, dq = quant_rows(gg, gu_t, g, ig), quant_rows(gg, gu_t, u, ig), quant_rows(gg, d_t, d, idn)
         else:          # S2 Q2_0

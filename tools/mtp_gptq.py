@@ -101,8 +101,10 @@ def block_scale(b: np.ndarray, imp: np.ndarray, t: int) -> np.ndarray:
     return best_d[:, 0].astype(np.float16).astype(np.float32)
 
 
-def gptq(W: np.ndarray, Hm: np.ndarray, t: int, damp: float = 0.01, block: int = 128):
-    """W [rows, n] float32, Hm [n, n] -> (codes int16 [rows, n], scales float32 [rows, n / gs], dequantized [rows, n])"""
+def gptq(W: np.ndarray, Hm: np.ndarray, t: int, damp: float = 0.01, block: int = 128, act_order: bool = False):
+    """W [rows, n] float32, Hm [n, n] -> (codes int16 [rows, n], scales float32 [rows, n / gs], dequantized [rows, n]).
+    act_order: columns in decreasing Hessian diagonal, every group's scale fixed up front from the original weights
+    (static groups); otherwise in order, a group's scale chosen when GPTQ reaches it."""
     gs, lo, hi = FMT[t]
     rows, n = W.shape
     assert n % gs == 0 and block % gs == 0
@@ -114,11 +116,19 @@ def gptq(W: np.ndarray, Hm: np.ndarray, t: int, damp: float = 0.01, block: int =
     Hm[dead, dead] = mean
     imp = np.diag(Hm).copy()
     Hm[np.diag_indices(n)] += damp * mean
+    scales = np.zeros((rows, n // gs), np.float32)
+    perm = np.arange(n)
+    if act_order:
+        for gi in range(n // gs):
+            scales[:, gi] = block_scale(W[:, gi * gs: (gi + 1) * gs], imp[gi * gs: (gi + 1) * gs], t)
+        perm = np.argsort(-imp, kind="stable")
+        W = W[:, perm]
+        Hm = Hm[np.ix_(perm, perm)]
     Hinv = np.linalg.inv(Hm)
     Hinv = 0.5 * (Hinv + Hinv.T)
     U = np.linalg.cholesky(Hinv).T.astype(np.float32)   # Hinv = U^T U, U upper
+    sinv = np.where(scales != 0, 1.0 / np.where(scales != 0, scales, 1.0), 0.0).astype(np.float32)
     codes = np.zeros((rows, n), np.int16)
-    scales = np.zeros((rows, n // gs), np.float32)
     Q = np.zeros((rows, n), np.float32)
     for i1 in range(0, n, block):
         i2 = min(i1 + block, n)
@@ -129,15 +139,18 @@ def gptq(W: np.ndarray, Hm: np.ndarray, t: int, damp: float = 0.01, block: int =
         d = None
         for i in range(i2 - i1):
             c = i1 + i
-            if c % gs == 0:
+            oc = int(perm[c])   # the original column
+            if act_order:
+                d, dinv = scales[:, oc // gs], sinv[:, oc // gs]
+            elif c % gs == 0:
                 d = block_scale(W1[:, i: i + gs], imp[c: c + gs], t)
                 scales[:, c // gs] = d
                 dinv = np.where(d != 0, 1.0 / np.where(d != 0, d, 1.0), 0.0).astype(np.float32)
             w = W1[:, i]
             q = np.clip(np.rint(w * dinv), lo, hi)
-            codes[:, c] = q
+            codes[:, oc] = q
             qv = q * d
-            Q[:, c] = qv
+            Q[:, oc] = qv
             err = (w - qv) / U1[i, i]
             W1[:, i:] -= np.outer(err, U1[i, i:])
             E1[:, i] = err
@@ -168,16 +181,16 @@ def silu(x):
     return x / (1.0 + np.exp(-x))
 
 
-def expert(g, u, d, X, w, t_gu, t_d, shrink, glob, beta, damp):
+def expert(g, u, d, X, w, t_gu, t_d, shrink, glob, beta, damp, act_order=False):
     """one expert -> (gate rows, up rows, down rows) packed, and the route-weighted output error vs BF16 / vs RTN-free"""
     Hgu = hessian(X, w, shrink, glob, beta)
-    cgu, sgu, Qgu = gptq(np.concatenate([g, u]), Hgu, t_gu, damp)
+    cgu, sgu, Qgu = gptq(np.concatenate([g, u]), Hgu, t_gu, damp, act_order=act_order)
     pgu = pack(cgu, sgu, t_gu)
     hq = silu(X @ Qgu[:FF].T) * (X @ Qgu[FF:].T)
     Hd = hessian(hq, w, shrink)
     if not np.isfinite(Hd).all() or np.trace(Hd) <= 0:
         Hd = np.eye(FF)
-    cd, sd, Qd = gptq(d, Hd, t_d, damp)
+    cd, sd, Qd = gptq(d, Hd, t_d, damp, act_order=act_order)
     pd = pack(cd, sd, t_d)
     # route-weighted output error against the BF16 expert on its own calibration inputs
     h = silu(X @ g.T) * (X @ u.T)
