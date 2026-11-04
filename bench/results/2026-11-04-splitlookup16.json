@@ -3,7 +3,10 @@
   "date": "2026-11-04",
   "branch": "basalt38/split-lookup16",
   "base_commit": "02c1f2719",
-  "status": "code written and statically reviewed; build held until coordinator releases window13",
+  "status": "HIP gfx1030/16-row build and six CPU checks passed after window13 release; five-arm coordinator A/B script prepared, not started",
+  "built_source_commit": "1eb7ca8d7 (f3363b176 plus explicit int64_t budget-minimum compile correction)",
+  "binary": "/home/ronald_rump/inbox/agents/claude/strata-q38-splitlookup/build/strata",
+  "binary_sha256": "3e22af24c39d1242d6facb050cdf3d44bddb2a85dc6adc0eae0012b4340d1043",
   "restrictions": ["no build/configure/link before release", "no GPU or target-model runs by this agent", "no subagents", "no /tmp", "no main/build-hip/live-config changes", "no push"],
   "implementation": {
     "enable": "--lookup-max-t 16 (15 is also supported), or STRATA_PL_LOOKUP_MAX_T=16 on explicit/automatic pipeline selection",
@@ -28,29 +31,37 @@
   "static_audit": {
     "passed": ["git diff --check", "experiment ledger JSON syntax"],
     "inspected": ["parser/default/spec_cap", "both split hand-off parities and explicit handoff_rows", "policy size mask and warm-up widths", "fresh/guessed/resynced lookup construction", "accepted-prefix MTP graph staging and mapped-input lifetime", "last-stage source parity lifetime until producer completion", "GDN snapshot/replay and dynamic commit count", "per-parity penalty histories", "output/context limits", "prompt fallback widths", "terminal/cached-continuation upkeep"],
-    "not_run": ["configure", "C++ compilation", "CPU unit executables", "GPU qualification", "full-model md5 or performance A/B"],
-    "remaining_risk": "Static analysis only: live HIP16-row graph execution, partial-reject rollback, accepted-prefix numerical parity and cached continuations still require coordinator validation. Extra graph/workspace reserve changes cache geometry, so compare equal-geometry gate-off/on as well as real base/long; a text mismatch is a failed exactness gate, not a speed result."
+    "not_run": ["GPU qualification", "full-model md5 or performance A/B"],
+    "remaining_risk": "Compilation and CPU checks passed, but live HIP16-row graph execution, partial-reject rollback, accepted-prefix numerical parity and cached continuations still require coordinator validation. Extra graph/workspace reserve changes cache geometry, so compare equal-geometry gate-off/on as well as real base/long; a text mismatch is a failed exactness gate, not a speed result."
   },
-  "checks_after_build_release": {
-    "build": "nice -n10; at most8 jobs; own worktree/build only",
-    "cpu_targets": ["lookup_window_test", "lookup_default_test", "window_limits_test", "serve_stop_bound_test", "penalty_window_test", "slot_history_test"],
-    "new_test": "lookup_window_test exercises gate/reset/threshold/request isolation,15/16/narrow-backend caps, output budget, and952 catch-up plans over every acceptance boundary and MTP widths2..8; not run yet"
+  "validation_after_build_release": {
+    "build": "PASSED: nice -n10, --parallel8, isolated worktree/build; Release, gfx1030, STRATA_WINDOW_MAX_T=16, ROCm Clang C/C++/HIP",
+    "build_attempts": ["Mixed GCC C / Clang C++ initially rejected Clang-only ggml warning flags; configured fresh with matching ROCm Clang C/C++", "Compiler found mixed int64_t(long)/max_new(long long) std::min deduction in the new serial budget clamp; explicit int64_t fixed it in1eb7ca8d7", "Incremental final build exit0, linked HIP strata successfully"],
+    "cpu_result": "6/6 passed, zero CPU-check failures",
+    "cpu_checks": {"lookup_window_test": "passed952 catch-up plans plus gate/reset/threshold/request-isolation,15/16/narrow-backend cap and budget assertions", "lookup_default_test": "ok", "window_limits_test": "11 checks passed, window16 rows", "serve_stop_bound_test": "2736 cases passed", "penalty_window_test": "18 checks passed", "slot_history_test": "43645 checks passed"},
+    "harness_checks": "bash -n passed; five synthetic Python checker cases passed (matching text, mismatched text, no long activation, illegal control activation, missing response); whole A/B script was not started",
+    "logs": ["build-cmake.log", "build.log (failed mixed-type attempt)", "build-retry.log (success)", "build/cpu-check.log", "build/script-check.log"]
   },
   "ab_plan": {
     "owner": "coordinator runs every target-model A/B",
     "harness": "/home/ronald_rump/inbox/agents/claude/strata-ab/agab2.sh",
+    "prepared_script": "/home/ronald_rump/inbox/agents/claude/strata-ab/windowl16.sh",
+    "script_sha256": "0ede2f057868249794bcaf0f1f8649a3c1afdfe4552a0d4138760965b56161cb",
+    "script_state": "written and executable, not started; no wait line; output batch34.out; ends echo WINDOWL16 DONE",
     "config": "/home/ronald_rump/inbox/agents/claude/strata-ab/qwen-iq3s.json",
     "model": "qwen3.8-abl-iq3_s",
     "prompts": {
       "edit": "/home/ronald_rump/inbox/agents/claude/strata-ab/edit-prompts.json",
       "agent": "/home/ronald_rump/inbox/agents/claude/strata-q38-dflash2/bench/results/2026-11-04-dflash2-agent-prompts.json"
     },
-    "executable_after_build": "/home/ronald_rump/inbox/agents/claude/strata-q38-splitlookup/build/strata",
+    "executable": "/home/ronald_rump/inbox/agents/claude/strata-q38-splitlookup/build/strata",
     "shared_overrides": ["EXE=<new executable>", "STRATA_PL_LOOKUP_MAX_T=", "STRATA_PIPELINE_DEBUG=1", "STRATA_PIPELINE_TRACE=pipeline.trace", "STRATA_LOOKUP_LONG_MIN_MATCH=32"],
-    "arms_each_prompt_set": [
-      {"name": "splitlk16_<set>_base", "overrides": ["ARG=--lookup-max-t 0", "STRATA_LOOKUP_LONG_GATE=0"]},
-      {"name": "splitlk16_<set>_long", "overrides": ["ARG=--lookup-max-t 16", "STRATA_LOOKUP_LONG_GATE=1"]},
-      {"name": "splitlk16_<set>_wide_off", "overrides": ["ARG=--lookup-max-t 16", "STRATA_LOOKUP_LONG_GATE=0"], "purpose": "same-allocation control when separating row-width arithmetic from cache-placement changes"}
+    "arms": [
+      {"name": "wl16_edit_base", "overrides": [], "purpose": "new binary, original config, no lookup flag"},
+      {"name": "wl16_edit_long", "overrides": ["ARG=--lookup-max-t 16", "STRATA_LOOKUP_LONG_GATE=1"]},
+      {"name": "wl16_edit_wide_off", "overrides": ["ARG=--lookup-max-t 16", "STRATA_LOOKUP_LONG_GATE=0"], "purpose": "same-allocation control"},
+      {"name": "wl16_agent_base", "overrides": [], "purpose": "new binary, original config, no lookup flag"},
+      {"name": "wl16_agent_long", "overrides": ["ARG=--lookup-max-t 16", "STRATA_LOOKUP_LONG_GATE=1"]}
     ],
     "conditions": ["same binary and frozen input/config controls for every arm", "same MTP cap/vocabulary, split, prompt chunking, CPU/CCD placement, adaptive-tier controls and sampling seed", "do not compare generated text across changed expert placement and call it exact; retain full md5 gate", "keep full response text and md5 per case, not just the harness's12-character display"],
     "pass": ["all edit and agent cases retain identical generated text/full md5 against base", "long arm must actually launch T>8 lookup windows; inspect long-lookup summary and LW/L0/L1/V trace", "wide_off admits zero T>8 output windows", "partial lookup rejection and forced successor misses recover without text drift", "max_tokens ending inside a long window and follow-up/cached-continuation replay remain correct"],
