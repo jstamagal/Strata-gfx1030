@@ -124,7 +124,7 @@ class Cap:
 
 # ------------------------------------------------------------------------------------------------ fixed weights
 class Fixed:
-    def __init__(self, src: mq.Src, rt: Path, vocab: Path, head_gguf: Path | None):
+    def __init__(self, src: mq.Src, rt: Path, vocab: Path, head_gguf: Path | None, head_cache: str | None = None):
         f32 = mq.Src.f32
         self.router = f32(np.asarray(src.raw("mtp.layers.0.mlp.gate.weight")))
         # the shared expert as the live rt runs it (Q8_0 in dense.bin)
@@ -148,6 +148,12 @@ class Fixed:
         self.mx_up = dmat("hyper_connection_mixer.input_mix_weight_up.weight")         # [10240, 320]
         self.vocab = np.fromfile(vocab, dtype="<i4")
         self.head = None
+        cache = Path(str(head_gguf) + "").name if head_gguf is not None else None
+        cache_path = Path(head_cache) / f"head-{cache}-{vocab.name}.f16.npy" if (head_gguf is not None and head_cache) else None
+        if cache_path is not None and cache_path.exists():
+            self.head = np.load(cache_path, mmap_mode="r")
+            print(f"  head: {cache_path} ({self.head.shape[0]} draft tokens)")
+            return
         if head_gguf is not None:
             from _paths import add_gguf_py
             add_gguf_py()
@@ -162,6 +168,9 @@ class Fixed:
                 head[s: s + len(ids)] = dequant(ty, rows[ids], H).astype(np.float16) if ty not in (0, 1, 30) else rows[ids]
             self.head = head
             print(f"  head: output.weight {t.tensor_type.name} rows of {len(self.vocab)} draft tokens ({head.nbytes / 2**20:.0f} MiB f16)")
+            if cache_path is not None:
+                cache_path.parent.mkdir(parents=True, exist_ok=True)
+                np.save(cache_path, head)
 
     def shared(self, x):
         h = silu(x @ self.sh_g.T) * (x @ self.sh_u.T)
@@ -328,7 +337,7 @@ def load_common(a, need_head=True):
     src = mq.Src(Path(a.src))
     cap = Cap(a.cap.split(","), a.offset, a.max_steps)
     print(f"  {len(cap)} steps, position offset {cap.off}, chain steps {int(cap.j.sum())}")
-    fx = Fixed(src, Path(a.rt), Path(a.vocab), Path(a.head) if need_head else None)
+    fx = Fixed(src, Path(a.rt), Path(a.vocab), Path(a.head) if need_head else None, a.head_cache)
     gg = mq.Ggml(a.ggml_lib or mq.default_ggml_lib())
     return src, cap, fx, gg
 
@@ -523,6 +532,8 @@ def main():
     ap.add_argument("--vocab", default=str(Path(__file__).resolve().parents[1] / "data/draft_vocab_en.bin"))
     ap.add_argument("--head", default=str(Path.home() / "Strata-data/models/swift-abl-IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-IQ3_S-00001-of-00002.gguf"))
     ap.add_argument("--ggml-lib")
+    ap.add_argument("--head-cache", default=str(Path.home() / "inbox/agents/claude/mtpq/cache"),
+                    help="where the gathered f16 draft head is kept between runs")
     ap.add_argument("--offset", type=int)
     ap.add_argument("--max-steps", type=int, default=0)
     ap.add_argument("--n", type=int, default=256)
