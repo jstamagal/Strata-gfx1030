@@ -13576,6 +13576,7 @@ int main(int argc, char** argv) {
             const char* v = std::getenv("STRATA_LOOKUP_LONG_GATE");
             return v == nullptr || std::atoi(v) != 0;
         }();
+        static const auto lookup_long_cost_config = strata::core::LookupPipelineConfig::from_env();
         const int S_mtp_wide = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, S) : S;   // the MTP's windows; suffixes go up to S
         // --draft auto: a request that drafts with the MTP layer has its own widest window (the MTP loses to itself above 4 on Blackwell), the DFlash2 requests S_mtp_wide
         const int S_mtp_narrow = o.draft_auto ? std::min(S_mtp_wide, std::max(2, o.draft_mtp_spec)) : S_mtp_wide;
@@ -17651,6 +17652,7 @@ int main(int argc, char** argv) {
             bool first_window = true;
             int64_t produced_n = 0, sfx_windows = 0, sfx_drafts = 0, sfx_ok = 0;
             strata::core::LookupCopyRun lookup_copy(lookup_long_min_match);   // committed windows, reset per request
+            strata::core::LookupPipelineCost lookup_cost(lookup_long_cost_config);
             int64_t lookup_long_windows = 0, lookup_long_drafts = 0, lookup_long_ok = 0;
 #if defined(STRATA_USE_HIP)
             // on by default (HIP, where it was measured: 4 x R9700, Qwen3.8-Flash-Next IQ3_S, 0 of 16 continuations fell back to the older
@@ -18074,6 +18076,20 @@ int main(int argc, char** argv) {
                     return sfx.propose_near(extra, count, (int64_t) sfx.size() + count - 1 + rs_offset,
                                             rs_limit, max_k, pl_sbuf.data());
                 };
+                auto source_remaining = [&](bool resynced) {
+                    return strata::core::lookup_source_remaining((int64_t) sfx.size(), sfx.last_end(),
+                                                                 (int64_t) (resynced ? rs_limit : sfx.size()));
+                };
+                auto profitable_lookup_cap = [&](int rows, int match, int64_t available, int64_t pos, int previous_rows, int seq) {
+                    const int safe = lookup_copy.cap(S, match, split_long_lookup && lookup_long_gate);
+                    rows = std::max(0, std::min(rows, safe));
+                    if (rows <= strata::kernels::kVerifyNarrowT) return rows;
+                    rows = policy.fit(rows);
+                    if (rows <= strata::kernels::kVerifyNarrowT) return rows;
+                    const int cap = lookup_cost.cap(rows, previous_rows, available, std::min(lookup_end, o.max_context) - pos);
+                    tre("LC", seq, (int) std::min<int64_t>(available, 1048576), cap);
+                    return cap;
+                };
                 auto pick_lookup = [&](PW& w, const int32_t* chain0) {
                     if (o.suffix_draft <= 0 || w.seq == 0) return;
                     int k = resync_lookup(nullptr, 0, 2 * S - 1);
@@ -18095,7 +18111,10 @@ int main(int argc, char** argv) {
                     if (!resynced) k = sfx.propose(2 * S - 1, pl_sbuf.data());
                     const int match = sfx.last_match();
                     if (k <= 0 || (!resynced && pl_sbuf[0] != chain0[0])) return;
-                    const int lookup_cap = lookup_copy.cap(S, match, split_long_lookup && lookup_long_gate);
+                    const int64_t available = 1 + prefix + source_remaining(resynced); // this anchor, any MTP prefix, then source
+                    // A fresh window has no surviving predecessor overlap, even if the
+                    // rejected window happened to be wide. Charge entry again.
+                    const int lookup_cap = profitable_lookup_cap(k + 1, match, available, w.p, 8, w.seq);
                     const strata::spec::DraftPolicy::Pick pk = lookup_cap > strata::kernels::kVerifyNarrowT
                         ? strata::spec::DraftPolicy::Pick{true, policy.fit(std::min(k + 1, lookup_cap))}
                         : policy.choose(w.T, std::min(k, lookup_cap - 1), match);
@@ -18114,7 +18133,7 @@ int main(int argc, char** argv) {
                     if (resynced) tre(prefix ? "RP" : "RS", w.seq, match, w.T);
                     const int rest = k - (w.T - 1);   // lookup tokens past w: B's row 0 (w's bonus guess) and its drafts
                     bool lookup_b = false;
-                    const int next_cap = std::min(lookup_cap, rest);
+                    const int next_cap = profitable_lookup_cap(rest, match, available - w.T, w.p + w.T, w.T, w.seq + 1);
                     const int next_rows = lookup_rows(w.p + w.T,
                         next_cap > strata::kernels::kVerifyNarrowT ? policy.fit(next_cap) : next_cap);
                     if (&w == &A && next_rows >= 1 && pl_lookup_pon > 0.0f && !b_done) {
@@ -18441,6 +18460,7 @@ int main(int argc, char** argv) {
                     bool e_last = false, e_stop = false, e_launched = false;
                     double e_now = 0.0;
                     lookup_copy.observe(A.sfx || A.lk, A.T, a, !nf);
+                    lookup_cost.observe(A.sfx || A.lk, A.T, a, B.launched, on_v, !nf);
                     if ((A.sfx || A.lk) && A.T > strata::kernels::kVerifyNarrowT) {
                         ++lookup_long_windows; lookup_long_drafts += A.T - 1; lookup_long_ok += a;
                         tre("LW", A.seq, A.T, a);
@@ -18474,7 +18494,8 @@ int main(int argc, char** argv) {
                         if (!resynced) k = sfx.propose_after(ex, n_ex, S, pl_sbuf.data());
                         const int match = sfx.last_match();
                         // Extend only a verified copy run; short repeats retain the original widths.
-                        const int lookup_cap = lookup_copy.cap(S, match, split_long_lookup && lookup_long_gate);
+                        const int lookup_cap = profitable_lookup_cap(k, match, source_remaining(resynced),
+                                                                      B.p + B.T, B.T, B.seq + 1);
                         if (k >= 1 && (B.lk || resynced)) {
                             sk_n = std::min(k, lookup_cap);   // the stretch goes on: B, a lookup window, is about to be accepted whole
                             if (sk_n > strata::kernels::kVerifyNarrowT) sk_n = policy.fit(sk_n);
@@ -19900,6 +19921,17 @@ int main(int argc, char** argv) {
                                      "min match %d, two saturated copy windows, gate %s\n",
                              (long long) lookup_long_windows, (long long) lookup_long_ok, (long long) lookup_long_drafts,
                              S, lookup_long_min_match, lookup_long_gate ? "on" : "off");
+            if (split_long_lookup && o.pipeline_windows > 0)
+                std::fprintf(stderr, "strata serve: lookup cost: policy %s, min run %d, horizon %d; "
+                                     "%lld checks, %lld admitted, %lld declined; narrow %.3f, wide %.3f, entry %.3f, "
+                                     "recovery %.3f, margin %.3f ms; prior full %.4f, bonus %.4f, history %.1f\n",
+                             lookup_long_cost_config.enabled ? "on" : "off", lookup_long_cost_config.min_run,
+                             lookup_long_cost_config.horizon, (long long) lookup_cost.checks,
+                             (long long) lookup_cost.admitted, (long long) lookup_cost.declined,
+                             lookup_long_cost_config.narrow_ms, lookup_long_cost_config.wide_ms,
+                             lookup_long_cost_config.entry_ms, lookup_long_cost_config.recovery_ms,
+                             lookup_long_cost_config.margin_ms, lookup_long_cost_config.prior_full,
+                             lookup_long_cost_config.prior_bonus, lookup_long_cost_config.history);
             if (sfx_windows > 0)
                 std::fprintf(stderr, "strata serve: suffix drafts: %lld windows, %lld of %lld drafts accepted\n",
                              (long long) sfx_windows, (long long) sfx_ok, (long long) sfx_drafts);

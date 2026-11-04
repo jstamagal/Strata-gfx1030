@@ -3,7 +3,20 @@
   "date": "2026-11-04",
   "branch": "basalt38/split-lookup16",
   "base_commit": "02c1f2719",
-  "status": "ROW/SET repair passes coordinator edit md5; lookup16 is2.5% slower overall; CPU trace analysis identifies width-transition/rollback overhead; no new build",
+  "status": "cost-aware admission implemented on repaired lookup16; source and CPU tests prepared, compilation/tests await coordinator build slot; no GPU runs",
+  "pipeline_cost_policy": {
+    "scope": "host-only PW2 split lookup admission; original two-saturation/min-match/reset correctness gate still runs first; serial lookup policy and all target/MMVQ arithmetic unchanged",
+    "model": "bounded source/output runway, horizon512; expected full windows=full*(1-q^N)/(1-q), q=whole-window-full*conditional-successor-bonus; savings=expected_full*(2*narrow_ms-wide_ms), minus entry when widening and recovery_ms*(1-q^N). Admit only positive net above margin. Width9..15 costs interpolated; entry-only min-run hysteresis avoids a forced early exit.",
+    "defaults": {"min_run_tokens": 192, "horizon_tokens": 512, "narrow_ms": 18.002, "wide_ms": 33.175, "entry_ms": 13.414, "recovery_ms": 32.707, "prior_full16": 0.99, "prior_bonus": 0.99, "history": 16, "margin_ms": 0},
+    "learning": "per-request width-specific EWMA of committed >=8-row COPY whole-window acceptance and conditional bonus survival; narrow rates conservatively inform untried wide sizes; no successor means unknown bonus, not failure; doomed speculative windows and neural windows do not train",
+    "source_bound": "last_end to committed history end, additionally bounded by resync source limit; excludes propose_after speculative extras; clips to remaining output and context budget. Source availability is a bound, not a future-acceptance oracle.",
+    "env_prefix": "STRATA_LOOKUP_LONG_",
+    "env_suffixes": ["POLICY", "MIN_RUN", "HORIZON", "NARROW_MS", "WIDE_MS", "ENTRY_MS", "RECOVERY_MS", "PRIOR_FULL", "PRIOR_BONUS", "HISTORY", "MARGIN_MS"],
+    "controls": "POLICY=0 bypasses only the cost model; LONG_GATE=0 still forbids wide windows with equal allocations/captures. LC trace records seq, available source rows, selected cap; per-request lookup cost line prints config/check/admit/decline counters.",
+    "cpu_tests": "added deterministic break-even, recovery/bonus/full acceptance learning, no-successor handling, request isolation, safety/control precedence, runway/context/source bounds, invalid env fallback, counters, and exhaustive decision invariants; not compiled or run yet",
+    "build": "not started; await coordinator slot after ready to build",
+    "gpu": "not run; coordinator owns all WINDOWL16C qualification"
+  },
   "pipeline_analysis_l16b_edits": {
     "source": "coordinator batch37.out and wl16b_edit_{base,long,wide_off}/pipeline.trace,engine.log; analysis is CPU-only, excludes16-token warmup",
     "tok_s": {"base": 371.2, "long": 362.0, "wide_off": 371.4},
