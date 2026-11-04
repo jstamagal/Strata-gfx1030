@@ -1,0 +1,4 @@
+  text 0/477 files (0 s)
+  text 200/477 files (1 s)
+  text 400/477 files (1 s)
+ranked 40525 ids: 532 emitted in the training captures (2416 tokens, 56 of them outside the base vocabulary), 13281 in 4195213 bytes of text (1 s) -> res/head-rank-agentA.npz

@@ -96,6 +96,7 @@ def cmd_rank(a):
 
 def cmd_study(a):
     t0 = time.time()
+    gates = [float(g) for g in a.gates.split(",") if g]
     rk = np.load(a.rank)
     meta = json.loads(str(rk["meta"]))
     ranked = rk["ranked"]
@@ -115,7 +116,7 @@ def cmd_study(a):
     tgt = cap.target
     ok = tgt >= 0
     ti = np.array([pos.get(int(t), -1) for t in tgt])
-    res = {N: {"hit": np.zeros(n, bool), "ghit": np.zeros(n, bool), "oov": 0} for N in sizes}
+    res = {N: {"hit": np.zeros(n, bool), "ghit": np.zeros(n, bool), "p": np.zeros(n, np.float32), "oov": 0} for N in sizes}
     gpu_same = 0
     for s0 in range(0, n, a.chunk):
         idx = np.arange(s0, min(n, s0 + a.chunk))
@@ -131,6 +132,7 @@ def cmd_study(a):
             hit = t_ok & (ti[idx] == top)
             res[N]["hit"][idx] = hit
             res[N]["ghit"][idx] = hit & (p >= a.min_p)
+            res[N]["p"][idx] = p
             res[N]["oov"] += int((t_ok & ((ti[idx] < 0) | ~in_n[N][np.maximum(ti[idx], 0)])).sum())
         print(f"  {idx[-1] + 1}/{n} steps ({time.time() - t0:.0f} s)", flush=True)
     md = int(cap.depth.max()) + 1
@@ -140,8 +142,9 @@ def cmd_study(a):
     print(f"\n{n} steps, {nok} with an emitted target; the exact head's top-1 equals the GPU's (2-bit proxy + rescore) "
           f"draft on {gpu_same / n:.4f}")
     print(f"{'rows':>6s} {'MiB proxy':>9s}  {'oov':>6s}  {'accept':>6s}  {'gated':>6s}  {'E[L]':>6s}  {'gE[L]':>6s}  "
-          f"gE[L] vs {sizes[-1]}  per-depth gated (prefix-correct)")
+          f"gE[L] vs {sizes[-1]}  " + "".join(f"p>={g:<4} vs{sizes[-1]:<6d}" for g in gates) + " per-depth gated (prefix-correct)")
     ref = None
+    refs = {}
     for N in reversed(sizes):
         r = res[N]
         g_k, a_k = [], []
@@ -150,14 +153,24 @@ def cmd_study(a):
             a_k.append(float(r["hit"][sel].mean()) if sel.any() else 0.0)
             g_k.append(float(r["ghit"][sel].mean()) if sel.any() else 0.0)
         el, eg = float(np.sum(np.cumprod(a_k))), float(np.sum(np.cumprod(g_k)))
+        egs = {}
+        for g in gates:
+            gk = []
+            for k in range(md):
+                sel = (cap.depth == k) & cap.pc & ok
+                gk.append(float((r["hit"][sel] & (r["p"][sel] >= g)).mean()) if sel.any() else 0.0)
+            egs[str(g)] = float(np.sum(np.cumprod(gk)))
         ref = eg if ref is None else ref
+        refs = refs or dict(egs)
         o = {"oov": r["oov"] / nok, "accept": float(r["hit"].sum()) / nok, "gated": float(r["ghit"].sum()) / nok, "EL": el,
-             "EL_gated": eg, "gacc_depth_pc": g_k, "acc_depth_pc": a_k, "proxy_mib": N * 800 / 2 ** 20}
+             "EL_gated": eg, "EL_gated_at": egs, "gacc_depth_pc": g_k, "acc_depth_pc": a_k, "proxy_mib": N * 800 / 2 ** 20}
         out[str(N)] = o
     for N in sizes:
         o = out[str(N)]
         print(f"{N:6d} {o['proxy_mib']:9.1f}  {o['oov']:.4f}  {o['accept']:.4f}  {o['gated']:.4f}  {o['EL']:.3f}  "
-              f"{o['EL_gated']:.3f}  {(o['EL_gated'] / ref - 1) * 100:+6.2f}%      " + " ".join(f"{x:.3f}" for x in o["gacc_depth_pc"]))
+              f"{o['EL_gated']:.3f}  {(o['EL_gated'] / ref - 1) * 100:+6.2f}%      "
+              + "".join(f"{o['EL_gated_at'][str(g)]:.3f} {(o['EL_gated_at'][str(g)] / refs[str(g)] - 1) * 100:+6.2f}%  " for g in gates)
+              + " ".join(f"{x:.3f}" for x in o["gacc_depth_pc"]))
     if a.out:
         Path(a.out).write_text(json.dumps(out, indent=1))
     return 0
@@ -189,6 +202,7 @@ def main() -> int:
     s.add_argument("--cap", required=True)
     s.add_argument("--sizes", default="8192,12288,16384,20480,24576,32768,40525")
     s.add_argument("--min-p", type=float, default=0.7)
+    s.add_argument("--gates", default="0.4,0.5,0.7")
     s.add_argument("--src", default=str(Path.home() / "Strata-data/mtp"))
     s.add_argument("--rt", default=str(Path.home() / "Strata-data/mtp/rt"))
     s.add_argument("--vocab", default=str(ROOT / "data/draft_vocab_en.bin"))

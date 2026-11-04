@@ -468,7 +468,7 @@ def cmd_score(a):
     pos = {int(t): i for i, t in enumerate(fx.vocab)}
     res = {v: {"top_ref": 0, "acc": 0, "acc_j": [0, 0], "n_j": [0, 0], "lp": 0.0, "conf": 0.0, "kl": 0.0, "acc_gated": 0,
                "drafted_gated": 0, "gpu_same": 0, "hit": np.zeros(n, bool), "ghit": np.zeros(n, bool),
-               "pass": np.zeros(n, bool)} for v in names}
+               "pass": np.zeros(n, bool), "conf_all": np.zeros(n, np.float32)} for v in names}
     tot = 0
     for s0 in range(0, n, a.chunk):
         idx = np.arange(s0, min(n, s0 + a.chunk))
@@ -496,6 +496,7 @@ def cmd_score(a):
             if vi > 0:
                 r["kl"] += float((np.exp(ref_lsm) * (ref_lsm - lsm)).sum())
             gate = conf >= a.min_p
+            r["conf_all"][idx] = conf
             r["hit"][idx] = ok & (top == tgt)
             r["pass"][idx] = gate
             r["ghit"][idx] = gate & ok & (top == tgt)
@@ -525,18 +526,26 @@ def cmd_score(a):
     md = int(cap.depth.max()) + 1 if len(cap) else 1
     ok_all = cap.target >= 0
     print(f"\nprefix-correct steps per depth: " + " ".join(str(int(((cap.depth == k) & cap.pc & ok_all).sum())) for k in range(md)))
-    print(f"{'variant':58s} E[L]   E[L|p>={a.min_p}]   per-depth acceptance (prefix-correct)")
+    gates = [float(g) for g in a.gates.split(",") if g]
+    print(f"{'variant':58s} E[L]   E[L|p>={a.min_p}]  " + "".join(f"p>={g:<5}" for g in gates)
+          + " per-depth acceptance (prefix-correct)")
     for v in names:
         r = res[v]
         a_k, g_k = [], []
+        gk = {g: [] for g in gates}
         for k in range(md):
             sel = (cap.depth == k) & cap.pc & ok_all
             a_k.append(float(r["hit"][sel].mean()) if sel.any() else 0.0)
             g_k.append(float(r["ghit"][sel].mean()) if sel.any() else 0.0)
+            for g in gates:
+                gk[g].append(float((r["hit"][sel] & (r["conf_all"][sel] >= g)).mean()) if sel.any() else 0.0)
         el = float(np.sum(np.cumprod(a_k)))
         eg = float(np.sum(np.cumprod(g_k)))
-        out[v].update({"acc_depth_pc": a_k, "gacc_depth_pc": g_k, "EL": el, "EL_gated": eg})
-        print(f"{v[-58:]:58s} {el:.3f}  {eg:.3f}           " + " ".join(f"{x:.3f}" for x in a_k))
+        egs = {g: float(np.sum(np.cumprod(gk[g]))) for g in gates}
+        out[v].update({"acc_depth_pc": a_k, "gacc_depth_pc": g_k, "EL": el, "EL_gated": eg,
+                       "EL_gated_at": {str(g): egs[g] for g in gates}})
+        print(f"{v[-58:]:58s} {el:.3f}  {eg:.3f}         " + "".join(f"{egs[g]:<8.3f}" for g in gates)
+              + " ".join(f"{x:.3f}" for x in a_k))
     pref = names[1] if len(names) > 1 else names[0]   # paired against the first non-BF16 variant (McNemar counts)
     print(f"\npaired vs {pref}: steps this variant's draft is accepted and {pref}'s is not (+), and the reverse (-); "
           f"the same for gated drafts")
@@ -615,6 +624,7 @@ def main():
     ap.add_argument("--variants", default="rt:" + str(Path.home() / "Strata-data/mtp/rt"))
     ap.add_argument("--imatrix")
     ap.add_argument("--min-p", type=float, default=0.7)
+    ap.add_argument("--gates", default="0.4,0.5,0.7", help="score: gated E[L] at each of these draft thresholds too")
     ap.add_argument("--base", default="s2")
     ap.add_argument("--cand", default="q:q4_0/q4_0")
     ap.add_argument("--max-per-expert", type=int, default=400)
