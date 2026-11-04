@@ -32,14 +32,23 @@ THERE IS A ROUTE WITH NO KERNEL WORK, AND IT GOES FIRST
   Inferred:
     N/Q2_0/Q4_0          ~69 us
     S2Q4D on the S2 kernel's 314 GB/s   ~59 us
-  The difference is ~10 us per step, about 55 us per round (5.5 steps).  The pipelined decode hides the drafter
-  chain: CL->CD is 3.7-4.0 ms under stage 1's ~10 ms window.  q4n's +33 us per step cost no tok/s in AB1.
+  The difference is ~10 us per step, about 55 us per round (5.5 steps).
 
-  So: A/B q38-native-q2q4-gptq-c first.  Build the kernel below only if the route's quality holds AND one of
-  these is true:
-    - the chain's timing shows the native path is not hidden (e.g. a config where draft() sits on the critical
-      path);
-    - the S2 arena layout is needed for VRAM reasons.
+  The chain is NOT hidden on agent decode (coordinator, qwen38-windowSTALL pipeline traces):
+    - stage 0 is idle for 19% of agent decode;
+    - 10.3-11.1% of decode is gaps that end within 0.3 ms of chain-done (mean ~3.45 ms, ~1,500 windows a run);
+    - the guessed window's chain arrives late on 84-90% of speculative windows.
+  The 3.7-4.0 ms average sits under stage 1's ~10 ms window, but the tail paces stage 0.  So every microsecond
+  per drafter step pays on agent decode; edit decode barely sees it.  q4n won +2.3% in AB1 despite its +33 us
+  per step: its acceptance gain outweighed the longer chain.  The same kernel cost would buy more on a format
+  whose step is cheaper.
+
+  Order:
+    1. Test q38-native-q2q4-gptq-c offline and in an A/B; it costs no kernel work and settles the quality.
+    2. Rank this kernel once the queued CHN window lands.  CHN (STRATA_PL_GUESS_T=2/1) measures what a shorter
+       chain buys, which prices the ~10 us per step the kernel saves over the native route.
+  The same traces also argue for a faster native Q4_0 kernel.  The microbench already showed native Q4_0 slower
+  than IQ3_S at every T, and that is q4n's cost too.
 
 KERNEL PLAN (if built)
   Blob layout (planar like S2; every offset a multiple of 16 B; blob sizes are multiples of 1024 B):
