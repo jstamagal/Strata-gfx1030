@@ -277,6 +277,17 @@ class Variant:
                 self.lo_slot = {e: i for i, e in enumerate(lo)}
                 self.hi_slot = {e: i for i, e in enumerate(hi)}
             self.ex = np.memmap(self.rt / "experts.bin", dtype=np.uint8, mode="r")
+        elif spec.startswith("tier:"):   # tier:FILE - JSON {"default": SPEC, "tiers": [[SPEC, [expert ids]], ...]}
+            t = json.loads(Path(spec[5:]).read_text())
+            self.default = Variant(t["default"], src, gg, imat, floor)
+            self.tier_of = {}
+            for sp, ids in t["tiers"]:
+                v = Variant(sp, src, gg, imat, floor)
+                for e in ids:
+                    self.tier_of[int(e)] = v
+        elif spec.startswith("gud:"):   # gud:GU_SPEC|D_SPEC - gate/up from one variant, down from another
+            gs, ds = spec[4:].split("|", 1)
+            self.gu_v, self.d_v = Variant(gs, src, gg, imat, floor), Variant(ds, src, gg, imat, floor)
         elif spec.startswith("mix:"):
             base, rest = spec[4:].split("+", 1)
             hiv, ids = rest.rsplit(":", 1)
@@ -298,6 +309,11 @@ class Variant:
             return self.src.expert(e)
         if s.startswith("mix:"):
             return (self.hiv if e in self.hi else self.base).expert(e)
+        if s.startswith("tier:"):
+            return self.tier_of.get(e, self.default).expert(e)
+        if s.startswith("gud:"):
+            g, u, _ = self.gu_v.expert(e)
+            return g, u, self.d_v.expert(e)[2]
         if s.startswith("rt:"):
             if e in self.hi_slot:
                 L = native_layout(self.gu_t, self.d_t, self.gg)

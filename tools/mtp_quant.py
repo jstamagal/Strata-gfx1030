@@ -47,7 +47,7 @@ import numpy as np
 
 H, FF, NE = 2560, 640, 512
 BLOB = 3 * (H * FF * 18 // 64)
-TYPES = {"q2_0": 42, "q4_0": 2, "q4_1": 3, "q5_0": 6, "q5_1": 7, "q8_0": 8, "iq4_nl": 20, "iq4_xs": 23, "iq3_s": 21,
+TYPES = {"iq1_s": 19, "iq1_m": 29, "q2_0": 42, "q4_0": 2, "q4_1": 3, "q5_0": 6, "q5_1": 7, "q8_0": 8, "iq4_nl": 20, "iq4_xs": 23, "iq3_s": 21,
          "iq3_xxs": 18, "iq2_s": 22, "iq2_xs": 17, "iq2_xxs": 16, "q4_k": 12, "q5_k": 13, "q6_k": 14}
 NAMES = {v: k for k, v in TYPES.items()}
 PROJ = ["fc_embedding.weight", "fc_hidden.weight", "self_attn.q_proj.weight", "self_attn.k_proj.weight",
@@ -327,6 +327,13 @@ def main() -> int:
             X, w = routes.of(e)
             gq, uq, dq, orel = mtp_gptq.expert(g, u, d, X, w, gt, dt, a.gptq_shrink, routes.glob, a.gptq_beta, a.gptq_damp,
                                                       a.gptq_act_order)
+        elif routes is not None and native and dt in mtp_gptq.FMT and len(routes.by_e[e][0]) >= a.gptq_min:
+            # gate/up in a format GPTQ does not write (i-quants: importance-weighted RTN), down by GPTQ through them
+            from gguf_dq import dequant   # noqa: E402
+            gq, uq = quant_rows(gg, gu_t, g, ig), quant_rows(gg, gu_t, u, ig)
+            X, w = routes.of(e)
+            dq, orel = mtp_gptq.expert_down(g, u, d, dequant(gt, gq, H), dequant(gt, uq, H), X, w, dt, a.gptq_shrink,
+                                            a.gptq_damp, a.gptq_act_order)
         elif native:   # [gate rows | up rows | down rows], GGUF row blocks
             gq, uq, dq = quant_rows(gg, gu_t, g, ig), quant_rows(gg, gu_t, u, ig), quant_rows(gg, d_t, d, idn)
         else:          # S2 Q2_0

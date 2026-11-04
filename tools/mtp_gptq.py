@@ -206,3 +206,18 @@ def expert(g, u, d, X, w, t_gu, t_d, shrink, glob, beta, damp, act_order=False):
     got = (hq @ Qd.T) * w[:, None]
     rel = float(np.linalg.norm(got - ref) / max(np.linalg.norm(ref), 1e-30))
     return pgu[:FF], pgu[FF:], pd, rel
+
+
+def expert_down(g, u, d, Qg, Qu, X, w, t_d, shrink, damp, act_order=False):
+    """gate/up quantized elsewhere (Qg, Qu: their dequantized rows, e.g. an i-quant with an importance matrix): GPTQ on
+    the down projection alone, its Hessian from the hidden activation through the quantized gate/up -> (down rows
+    packed, the route-weighted output error vs BF16)"""
+    hq = silu(X @ Qg.T) * (X @ Qu.T)
+    Hd = hessian(hq, w, shrink)
+    if not np.isfinite(Hd).all() or np.trace(Hd) <= 0:
+        Hd = np.eye(FF)
+    cd, sd, Qd = gptq(d, Hd, t_d, damp, act_order=act_order)
+    h = silu(X @ g.T) * (X @ u.T)
+    ref = (h @ d.T) * w[:, None]
+    got = (hq @ Qd.T) * w[:, None]
+    return pack(cd, sd, t_d), float(np.linalg.norm(got - ref) / max(np.linalg.norm(ref), 1e-30))
