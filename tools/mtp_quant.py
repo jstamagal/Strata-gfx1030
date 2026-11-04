@@ -16,6 +16,10 @@ engine's native grouped kernels take, optionally activation-weighted (an imatrix
                           fc_embedding, fc_hidden, k_proj, v_proj at q8_0)
   --experts-from DIR      take experts.bin / experts.txt from another runtime dir as they are (hard links), for a
                           dense-only variant
+  --lo-from DIR, --hi-from DIR
+                          take the S2 experts' blobs from DIR (an all-S2 rt dir) / the native ones from DIR (an
+                          all-native rt dir of the same GU/D) instead of quantizing: a mixed table assembled from two
+                          finished builds
   --gptq CAP[,CAP]        GPTQ (tools/mtp_gptq.py) for every Q2_0 / Q4_0 / Q8_0 expert matrix, each expert's Hessian
                           from its own recorded routes in these STRATA_MTP_CAPTURE dirs (--gptq-shrink toward the
                           diagonal, --gptq-beta blend with all steps' inputs, --gptq-damp, --gptq-act-order); experts with fewer than
@@ -213,6 +217,8 @@ def main() -> int:
     ap.add_argument("--ggml-lib")
     ap.add_argument("--jobs", type=int, default=8)
     ap.add_argument("--experts-from")
+    ap.add_argument("--lo-from")
+    ap.add_argument("--hi-from")
     ap.add_argument("--gptq")
     ap.add_argument("--gptq-shrink", type=float, default=0.1)
     ap.add_argument("--gptq-beta", type=float, default=0.1)
@@ -242,7 +248,7 @@ def main() -> int:
             hi = {int(v) for v in Path(spec[2]).read_text().split()}
     elif mode != "s2":
         raise SystemExit(f"--experts {a.experts}: s2 | native:GU/D | mixed:GU/D:FILE")
-    imat = np.load(a.imatrix) if a.imatrix else None
+    imat = dict(np.load(a.imatrix)) if a.imatrix else None
 
     def imp_of(key: str, e: int | None):
         if imat is None:
@@ -273,9 +279,27 @@ def main() -> int:
                           "steps": int(len(routes.x))}
         print(f"gptq: {len(routes.x)} recorded steps from {a.gptq}", flush=True)
 
+    lo_src = hi_src = None
+    if a.lo_from:
+        assert not (Path(a.lo_from) / "experts.txt").exists(), "--lo-from wants an all-S2 rt dir"
+        lo_src = np.memmap(Path(a.lo_from) / "experts.bin", dtype=np.uint8, mode="r")
+        assert lo_src.size == NE * BLOB
+        report["lo_from"] = a.lo_from
+    if a.hi_from:
+        f0 = (Path(a.hi_from) / "experts.txt").read_text().split()
+        assert f0[:4] == ["format", "native", str(gu_t), str(d_t)], f"--hi-from: {a.hi_from} is not native {gu_t}/{d_t}"
+        hi_src = np.memmap(Path(a.hi_from) / "experts.bin", dtype=np.uint8, mode="r")
+        assert hi_src.size % NE == 0
+        report["hi_from"] = a.hi_from
+
     def one(job):
         """(expert, native?) -> (blob bytes, sampled relative errors or None, GPTQ output rel err or None)"""
         e, native = job
+        if native and hi_src is not None:
+            nb = hi_src.size // NE
+            return bytes(hi_src[e * nb: (e + 1) * nb]), None, None
+        if not native and lo_src is not None:
+            return bytes(lo_src[e * BLOB: (e + 1) * BLOB]), None, None
         g, u, d = src.expert(e)
         ig, idn = imp_of("gu", e), imp_of("down", e)
         gt, dt = (gu_t, d_t) if native else (42, 42)

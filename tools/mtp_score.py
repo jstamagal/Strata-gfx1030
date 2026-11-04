@@ -417,7 +417,7 @@ def cmd_imatrix(a):
 
 def cmd_score(a):
     src, cap, fx, gg = load_common(a)
-    imat = np.load(a.imatrix) if a.imatrix else None
+    imat = dict(np.load(a.imatrix)) if a.imatrix else None
     names = a.variants.split(",")
     if names[0] != "bf16":
         names.insert(0, "bf16")
@@ -518,7 +518,7 @@ def cmd_rank(a):
     """per expert: the route-weighted output error of the base and the candidate format against BF16, on the steps
     that routed it; gain = the error removed, per extra byte"""
     src, cap, fx, gg = load_common(a, need_head=False)
-    imat = np.load(a.imatrix) if a.imatrix else None
+    imat = dict(np.load(a.imatrix)) if a.imatrix else None
     base, cand = Variant(a.base, src, gg, imat), Variant(a.cand, src, gg, imat)
     n = len(cap)
     idx = np.arange(n)
