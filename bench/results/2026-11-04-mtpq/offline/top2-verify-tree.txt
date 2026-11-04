@@ -1,0 +1,51 @@
+
+rt:/home/ronald_rump/Strata-data/mtp/rt on cap/agentB: prefix-correct steps 4473, top-1 accepted 3691, rejected 782 (of which the target is outside the draft vocabulary: 112)
+  all depths: P(top-2 == target | top-1 rejected) = 0.422, mean top-2 prob on those steps 0.167, mean top-1 prob 0.643
+  depth 0: rejected  226  P(top-2 hit) 0.394  mean p2 0.175
+  depth 1: rejected  172  P(top-2 hit) 0.384  mean p2 0.166
+  depth 2: rejected  140  P(top-2 hit) 0.450  mean p2 0.167
+  depth 3: rejected  119  P(top-2 hit) 0.479  mean p2 0.162
+  depth 4: rejected   70  P(top-2 hit) 0.414  mean p2 0.154
+  depth 5: rejected   27  P(top-2 hit) 0.370  mean p2 0.151
+  depth 6: rejected   28  P(top-2 hit) 0.571  mean p2 0.177
+  top-1 prob [0.0, 0.4): rejected  142  P(top-2 hit) 0.225  mean p2 0.192
+  top-1 prob [0.4, 0.7): rejected  312  P(top-2 hit) 0.449  mean p2 0.256
+  top-1 prob [0.7, 1.0): rejected  328  P(top-2 hit) 0.482  mean p2 0.072
+
+bf16 on cap/agentB: prefix-correct steps 4473, top-1 accepted 3721, rejected 752 (of which the target is outside the draft vocabulary: 112)
+  all depths: P(top-2 == target | top-1 rejected) = 0.418, mean top-2 prob on those steps 0.177, mean top-1 prob 0.645
+  depth 0: rejected  223  P(top-2 hit) 0.422  mean p2 0.187
+  depth 1: rejected  169  P(top-2 hit) 0.391  mean p2 0.172
+  depth 2: rejected  132  P(top-2 hit) 0.394  mean p2 0.171
+  depth 3: rejected  115  P(top-2 hit) 0.461  mean p2 0.175
+  depth 4: rejected   62  P(top-2 hit) 0.435  mean p2 0.171
+  depth 5: rejected   25  P(top-2 hit) 0.400  mean p2 0.189
+  depth 6: rejected   26  P(top-2 hit) 0.462  mean p2 0.158
+  top-1 prob [0.0, 0.4): rejected  128  P(top-2 hit) 0.180  mean p2 0.207
+  top-1 prob [0.4, 0.7): rejected  314  P(top-2 hit) 0.481  mean p2 0.265
+  top-1 prob [0.7, 1.0): rejected  310  P(top-2 hit) 0.452  mean p2 0.075
+
+rt:/home/ronald_rump/Strata-data/mtp/rt on cap/edit: prefix-correct steps 856, top-1 accepted 802, rejected 54 (of which the target is outside the draft vocabulary: 17)
+  all depths: P(top-2 == target | top-1 rejected) = 0.278, mean top-2 prob on those steps 0.141, mean top-1 prob 0.711
+  depth 0: rejected   10  P(top-2 hit) 0.100  mean p2 0.148
+  depth 1: rejected   10  P(top-2 hit) 0.300  mean p2 0.144
+  depth 2: rejected    8  P(top-2 hit) 0.500  mean p2 0.135
+  depth 3: rejected   10  P(top-2 hit) 0.200  mean p2 0.166
+  depth 4: rejected    1  P(top-2 hit) 1.000  mean p2 0.439
+  depth 5: rejected    6  P(top-2 hit) 0.500  mean p2 0.137
+  depth 6: rejected    9  P(top-2 hit) 0.111  mean p2 0.075
+  top-1 prob [0.0, 0.4): rejected    6  P(top-2 hit) 0.167  mean p2 0.193
+  top-1 prob [0.4, 0.7): rejected   19  P(top-2 hit) 0.263  mean p2 0.255
+  top-1 prob [0.7, 1.0): rejected   29  P(top-2 hit) 0.310  mean p2 0.055
+
+bf16 on cap/edit: prefix-correct steps 856, top-1 accepted 805, rejected 51 (of which the target is outside the draft vocabulary: 17)
+  all depths: P(top-2 == target | top-1 rejected) = 0.216, mean top-2 prob on those steps 0.150, mean top-1 prob 0.722
+  depth 0: rejected    9  P(top-2 hit) 0.000  mean p2 0.198
+  depth 1: rejected   10  P(top-2 hit) 0.200  mean p2 0.146
+  depth 2: rejected    8  P(top-2 hit) 0.500  mean p2 0.127
+  depth 3: rejected    9  P(top-2 hit) 0.111  mean p2 0.186
+  depth 5: rejected    6  P(top-2 hit) 0.500  mean p2 0.183
+  depth 6: rejected    9  P(top-2 hit) 0.111  mean p2 0.072
+  top-1 prob [0.0, 0.4): rejected    5  P(top-2 hit) 0.000  mean p2 0.194
+  top-1 prob [0.4, 0.7): rejected   17  P(top-2 hit) 0.176  mean p2 0.276
+  top-1 prob [0.7, 1.0): rejected   29  P(top-2 hit) 0.276  mean p2 0.069
