@@ -221,3 +221,42 @@ def expert_down(g, u, d, Qg, Qu, X, w, t_d, shrink, damp, act_order=False):
     ref = (h @ d.T) * w[:, None]
     got = (hq @ Qd.T) * w[:, None]
     return pack(cd, sd, t_d), float(np.linalg.norm(got - ref) / max(np.linalg.norm(ref), 1e-30))
+
+
+def gptq_vq(W, Hm, quant_block, damp=0.01, B=256):
+    """GPTQ for a block (vector) quantizer whose scale and codes span B columns (an i-quant's 256-value super-block):
+    each block of B columns is quantized whole by quant_block(Wb [rows, B], importance [B]) -> (packed [rows, bytes],
+    dequantized [rows, B]), with the Hessian's diagonal on those columns as its importance, and its error is pushed
+    onto the columns not yet quantized by the block OBS update (W_rest -= E Hinv_bb^-1 Hinv_b,rest; Hinv_rest becomes
+    its Schur complement).  -> (packed rows [rows, n/B*bytes], dequantized Q [rows, n])"""
+    W = W.astype(np.float64).copy()
+    rows, n = W.shape
+    H = Hm.astype(np.float64).copy()
+    dead = np.diag(H) <= 0
+    H[dead, dead] = 1.0
+    W[:, dead] = 0.0
+    H[np.diag_indices_from(H)] += damp * float(np.mean(np.diag(H)))
+    Hinv = np.linalg.inv(H)
+    Hinv = (Hinv + Hinv.T) * 0.5
+    packed, Q = [], np.zeros_like(W)
+    for b0 in range(0, n, B):
+        b1 = b0 + B
+        imp = np.diag(H)[b0:b1].copy()
+        pb, qb = quant_block(W[:, b0:b1].astype(np.float32), imp.astype(np.float32))
+        packed.append(pb)
+        Q[:, b0:b1] = qb
+        if b1 < n:
+            E = W[:, b0:b1] - qb
+            S = np.linalg.solve(Hinv[b0:b1, b0:b1], Hinv[b0:b1, b1:])     # Hinv_bb^-1 Hinv_b,rest
+            W[:, b1:] -= E @ S
+            Hinv[b1:, b1:] -= Hinv[b1:, b0:b1] @ S
+    return np.concatenate(packed, axis=1), Q.astype(np.float32)
+
+
+def expert_vq(g, u, d, X, w, quant_block, t_d, shrink, glob, beta, damp, act_order=False, B=256):
+    """gate/up by gptq_vq (an i-quant through quant_block), down by GPTQ in t_d through the quantized gate/up ->
+    (gate rows, up rows, down rows, route-weighted output rel err vs BF16)"""
+    Hgu = hessian(X, w, shrink, glob, beta)
+    pgu, Qgu = gptq_vq(np.concatenate([g, u]), Hgu, quant_block, damp, B)
+    pd, rel = expert_down(g, u, d, Qgu[:FF], Qgu[FF:], X, w, t_d, shrink, damp, act_order)
+    return pgu[:FF], pgu[FF:], pd, rel

@@ -240,6 +240,8 @@ def main() -> int:
     ap.add_argument("--gptq-damp", type=float, default=0.01)
     ap.add_argument("--gptq-min", type=int, default=16)
     ap.add_argument("--gptq-act-order", action="store_true")
+    ap.add_argument("--gptq-gu-rtn", action="store_true",
+                    help="i-quant gate/up: importance-weighted RTN (GPTQ on down only) instead of block GPTQ (mtp_gptq.gptq_vq)")
     ap.add_argument("--gptq-max-steps", type=int, default=0, help="a uniform subsample of the recorded steps (RAM: 10 KB each)")
     ap.add_argument("--draft-vocab", default=str(Path.home() / "Strata-data/mtp/rt/draft_vocab.bin"))
     a = ap.parse_args()
@@ -291,7 +293,7 @@ def main() -> int:
         import mtp_gptq   # noqa: E402  (tools/mtp_gptq.py)
         routes = mtp_gptq.Routes(a.gptq.split(","), a.gptq_max_steps)
         report["gptq"] = {"cap": a.gptq, "shrink": a.gptq_shrink, "beta": a.gptq_beta, "damp": a.gptq_damp,
-                          "min_routes": a.gptq_min, "act_order": a.gptq_act_order,
+                          "min_routes": a.gptq_min, "act_order": a.gptq_act_order, "gu_iquant": "rtn" if a.gptq_gu_rtn else "block_gptq",
                           "steps": int(len(routes.x))}
         print(f"gptq: {len(routes.x)} recorded steps from {a.gptq}", flush=True)
 
@@ -330,10 +332,17 @@ def main() -> int:
         elif routes is not None and native and dt in mtp_gptq.FMT and len(routes.by_e[e][0]) >= a.gptq_min:
             # gate/up in a format GPTQ does not write (i-quants: importance-weighted RTN), down by GPTQ through them
             from gguf_dq import dequant   # noqa: E402
-            gq, uq = quant_rows(gg, gu_t, g, ig), quant_rows(gg, gu_t, u, ig)
             X, w = routes.of(e)
-            dq, orel = mtp_gptq.expert_down(g, u, d, dequant(gt, gq, H), dequant(gt, uq, H), X, w, dt, a.gptq_shrink,
-                                            a.gptq_damp, a.gptq_act_order)
+            if a.gptq_gu_rtn or H % 256:
+                gq, uq = quant_rows(gg, gu_t, g, ig), quant_rows(gg, gu_t, u, ig)
+                dq, orel = mtp_gptq.expert_down(g, u, d, dequant(gt, gq, H), dequant(gt, uq, H), X, w, dt, a.gptq_shrink,
+                                                a.gptq_damp, a.gptq_act_order)
+            else:   # block GPTQ over the i-quant's 256-value super-blocks, the Hessian's diagonal as its importance
+                def qblock(wb, impb):
+                    p = gg.quantize(gt, wb, impb)
+                    return p, dequant(gt, p, wb.shape[1])
+                gq, uq, dq, orel = mtp_gptq.expert_vq(g, u, d, X, w, qblock, dt, a.gptq_shrink, routes.glob, a.gptq_beta,
+                                                      a.gptq_damp, a.gptq_act_order)
         elif native:   # [gate rows | up rows | down rows], GGUF row blocks
             gq, uq, dq = quant_rows(gg, gu_t, g, ig), quant_rows(gg, gu_t, u, ig), quant_rows(gg, d_t, d, idn)
         else:          # S2 Q2_0
