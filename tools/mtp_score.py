@@ -71,9 +71,6 @@ class Cap:
             for i in range(hdr.shape[0]):
                 rows.append((pi, i, int(seqs[i]), int(hdr[i, 3]), int(hdr[i, 4]), float(hdr[i, 5:6].view(np.float32)[0]),
                              int(req_by_seq[i])))
-        if max_steps and len(rows) > max_steps:   # a uniform subset (fixed seed), in record order
-            keep = np.sort(np.random.default_rng(1234).choice(len(rows), max_steps, replace=False))
-            rows = [rows[i] for i in keep]
         self.rows = rows
         # tokens per (part, request): cell -> token
         self.tok = {}
@@ -97,13 +94,24 @@ class Cap:
                                np.int64)
         self.gpu_out = np.array([o for (pi, i, s, c, o, pr, r) in self.rows], np.int64)
         self.gpu_prob = np.array([pr for (pi, i, s, c, o, pr, r) in self.rows], np.float32)
-        # the chain step: a record whose cell is the previous record's + 1 in the same request (draft 2 of a round)
-        j = np.zeros(len(self.rows), np.int8)
-        for n in range(1, len(self.rows)):
+        # the chain: a record whose cell is the previous record's + 1 in the same request continues its chain (depth
+        # + 1); prefix-correct: every earlier draft of this chain was the emitted token, so this step's input token is
+        # the true one (the replay is then the drafter's real situation, not a continuation of a wrong draft)
+        n_all = len(self.rows)
+        depth = np.zeros(n_all, np.int16)
+        pc = np.ones(n_all, bool)
+        for n in range(1, n_all):
             a, b = self.rows[n - 1], self.rows[n]
             if a[0] == b[0] and a[6] == b[6] and b[3] == a[3] + 1 and b[2] == a[2] + 1:
-                j[n] = 1
-        self.j = j
+                depth[n] = depth[n - 1] + 1
+                pc[n] = pc[n - 1] and self.target[n - 1] >= 0 and self.gpu_out[n - 1] == self.target[n - 1]
+        self.depth, self.pc = depth, pc
+        self.j = (depth > 0).astype(np.int8)
+        if max_steps and n_all > max_steps:   # a uniform subset (fixed seed), in record order
+            keep = np.sort(np.random.default_rng(1234).choice(n_all, max_steps, replace=False))
+            self.rows = [self.rows[i] for i in keep]
+            for f in ("target", "gpu_out", "gpu_prob", "depth", "pc", "j"):
+                setattr(self, f, getattr(self, f)[keep])
 
     def __len__(self):
         return len(self.rows)
@@ -423,7 +431,8 @@ def cmd_score(a):
     del mixed
     pos = {int(t): i for i, t in enumerate(fx.vocab)}
     res = {v: {"top_ref": 0, "acc": 0, "acc_j": [0, 0], "n_j": [0, 0], "lp": 0.0, "conf": 0.0, "kl": 0.0, "acc_gated": 0,
-               "drafted_gated": 0, "gpu_same": 0, "hit": np.zeros(n, bool), "ghit": np.zeros(n, bool)} for v in names}
+               "drafted_gated": 0, "gpu_same": 0, "hit": np.zeros(n, bool), "ghit": np.zeros(n, bool),
+               "pass": np.zeros(n, bool)} for v in names}
     tot = 0
     for s0 in range(0, n, a.chunk):
         idx = np.arange(s0, min(n, s0 + a.chunk))
@@ -452,6 +461,7 @@ def cmd_score(a):
                 r["kl"] += float((np.exp(ref_lsm) * (ref_lsm - lsm)).sum())
             gate = conf >= a.min_p
             r["hit"][idx] = ok & (top == tgt)
+            r["pass"][idx] = gate
             r["ghit"][idx] = gate & ok & (top == tgt)
             r["drafted_gated"] += int((gate & ok).sum())
             r["acc_gated"] += int((gate & ok & (top == tgt)).sum())
@@ -474,6 +484,23 @@ def cmd_score(a):
         o = out[v]
         print(f"{v[-58:]:58s} {o['top1_vs_bf16']:.4f}  {o['accept']:.4f}  {o['accept_j0']:.4f}  {o['accept_j1']:.4f}  "
               f"{o['logp_target']:.4f}  {o['conf']:.4f}  {o['kl']:.5f}  {o['gated_drafted']:.4f} {o['gated_accept']:.4f}")
+    # per chain depth, on prefix-correct steps: P(accepted), P(accepted and p >= min_p); the accepted length a round
+    # would get, sum_k prod_{i<=k} a_i (teacher-forced: each depth on the live drafter's own chain state)
+    md = int(cap.depth.max()) + 1 if len(cap) else 1
+    ok_all = cap.target >= 0
+    print(f"\nprefix-correct steps per depth: " + " ".join(str(int(((cap.depth == k) & cap.pc & ok_all).sum())) for k in range(md)))
+    print(f"{'variant':58s} E[L]   E[L|p>={a.min_p}]   per-depth acceptance (prefix-correct)")
+    for v in names:
+        r = res[v]
+        a_k, g_k = [], []
+        for k in range(md):
+            sel = (cap.depth == k) & cap.pc & ok_all
+            a_k.append(float(r["hit"][sel].mean()) if sel.any() else 0.0)
+            g_k.append(float(r["ghit"][sel].mean()) if sel.any() else 0.0)
+        el = float(np.sum(np.cumprod(a_k)))
+        eg = float(np.sum(np.cumprod(g_k)))
+        out[v].update({"acc_depth_pc": a_k, "gacc_depth_pc": g_k, "EL": el, "EL_gated": eg})
+        print(f"{v[-58:]:58s} {el:.3f}  {eg:.3f}           " + " ".join(f"{x:.3f}" for x in a_k))
     pref = names[1] if len(names) > 1 else names[0]   # paired against the first non-BF16 variant (McNemar counts)
     print(f"\npaired vs {pref}: steps this variant's draft is accepted and {pref}'s is not (+), and the reverse (-); "
           f"the same for gated drafts")
