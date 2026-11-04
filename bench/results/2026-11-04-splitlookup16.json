@@ -1,0 +1,59 @@
+{
+  "experiment": "test split lookup16 on main Strata Qwen3.8-Flash-Next IQ3_S",
+  "date": "2026-11-04",
+  "branch": "basalt38/split-lookup16",
+  "base_commit": "02c1f2719",
+  "status": "code written and statically reviewed; build held until coordinator releases window13",
+  "restrictions": ["no build/configure/link before release", "no GPU or target-model runs by this agent", "no subagents", "no /tmp", "no main/build-hip/live-config changes", "no push"],
+  "implementation": {
+    "enable": "--lookup-max-t 16 (15 is also supported), or STRATA_PL_LOOKUP_MAX_T=16 on explicit/automatic pipeline selection",
+    "default": "unchanged: no default long lookup on HIP or a layer split",
+    "gate": "match >=32 plus two consecutive fully accepted lookup windows of at least8 rows; reset on partial, neural or nonfinite window; speculative-successor bonus agreement is not saturation",
+    "threshold_env": "STRATA_LOOKUP_LONG_MIN_MATCH (default32)",
+    "same_geometry_control": "--lookup-max-t 16 STRATA_LOOKUP_LONG_GATE=0 keeps allocations, captures and narrow lookup continuation scheduling, but admits no >8-row lookup",
+    "mtp": "Neural window remains --mtp-max-t; asynchronous producer arena and captures remain8 rows. Accepted lookup prefixes use pre-captured device-input K/V passes in <=8-row chunks then a one-row existing chain. No new hot-path capture, allocation or stream wait; no rejected prefix rows are staged by the long adapter.",
+    "terminal": "On the opt-in path, the final accepted MTP K/V is preserved for cached continuation. Pipelined terminal upkeep uses synchronizing prefill only after draining all front windows and a wrong successor.",
+    "budget": "Long lookup rows stop at both requested output budget and context limit; prompt fallback/merged-prompt windows stay <=8.",
+    "memory": "Existing even/odd hand-offs, per-parity penalty histories and MTP source-row landing already size from o.spec. They now receive16. Pipelined verifier/graph reserve estimate scales160 to320MiB for explicit >8-row runs; this is conservative and not measured yet.",
+    "instrumentation": "Per-request long-lookup window/draft acceptance log; LW seq T a records in STRATA_PIPELINE_TRACE. Existing L0/L1/V records show actual activation and rollback."
+  },
+  "intentional_clamps": [
+    "MTP neural windows --mtp-max-t, producer max_t8 and at most7 chain outputs (lookahead covers ordinary successor windows, not a16-row neural draft)",
+    "DFlash2 trained8-row block, batch-MTP/piped-MTP, and --lookup-chain widths unchanged and outside this opt-in",
+    "8-row builds clamp split/pipelined lookup at kVerifyMaxT8; HIP wide build allows min(kVerifyLongT,kVerifyMaxT)=16",
+    "CPU expert jobs MAXT8 and fused hyperconnection slices8, with existing wide-window slicing",
+    "Neural-only probability/depth diagnostics and optional PLE read-ahead buffers remain8; these do not bound verification rows",
+    "Default lookup enable policy remains off on unmeasured split/HIP cases"
+  ],
+  "static_audit": {
+    "passed": ["git diff --check", "experiment ledger JSON syntax"],
+    "inspected": ["parser/default/spec_cap", "both split hand-off parities and explicit handoff_rows", "policy size mask and warm-up widths", "fresh/guessed/resynced lookup construction", "accepted-prefix MTP graph staging and mapped-input lifetime", "last-stage source parity lifetime until producer completion", "GDN snapshot/replay and dynamic commit count", "per-parity penalty histories", "output/context limits", "prompt fallback widths", "terminal/cached-continuation upkeep"],
+    "not_run": ["configure", "C++ compilation", "CPU unit executables", "GPU qualification", "full-model md5 or performance A/B"],
+    "remaining_risk": "Static analysis only: live HIP16-row graph execution, partial-reject rollback, accepted-prefix numerical parity and cached continuations still require coordinator validation. Extra graph/workspace reserve changes cache geometry, so compare equal-geometry gate-off/on as well as real base/long; a text mismatch is a failed exactness gate, not a speed result."
+  },
+  "checks_after_build_release": {
+    "build": "nice -n10; at most8 jobs; own worktree/build only",
+    "cpu_targets": ["lookup_window_test", "lookup_default_test", "window_limits_test", "serve_stop_bound_test", "penalty_window_test", "slot_history_test"],
+    "new_test": "lookup_window_test exercises gate/reset/threshold/request isolation,15/16/narrow-backend caps, output budget, and952 catch-up plans over every acceptance boundary and MTP widths2..8; not run yet"
+  },
+  "ab_plan": {
+    "owner": "coordinator runs every target-model A/B",
+    "harness": "/home/ronald_rump/inbox/agents/claude/strata-ab/agab2.sh",
+    "config": "/home/ronald_rump/inbox/agents/claude/strata-ab/qwen-iq3s.json",
+    "model": "qwen3.8-abl-iq3_s",
+    "prompts": {
+      "edit": "/home/ronald_rump/inbox/agents/claude/strata-ab/edit-prompts.json",
+      "agent": "/home/ronald_rump/inbox/agents/claude/strata-q38-dflash2/bench/results/2026-11-04-dflash2-agent-prompts.json"
+    },
+    "executable_after_build": "/home/ronald_rump/inbox/agents/claude/strata-q38-splitlookup/build/strata",
+    "shared_overrides": ["EXE=<new executable>", "STRATA_PL_LOOKUP_MAX_T=", "STRATA_PIPELINE_DEBUG=1", "STRATA_PIPELINE_TRACE=pipeline.trace", "STRATA_LOOKUP_LONG_MIN_MATCH=32"],
+    "arms_each_prompt_set": [
+      {"name": "splitlk16_<set>_base", "overrides": ["ARG=--lookup-max-t 0", "STRATA_LOOKUP_LONG_GATE=0"]},
+      {"name": "splitlk16_<set>_long", "overrides": ["ARG=--lookup-max-t 16", "STRATA_LOOKUP_LONG_GATE=1"]},
+      {"name": "splitlk16_<set>_wide_off", "overrides": ["ARG=--lookup-max-t 16", "STRATA_LOOKUP_LONG_GATE=0"], "purpose": "same-allocation control when separating row-width arithmetic from cache-placement changes"}
+    ],
+    "conditions": ["same binary and frozen input/config controls for every arm", "same MTP cap/vocabulary, split, prompt chunking, CPU/CCD placement, adaptive-tier controls and sampling seed", "do not compare generated text across changed expert placement and call it exact; retain full md5 gate", "keep full response text and md5 per case, not just the harness's12-character display"],
+    "pass": ["all edit and agent cases retain identical generated text/full md5 against base", "long arm must actually launch T>8 lookup windows; inspect long-lookup summary and LW/L0/L1/V trace", "wide_off admits zero T>8 output windows", "partial lookup rejection and forced successor misses recover without text drift", "max_tokens ending inside a long window and follow-up/cached-continuation replay remain correct"],
+    "measure": ["per-case and aggregate generation tok/s", "prompt tok/s separately", "lookup long-window activation and accepted/offered counts", "cache geometry and verifier memory from startup log", "rollbacks and whole-window acceptance, not just token acceptance"]
+  }
+}

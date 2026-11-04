@@ -29,6 +29,7 @@
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/lookup_default.hpp"
+#include "strata/core/lookup_window.hpp"
 #if defined(STRATA_USE_HIP)
 #include "strata/core/serve_stop_bound.hpp"
 #endif
@@ -1310,6 +1311,12 @@ unsigned lookup_size_mask(const Options& o) {
     unsigned m = 0;
     for (int t = 1; t <= s_mtp; ++t) m |= 1u << t;
     if (o.lookup_sizes.empty()) {
+        // Preserve the old split lookup widths, notably the saturated 8-row warm-up
+        // windows, then allow lookup tails up to the explicit cap. PW captures all
+        // these graphs anyway; MTP still uses s_mtp.
+        if (!o.layer_split.empty() && o.lookup_max_t > strata::kernels::kVerifyNarrowT &&
+            strata::kernels::kVerifyMaxT > strata::kernels::kVerifyNarrowT)
+            for (int t = 1; t <= o.spec; ++t) m |= 1u << t;
         for (int t : {s_mtp + 1, s_mtp + 2, o.spec})
             if (t <= o.spec) m |= 1u << t;
     } else {
@@ -4156,9 +4163,20 @@ int main(int argc, char** argv) {
         o.mtp_max_t = o.spec;
         o.spec = std::min(o.spec + 2, 8);   // kVerifyMaxT
     }
+    // Explicit pipeline lookup cap, resolved before sizing any verifier. Automatic
+    // PW selection happens later; an omitted --pipeline-windows must not lose this opt-in.
+    if (const char* v = std::getenv("STRATA_PL_LOOKUP_MAX_T")) {
+        const int requested = std::atoi(v);
+        if (requested > strata::kernels::kVerifyNarrowT && (o.pipeline_windows >= 2 || o.pipeline_windows < 0) &&
+            o.suffix_draft > 0 && o.spec >= 2) {
+            if (o.mtp_max_t == 0) o.mtp_max_t = o.spec;
+            o.lookup_max_t = std::max(o.lookup_max_t, std::min(requested, (int) strata::kernels::kVerifyLongT));
+        }
+    }
     // --lookup-max-t N: lookup windows up to N tokens, the MTP's stay at --spec.  Not given: 12 where the pr-nv2 runs measured it (serve, one GPU, the 8-row
     // build: rewrites and agent edit turns +11..14%, prose and code within noise); --lookup-max-t 0 or STRATA_LOOKUP_MAX_T=0 turns it off.  The wide
-    // builds (HIP, 16 rows), a layer split, --batch, DFlash2 and --lookup-chain keep the old windows.
+    // builds (HIP, 16 rows), a layer split, --batch, DFlash2 and --lookup-chain keep that default off.
+    // A split's explicit lookup cap is separate from its narrow MTP draft cap.
     if (o.lookup_max_t < 0) {
         const char* lme = std::getenv("STRATA_LOOKUP_MAX_T");
         const bool env_off = lme != nullptr && lme[0] == '0';
@@ -4192,15 +4210,6 @@ int main(int argc, char** argv) {
     if (o.spec > spec_cap) {
         std::fprintf(stderr, "strata generate: --spec %d: a speculative window holds 2..%d tokens\n", o.spec, spec_cap);
         return 1;
-    }
-    // Extended lookup windows are opt-in and require the pipelined suffix path. MTP's
-    // ordinary draft cap stays unchanged; its catch-up graphs must accept the wider rows.
-    if (const char* v = std::getenv("STRATA_PL_LOOKUP_MAX_T")) {
-        const int requested = std::atoi(v);
-        if (requested > 8 && o.pipeline_windows >= 2 && o.suffix_draft > 0 && o.spec >= 2) {
-            if (o.mtp_max_t == 0) o.mtp_max_t = o.spec;
-            o.spec = std::min(requested, 12);   // the width this was measured at (MtpDrafter::load caps it there too)
-        }
     }
     // dflash2-kern: right after the start the resident experts are the profile's, not this text's; a speculative round carries
     // 2-5 tokens, so the adaptive tier (one swap round per adapt_every VERIFY rounds) learned the text 2-5 times slower per
@@ -5694,7 +5703,10 @@ int main(int argc, char** argv) {
     // 64 MiB left two RTX 5070 Ti under Linux short of it) and, with the decode pipelined, two copies of the first
     // stage's GDN state (sized from its session where the first card's cache is sized; this is the split search's
     // estimate).  Allocated after the caches, so kept out of them.
-    const int64_t kPipeWindowMib = o.pipeline_windows > 0 ? 160 : 0;
+    // The 160 MiB estimate covered <=8 rows. Conservatively scale only an explicit
+    // wider lookup run: its two arenas and pre-captured graph sets grow with rows.
+    const int64_t kPipeWindowMib = o.pipeline_windows > 0
+        ? 160 * std::max(1, (o.spec + strata::kernels::kVerifyNarrowT - 1) / strata::kernels::kVerifyNarrowT) : 0;
     const int64_t kPipeSnapMib = o.pipeline_windows >= 2 ? 96 : 0;   // ~3 MiB per GDN layer, twice, ~15 layers
     auto gdn_snapshot_bytes = [&](const strata::core::SessionState& s0) -> size_t {
         return (size_t) s0.gdn_alloc * ((size_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
@@ -6803,11 +6815,10 @@ int main(int argc, char** argv) {
         const strata::core::OnDevice on_mtp(last_st && !mtp_first ? last_st->dev : -1);
         // --pipeline-windows 2: 8 rows (the chain runs on past the window in flight: its drafts, its bonus token and
         // the next window's drafts), and the round/step graphs carry the forcing kernel
-        // --pipeline-windows 2: the fork's STRATA_PL_LOOKUP_MAX_T widens o.spec past kVerifyNarrowT (up to 12, the width it
-        // was measured at) and the chain's catch-up graphs take those rows; otherwise kVerifyNarrowT, as upstream.
-        // (--lookup-max-t past kVerifyNarrowT: the drafter keeps kVerifyNarrowT rows, MtpDrafter::draft_long catches a
-        // longer window up in parts)
-        const int mtp_t = o.pipeline_windows >= 2 ? std::max(std::min(o.spec, 12), (int) strata::kernels::kVerifyNarrowT)
+        // Lookup rows are target/context inputs, not extra MTP predictions. Keep the
+        // neural arena/captures narrow; draft_long / chain_launch_long catch up a
+        // longer accepted prefix in parts before the last row's ordinary draft chain.
+        const int mtp_t = o.pipeline_windows >= 2 ? (int) strata::kernels::kVerifyNarrowT
                                                   : std::min(o.spec, (int) strata::kernels::kVerifyNarrowT);
         if (o.pipeline_windows >= 2) mtp.set_force_capture(true);
         if (!o.mtp.empty() && !mtp.load(o.mtp, draft_geometry, last_st && !mtp_first ? last_st->ss : ss, mtp_t, err, o.mtp_window)) { std::fprintf(stderr, "strata generate: %s%s%s\n", err.c_str(), vram_free_note().c_str(), vram_batch_hint(err, o.batch).c_str()); return 1; }
@@ -10956,11 +10967,15 @@ int main(int argc, char** argv) {
         };
         auto pcie_num_of = [](double f) { return std::max(0, std::min(256, (int) (f * 256.0 + 0.5))); };
         const int n_stages = split_devs.empty() ? 1 : (int) split_at.size() + 1;
-        // a layer split's hand-off buffers (and its pipelined windows) hold kVerifyMaxT rows: --lookup-max-t stops there
-        if (n_stages > 1 && o.spec > strata::kernels::kVerifyNarrowT) {
-            std::fprintf(stderr, "strata serve: --lookup-max-t %d: a layer split's windows stop at %d tokens\n",
-                         o.lookup_max_t, strata::kernels::kVerifyNarrowT);
-            o.spec = strata::kernels::kVerifyNarrowT;
+        // Only the solo MTP + suffix path gains wide lookup windows. A narrow build
+        // still cannot pipeline the two-group layout; neural/batch/DF2 windows stay narrow.
+        const int split_lookup_cap = use_mtp && !use_df2 && o.batch <= 1 && o.lookup_chain <= 0 && o.suffix_draft > 0
+            ? strata::core::split_lookup_max_t(o.lookup_max_t, strata::kernels::kVerifyMaxT, strata::kernels::kVerifyLongT)
+            : (int) strata::kernels::kVerifyNarrowT;
+        if (n_stages > 1 && o.spec > split_lookup_cap) {
+            std::fprintf(stderr, "strata serve: --lookup-max-t %d: this layer split's lookup windows stop at %d tokens\n",
+                         o.lookup_max_t, split_lookup_cap);
+            o.spec = split_lookup_cap;
         }
         // --pipeline-windows (decided where the split was): two verifiers per stage, one for the even windows and one
         // for the odd ones, sharing one stream of their card, and a hand-off per parity - so stage 0 can run window
@@ -11450,7 +11465,7 @@ int main(int argc, char** argv) {
                     if (!v.capture_all(e)) return false;
                 }
             if (!mtp.prepare_prefill(e)) return false;
-            if (o.pipeline_windows >= 2 && pl_snap_ok && !mtp.prepare_chain(e)) return false;
+            if (o.pipeline_windows >= 2 && pl_snap_ok && !mtp.prepare_chain(e, o.spec)) return false;
             const strata::core::OnDevice on(mtp.device());
             for (cudaEvent_t& ev : pl_mtp_ev)
                 if (ev == nullptr && cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
@@ -13550,6 +13565,17 @@ int main(int argc, char** argv) {
         std::string line;
         int64_t rounds = 0;
         const int S = o.spec;
+        const bool split_long_lookup = n_stages > 1 && split_lookup_cap > strata::kernels::kVerifyNarrowT && S > strata::kernels::kVerifyNarrowT;
+        const int S_read = split_long_lookup ? (int) strata::kernels::kVerifyNarrowT : S;
+        static const int lookup_long_min_match = [] {
+            const char* v = std::getenv("STRATA_LOOKUP_LONG_MIN_MATCH");
+            return v ? std::max(1, std::atoi(v)) : 32;
+        }();
+        // Same allocations/captures with admission disabled: the exact-text A/B control.
+        static const bool lookup_long_gate = [] {
+            const char* v = std::getenv("STRATA_LOOKUP_LONG_GATE");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
         const int S_mtp_wide = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, S) : S;   // the MTP's windows; suffixes go up to S
         // --draft auto: a request that drafts with the MTP layer has its own widest window (the MTP loses to itself above 4 on Blackwell), the DFlash2 requests S_mtp_wide
         const int S_mtp_narrow = o.draft_auto ? std::min(S_mtp_wide, std::max(2, o.draft_mtp_spec)) : S_mtp_wide;
@@ -13578,8 +13604,8 @@ int main(int argc, char** argv) {
                 return k;
             });
         policy.set_sizes(lookup_size_mask(o));
-        // a layer split's hand-off buffers hold kVerifyNarrowT rows: its windows stay at that
-        if (n_stages > 1) policy.set_sizes(policy.sizes() & ((2u << strata::kernels::kVerifyNarrowT) - 1u));
+        // Both hand-off parities hold o.spec rows; only lookup windows may use the extra rows.
+        if (n_stages > 1) policy.set_sizes(policy.sizes() & ((2u << split_lookup_cap) - 1u));
         if (o.lookup_max_t > 0)
             std::fprintf(stderr, "strata serve: --lookup-max-t %d: MTP windows up to %d tokens, window sizes %s\n",
                          o.lookup_max_t, S_mtp, size_list(policy.sizes(), S).c_str());
@@ -15393,7 +15419,7 @@ int main(int argc, char** argv) {
                 if (!req_df2 && !req_min_p_set && o.draft_mtp_min_p >= 0.0) req_spec_min_p = o.draft_mtp_min_p;
                 if (req_df2 != policy_is_df2) { std::swap(policy, policy_idle); policy_is_df2 = req_df2; }
                 S_mtp = req_df2 ? S_mtp_wide : S_mtp_narrow;
-                S_look = req_df2 ? S : std::min(S, S_mtp_narrow);
+                S_look = req_df2 || split_long_lookup ? S : std::min(S, S_mtp_narrow);
                 if (use_mtp) mtp.set_max_drafts(S_mtp - 1);
             }
             if (req_prefill_only && (geni || o.batch > 0 || n < 2)) {
@@ -16348,7 +16374,7 @@ int main(int argc, char** argv) {
                 struct Win { int T; int64_t q; };
                 std::vector<Win> wins;
                 for (int64_t q = a; q < b;) {
-                    const int T = (int) std::min<int64_t>(S, b - q);
+                    const int T = (int) std::min<int64_t>(S_read, b - q);
                     wins.push_back({T, q});
                     q += T;
                 }
@@ -16439,7 +16465,7 @@ int main(int argc, char** argv) {
                 for (int64_t q = a; q < b;) {
                     if (stop_req.load()) { e = "cancelled"; return false; }
                     pp_exact = false;   // until this window and the drafter's rows are in
-                    int T = (int) std::min<int64_t>(S, b - q);
+                    int T = (int) std::min<int64_t>(S_read, b - q);
                     // --lookup-max-t: the prompt's windows take the allowed sizes too (each size is a graph of its own);
                     // one whose graph finds no VRAM is dropped as in decode
                     if (o.lookup_max_t > 0) {
@@ -17476,7 +17502,7 @@ int main(int argc, char** argv) {
                 if (host_res.empty() || !pending.empty() ||
                     std::any_of(host_res.begin(), host_res.end(), [](int32_t r) { return r < 0; }))
                     return -1;
-                int mt = strata::kernels::kVerifyMaxT;
+                int mt = split_long_lookup ? S_read : (int) strata::kernels::kVerifyMaxT;
                 for (int k = 0; k < n_pipe; ++k) {
                     if (!stage_verifier(k).ar_live()) return -1;
                     mt = std::min(mt, stage_verifier(k).max_t());
@@ -17624,6 +17650,8 @@ int main(int argc, char** argv) {
             strata::core::gated::Packet proposal; // immutable through the synchronous verifier call
             bool first_window = true;
             int64_t produced_n = 0, sfx_windows = 0, sfx_drafts = 0, sfx_ok = 0;
+            strata::core::LookupCopyRun lookup_copy(lookup_long_min_match);   // committed windows, reset per request
+            int64_t lookup_long_windows = 0, lookup_long_drafts = 0, lookup_long_ok = 0;
 #if defined(STRATA_USE_HIP)
             // on by default (HIP, where it was measured: 4 x R9700, Qwen3.8-Flash-Next IQ3_S, 0 of 16 continuations fell back to the older
             // checkpoint against 4 of 16 without it, #4677); STRATA_SERVE_STOP_BOUND=0 turns it off
@@ -17774,6 +17802,7 @@ int main(int argc, char** argv) {
                 int64_t pl_spec = 0, pl_on = 0, pl_undo = 0, pl_gate = 0, pl_fm = 0;
                 std::vector<int32_t> outp((size_t) std::max(S, 8), 0);
                 bool ending = false;
+                int terminal_lookup_keep = 0;
                 // STRATA_PL_PLE_PREFETCH=1 (default off): the PLE rows a stage-0 window will be staged on are read into
                 // the row cache as soon as each token is known - row 0 at the verdict, each draft as the chain lands it,
                 // a lookup B's tokens once A is launched - so its staging finds them cached (or waits for their read in
@@ -17912,7 +17941,7 @@ int main(int argc, char** argv) {
                 strata::core::DraftCumAdapt pl_cum = req_cum;
                 auto pl_chain_launch = [&](auto&&... args) {
                     pl_cum = req_cum;
-                    return mtp.chain_launch(std::forward<decltype(args)>(args)...);
+                    return mtp.chain_launch_long(std::forward<decltype(args)>(args)...);
                 };
                 auto t_rule = [&](const float* pr, int from, int avail, int cap, double minp) {
                     if (cum_on) return pl_cum.rows(pr + from, std::max(0, avail - from), cap);
@@ -18035,7 +18064,7 @@ int main(int argc, char** argv) {
                 const bool lookup_budget = pl_resync || S > strata::kernels::kVerifyNarrowT;
                 const int64_t lookup_end = p + (max_new - produced_n);
                 auto lookup_rows = [&](int64_t pos, int rows) {
-                    return lookup_budget ? (int) std::min<int64_t>(rows, std::max<int64_t>(0, lookup_end - pos)) : rows;
+                    return lookup_budget ? strata::core::lookup_budget_rows(rows, pos, std::min(lookup_end, o.max_context)) : rows;
                 };
                 int64_t rs_offset = 0;
                 size_t rs_until = 0, rs_limit = 0;
@@ -18066,9 +18095,13 @@ int main(int argc, char** argv) {
                     if (!resynced) k = sfx.propose(2 * S - 1, pl_sbuf.data());
                     const int match = sfx.last_match();
                     if (k <= 0 || (!resynced && pl_sbuf[0] != chain0[0])) return;
-                    const strata::spec::DraftPolicy::Pick pk = policy.choose(w.T, std::min(k, std::min(S, 8) - 1), match);
+                    const int lookup_cap = lookup_copy.cap(S, match, split_long_lookup && lookup_long_gate);
+                    const strata::spec::DraftPolicy::Pick pk = lookup_cap > strata::kernels::kVerifyNarrowT
+                        ? strata::spec::DraftPolicy::Pick{true, policy.fit(std::min(k + 1, lookup_cap))}
+                        : policy.choose(w.T, std::min(k, lookup_cap - 1), match);
                     if (!pk.lookup && !resynced) return;
-                    const int rows = lookup_rows(w.p, resynced ? std::min(std::min(S, 8), k + 1) : pk.t);
+                    const int picked = resynced ? std::min(lookup_cap, k + 1) : pk.t;
+                    const int rows = lookup_rows(w.p, picked > strata::kernels::kVerifyNarrowT ? policy.fit(picked) : picked);
                     if (rows <= 0) return;
                     w.T = rows;
                     if (pl_resync) w.source = sfx.last_end() - prefix;
@@ -18081,7 +18114,9 @@ int main(int argc, char** argv) {
                     if (resynced) tre(prefix ? "RP" : "RS", w.seq, match, w.T);
                     const int rest = k - (w.T - 1);   // lookup tokens past w: B's row 0 (w's bonus guess) and its drafts
                     bool lookup_b = false;
-                    const int next_rows = lookup_rows(w.p + w.T, std::min(std::min(S, 8), rest));
+                    const int next_cap = std::min(lookup_cap, rest);
+                    const int next_rows = lookup_rows(w.p + w.T,
+                        next_cap > strata::kernels::kVerifyNarrowT ? policy.fit(next_cap) : next_cap);
                     if (&w == &A && next_rows >= 1 && pl_lookup_pon > 0.0f && !b_done) {
                         lookup_b = true;
                         B = PW{};
@@ -18267,7 +18302,7 @@ int main(int argc, char** argv) {
                                         if (oc[i] != A.tok[i + 1]) agree = false;
                                         pa *= pl_agree ? op[i] : A.prob[i];
                                     }
-                                    if (pl_streak > 0 && A.lk) pa = pl_lookup_pon;   // the lookup's tokens, not the drafter's
+                                    if ((pl_streak > 0 || split_long_lookup) && A.lk) pa = pl_lookup_pon;   // the lookup's tokens, not the drafter's
                                     else if (pl_agree && !agree) { pa = 0.0f; ++pl_disagree; }
                                 } else {
                                     for (int i = 0; i + 1 < A.T; ++i) pa *= A.prob[i];
@@ -18405,6 +18440,11 @@ int main(int argc, char** argv) {
                     const bool on_v = !nf && B.launched && a == A.T - 1 && B.tok[0] == outp[(size_t) A.T - 1];
                     bool e_last = false, e_stop = false, e_launched = false;
                     double e_now = 0.0;
+                    lookup_copy.observe(A.sfx || A.lk, A.T, a, !nf);
+                    if ((A.sfx || A.lk) && A.T > strata::kernels::kVerifyNarrowT) {
+                        ++lookup_long_windows; lookup_long_drafts += A.T - 1; lookup_long_ok += a;
+                        tre("LW", A.seq, A.T, a);
+                    }
                     // STRATA_PL_LOOKUP_STREAK: the guess behind B from the lookup - the history as it will be once
                     // this verdict's tokens are appended (outp[0..a]; outp[a] is B's row 0 on the path), then B's
                     // drafts, in flight.  Made before the chain's launch: with a lookup guess the chain only catches
@@ -18423,8 +18463,8 @@ int main(int argc, char** argv) {
                     int sk_n = 0, sk_match = 0;
                     int64_t sk_source = -1;
                     int32_t sk_tok[strata::kernels::kVerifyLongT] = {};
-                    if (on_v && pl_streak > 0 && o.suffix_draft > 0 && pl_lookup_pon > 0.0f && (B.lk || pl_streak >= 2) &&
-                        B.p + B.T < o.max_context) {
+                    if (on_v && (pl_streak > 0 || split_long_lookup) && o.suffix_draft > 0 && pl_lookup_pon > 0.0f &&
+                        (B.lk || pl_streak >= 2 || split_long_lookup) && B.p + B.T < o.max_context) {
                         int32_t ex[2 * strata::kernels::kVerifyLongT];
                         int n_ex = 0;
                         for (int i = 0; i <= a && n_ex < 2 * strata::kernels::kVerifyLongT; ++i) ex[n_ex++] = outp[(size_t) i];
@@ -18434,9 +18474,10 @@ int main(int argc, char** argv) {
                         if (!resynced) k = sfx.propose_after(ex, n_ex, S, pl_sbuf.data());
                         const int match = sfx.last_match();
                         // Extend only a verified copy run; short repeats retain the original widths.
-                        const int lookup_cap = copy_kept >= 24 && B.lk && match >= 32 ? S : std::min(S, 8);
+                        const int lookup_cap = lookup_copy.cap(S, match, split_long_lookup && lookup_long_gate);
                         if (k >= 1 && (B.lk || resynced)) {
                             sk_n = std::min(k, lookup_cap);   // the stretch goes on: B, a lookup window, is about to be accepted whole
+                            if (sk_n > strata::kernels::kVerifyNarrowT) sk_n = policy.fit(sk_n);
                         } else if (k >= 2 && match >= pl_streak) {
                             // behind a window of the drafter's: where the policy's rates say a lookup window beats the
                             // drafter's (as a fresh window's lookup is chosen; the drafter's guess is not known yet)
@@ -18531,7 +18572,7 @@ int main(int argc, char** argv) {
                     {
                         const double now = pl_early_chain ? e_now : ms_now();
                         const int c = A.spec ? 1 : 0;
-                        const bool a_lk = pl_streak > 0 && A.lk;
+                        const bool a_lk = (pl_streak > 0 || split_long_lookup) && A.lk;
                         if (A.sfx || a_lk) { ++sfx_windows; sfx_drafts += A.T - 1; sfx_ok += a; }
                         if (A.seq > 0 && !last)
                             policy.observe(A.sfx || a_lk, A.T, a, a_lk ? A.lk_match : A.sfx_match, now - last_verdict);
@@ -18631,9 +18672,17 @@ int main(int argc, char** argv) {
                     }
                     // --adapt-async: the verdict's tick, once the drafter's chain is launched (off its critical path)
                     if (!last && ajob && !adapt_tick(false)) return die("an adaptive refill failed");
-                    if (last) ending = true;
+                    if (last) {
+                        ending = true;
+                        if (split_long_lookup && !nf) terminal_lookup_keep = a + 1;
+                    }
                 }
                 pl_drain();   // nothing in flight: both stages' commits and the drafter have landed
+                // No next chain follows the terminal window. Preserve its accepted K/V
+                // for a cached continuation; HIP's synchronizing prompt path is safe ONLY
+                // here, after the wrong successor and every front-stage window were drained.
+                if (terminal_lookup_keep > 0 &&
+                    !mtp.prefill(V1(A).final_R(0), outp.data(), terminal_lookup_keep, A.p, err)) return die(err);
                 strata::core::diag_pipeline_fn().store(nullptr);
                 pl_copy_gap.stopping.store(true, std::memory_order_release);
                 if (pl_adapt_thr.joinable()) pl_adapt_thr.join();   // its copies waited only for finished work
@@ -18844,8 +18893,12 @@ int main(int argc, char** argv) {
                         // chooses, and the lookup is taken without asking whether the MTP's first guess agrees
                         const bool probabilistic = use_mtp && !req_df2 && mtp.prob();   // DFlash2's candidates are not draws from the MTP's q
                         if (k > 0 && (probabilistic || !draft_on || sbuf[0] == drafts[0])) {
-                            const strata::spec::DraftPolicy::Pick pk = probabilistic
-                                ? source_policy.choose(S_mtp, k, sfx_match) : policy.choose(T, k, sfx_match);
+                            const int lookup_cap = split_long_lookup
+                                ? lookup_copy.cap(S_look, sfx_match, lookup_long_gate) : S_look;
+                            const strata::spec::DraftPolicy::Pick pk = split_long_lookup && lookup_cap > strata::kernels::kVerifyNarrowT
+                                ? strata::spec::DraftPolicy::Pick{true, policy.fit(std::min(k + 1, lookup_cap))}
+                                : probabilistic ? source_policy.choose(S_mtp, std::min(k, lookup_cap - 1), sfx_match)
+                                                : policy.choose(T, std::min(k, lookup_cap - 1), sfx_match);
                             if (pk.lookup && !trace_nopick) { T = pk.t; from_sfx = true; }
                             if (pk.lookup && !trace_nopick && o.lookup_max_t > 0) {   // --lookup-max-t: a size whose window graph fits
                                 const int t = graph_fits(T);
@@ -18886,6 +18939,9 @@ int main(int argc, char** argv) {
                         chain_n = std::max(0, t - T);
                     }
                 }
+                if (split_long_lookup && from_sfx)
+                    T = strata::core::lookup_budget_rows(T, p, std::min(o.max_context, p + max_new - produced_n));
+                if (T < 1) break;
                 const int T_mtp = T;
                 T += chain_n;
                 const bool timed_round = !first_window;
@@ -19116,6 +19172,10 @@ int main(int argc, char** argv) {
                         req_cum.observe(dprob.data(), T_mtp - 1, std::min(a, T_mtp - 1));
                     mtp.set_draft_cum(&req_cum);
                 }
+                lookup_copy.observe(from_sfx, T, a);
+                if (from_sfx && T > strata::kernels::kVerifyNarrowT) {
+                    ++lookup_long_windows; lookup_long_drafts += T - 1; lookup_long_ok += a;
+                }
                 if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; }
                 if (chain_n > 0) { ++chain_windows; chain_drafts += chain_n; chain_ok += std::max(0, a - (T_mtp - 1)); }
                 if (!from_sfx && !first_window)
@@ -19206,6 +19266,11 @@ int main(int argc, char** argv) {
                 if (use_mtp) {
                     mtp.note_context(outv.data(), a + 1);
                     mtp.note_context(ver.top_ids(), (a + 1) * 8, true);
+                }
+                if (split_long_lookup && use_mtp && !merged && (eos || produced_n >= max_new) &&
+                    !mtp.prefill(ver.final_R_all(), outv.data(), a + 1, p, err)) {
+                    if (adapt_thr.joinable()) adapt_thr.join();
+                    std::printf("ERR %s\n", err.c_str()); return 1;
                 }
                 const GatedDraftLimit draft_limit(mtp, gated_proposal, S_mtp, p + a + 1, o.max_context);
                 const bool drafted = !draft_on || eos || produced_n >= max_new ||
@@ -19830,6 +19895,11 @@ int main(int argc, char** argv) {
                              (unsigned long long) look, (double) miss * 4224.0 / 1048576.0,
                              over ? " - OVERFLOW (too few resident cells)" : "");
             }
+            if (split_long_lookup)
+                std::fprintf(stderr, "strata serve: long lookup: %lld windows, %lld of %lld drafts accepted; cap %d, "
+                                     "min match %d, two saturated copy windows, gate %s\n",
+                             (long long) lookup_long_windows, (long long) lookup_long_ok, (long long) lookup_long_drafts,
+                             S, lookup_long_min_match, lookup_long_gate ? "on" : "off");
             if (sfx_windows > 0)
                 std::fprintf(stderr, "strata serve: suffix drafts: %lld windows, %lld of %lld drafts accepted\n",
                              (long long) sfx_windows, (long long) sfx_ok, (long long) sfx_drafts);

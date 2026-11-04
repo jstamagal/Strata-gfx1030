@@ -183,12 +183,17 @@ public:
     /// The rows the next round reads (null: the bound `window_R`), copied into the bound buffer before the round.
     void set_source_R(const float* rows) { src_R_ = rows; }
     /// Capture the round graphs for T = 1..max_t and every step graph now (a capture syncs the drafter's stream).
-    bool prepare_chain(std::string& err);
+    /// lookup_rows > max_t also prepares bounded asynchronous lookup-prefix catch-up, without widening the drafter.
+    bool prepare_chain(std::string& err, int lookup_rows = 0);
     /// The catch-up over T cells from `p` (as draft()), then `n_out` outputs from row `a`: output j is the chain's
     /// own pick, and step j (1 <= j <= n_force) takes force[j - 1] as its input token instead of output j - 1.
     /// `n_early`: an event after each of the first `n_early` outputs (chain_outputs_ready).
     bool chain_launch(int T, const int32_t* tokens, int64_t p, int a, const int32_t* force, int n_force, int n_out,
                       int n_early, std::string& err);
+    /// Lookup T may exceed max_t: enqueue only the accepted prefix's K/V, then a one-row narrow round and its chain.
+    /// Prepared by prepare_chain(err, lookup_rows); no capture, allocation or stream wait while a window is in flight.
+    bool chain_launch_long(int T, const int32_t* tokens, int64_t p, int a, const int32_t* force, int n_force, int n_out,
+                           int n_early, std::string& err);
     /// 1: every output is in chain_tok()/chain_prob(); 0: still running; -1: an error.
     int chain_poll(std::string& err);
     /// How many of the chain's first outputs (up to `n_early`; all of them once the chain is done) have landed in
@@ -307,6 +312,10 @@ private:
     DraftCumAdapt cum_rule_;
     bool cum_on_ = false;
     bool force_on_ = false, chain_live_ = false;
+    // Fixed device-input staging for <= kVerifyLongT lookup rows. Unlike HIP prompt prefill,
+    // this bounded pass must never synchronize on a front-stage window awaiting CPU service.
+    int chain_lookup_rows_ = 0;
+    int32_t *chain_pf_host_ = nullptr, *chain_pf_dev_ = nullptr;
     const float* src_R_ = nullptr;
     int32_t *h_force_ = nullptr, *m_force_ = nullptr;   ///< the forced tokens (mapped), -1 = the step's own pick
     cudaEvent_t ev_chain_ = nullptr;

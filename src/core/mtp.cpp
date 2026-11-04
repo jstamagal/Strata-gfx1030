@@ -1,5 +1,6 @@
 // src/core/mtp.cpp - see include/strata/core/mtp.hpp.
 #include "strata/core/mtp.hpp"
+#include "strata/core/lookup_window.hpp"
 #include "strata/core/pin_budget.hpp"
 #include "strata/kernels/qsa_prompt_attn.hpp"
 #include "strata/core/coupled_draft.hpp"
@@ -158,6 +159,8 @@ MtpDrafter::~MtpDrafter() {
     for (auto& e : prefill_exec_) if (e) cudaGraphExecDestroy(e);
     for (auto& e : prefill_dev_exec_) if (e) cudaGraphExecDestroy(e);
     if (pf_dev_) cudaFree(pf_dev_);
+    if (chain_pf_host_) cudaFreeHost(chain_pf_host_);
+    if (chain_pf_dev_) cudaFree(chain_pf_dev_);
     if (dense4_) cudaFree(dense4_);
     for (auto& e : round_exec_) if (e) cudaGraphExecDestroy(e);
     for (auto& e : step_exec_) if (e) cudaGraphExecDestroy(e);
@@ -2239,9 +2242,25 @@ bool MtpDrafter::stage_source_R(int T, std::string& err) {
     return true;
 }
 
-bool MtpDrafter::prepare_chain(std::string& err) {
+bool MtpDrafter::prepare_chain(std::string& err, int lookup_rows) {
     const OnDevice on_device(device_);
     if (!force_on_ || h_force_ == nullptr) { err = "mtp: chains need set_force_capture before load"; return false; }
+    if (lookup_rows < 0 || lookup_rows > strata::kernels::kVerifyLongT) {
+        err = "mtp: lookup chain width out of range";
+        return false;
+    }
+    if (lookup_rows > max_t_ && chain_lookup_rows_ < lookup_rows) {
+        // All captures and pinned/device allocations happen while the pipeline is idle.
+        for (int T = 1; T <= max_t_; ++T)
+            if (!capture_prefill_dev(T, err)) return false;
+        const size_t bytes = (size_t) strata::kernels::kVerifyLongT * (size_t) (1 + 4 + g_->n_head) * sizeof(int32_t);
+        if ((chain_pf_host_ == nullptr && cudaHostAlloc((void**) &chain_pf_host_, bytes, cudaHostAllocPortable) != cudaSuccess) ||
+            (chain_pf_dev_ == nullptr && cudaMalloc((void**) &chain_pf_dev_, bytes) != cudaSuccess)) {
+            err = "mtp: lookup catch-up input records do not fit";
+            return false;
+        }
+        chain_lookup_rows_ = lookup_rows;
+    }
     for (int T = 1; T <= max_t_; ++T)
         if (!capture_round(T, false, err)) return false;
     for (int j = 1; j <= max_t_ - 2; ++j)
@@ -2256,6 +2275,74 @@ bool MtpDrafter::prepare_chain(std::string& err) {
             return false;
         }
     return true;
+}
+
+bool MtpDrafter::chain_launch_long(int T, const int32_t* tokens, int64_t p, int a, const int32_t* force, int n_force,
+                                   int n_out, int n_early, std::string& err) {
+    const LookupCatchupPlan plan = lookup_catchup_plan(T, a, max_t_, strata::kernels::kVerifyLongT);
+    if (plan.rows == 0) { err = "mtp: lookup chain arguments out of range"; return false; }
+    if (plan.prefix == 0) return chain_launch(plan.rows, tokens, p, plan.accepted, force, n_force, n_out, n_early, err);
+    const OnDevice on_device(device_);
+    if (!decode_ready(err)) return false;
+    if (chain_live_) { err = "mtp: a chain is already in flight"; return false; }
+    if (T > chain_lookup_rows_ || chain_pf_host_ == nullptr || chain_pf_dev_ == nullptr ||
+        !force_on_ || ev_chain_ == nullptr || round_exec_[1] == nullptr) {
+        err = "mtp: lookup catch-up not prepared";
+        return false;
+    }
+    if (n_out < 1 || n_out > max_t_ - 1 || n_force < 0 || n_force > n_out || n_force > 16) {
+        err = "mtp: chain arguments out of range";
+        return false;
+    }
+    for (int j = 1; j < n_out; ++j)
+        if (step_exec_[j] == nullptr) { err = "mtp: chain graphs not prepared"; return false; }
+    for (int c = 0; c < plan.prefix; c += max_t_)
+        if (prefill_dev_exec_[std::min(max_t_, plan.prefix - c)] == nullptr) {
+            err = "mtp: lookup catch-up graphs not prepared";
+            return false;
+        }
+    const float* rows = src_R_ != nullptr ? src_R_ : window_R_;
+    if (rows == nullptr) { err = "mtp: no window rows bound"; return false; }
+    if (!flush_context(err)) return false;
+    const Clock::time_point t0 = Clock::now();
+    const int n = plan.prefix;
+    const int64_t NH = g_->n_head, HCN = g_->hc * g_->n_embd;
+    int32_t* tk = chain_pf_host_;
+    int32_t* stp = tk + n;
+    int32_t* ps = stp + 4 * n;
+    // The previous chain has completed before this call, so its pinned records are
+    // no longer being read. Device inputs avoid racing chain_launch's mapped words.
+    for (int i = 0; i < n; ++i) {
+        const int64_t cell = p + i;
+        tk[i] = tokens[i];
+        stp[i * 4 + 0] = (int32_t) cell;
+        stp[i * 4 + 1] = (int32_t) (cell + 1);
+        stp[i * 4 + 2] = (int32_t) ((cell + 1) / 4);
+        stp[i * 4 + 3] = (int32_t) (cell + 1);
+        for (int64_t h = 0; h < NH; ++h) ps[i * NH + h] = (int32_t) cell;
+    }
+    const size_t bytes = (size_t) n * (size_t) (1 + 4 + NH) * sizeof(int32_t);
+    cudaError_t e = cudaMemcpyAsync(chain_pf_dev_, chain_pf_host_, bytes, cudaMemcpyHostToDevice, cs_);
+    const int32_t* d_tk = chain_pf_dev_;
+    const int32_t* d_stp = d_tk + n;
+    const int32_t* d_ps = d_stp + 4 * n;
+    for (int c = 0; e == cudaSuccess && c < n; c += max_t_) {
+        const int count = std::min(max_t_, n - c);
+        e = cudaMemcpyAsync(tok_, d_tk + c, (size_t) count * sizeof(int32_t), cudaMemcpyDeviceToDevice, cs_);
+        if (e == cudaSuccess) e = cudaMemcpyAsync(step_, d_stp + 4 * c, (size_t) count * 4 * sizeof(int32_t), cudaMemcpyDeviceToDevice, cs_);
+        if (e == cudaSuccess) e = cudaMemcpyAsync(pos_, d_ps + c * NH, (size_t) count * (size_t) NH * sizeof(int32_t), cudaMemcpyDeviceToDevice, cs_);
+        if (e == cudaSuccess) e = cudaMemcpyAsync(Rin_, rows + (size_t) c * (size_t) HCN, (size_t) count * (size_t) HCN * sizeof(float), cudaMemcpyDeviceToDevice, cs_);
+        if (e == cudaSuccess) e = cudaGraphLaunch(prefill_dev_exec_[count], cs_);
+    }
+    if (e != cudaSuccess) { err = std::string("mtp lookup catch-up: ") + cudaGetErrorString(e); return false; }
+    ms_prefill += ms_since(t0);
+    // Queue the last accepted row AFTER its prefix. Rejected rows are not copied;
+    // all neural steps, output buffers and graph dimensions keep max_t_.
+    const float* saved = src_R_;
+    src_R_ = rows + (size_t) n * (size_t) HCN;
+    const bool ok = chain_launch(1, tokens + n, p + n, 0, force, n_force, n_out, n_early, err);
+    src_R_ = saved;
+    return ok;
 }
 
 bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, const int32_t* force, int n_force,
