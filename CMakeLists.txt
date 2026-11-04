@@ -2932,6 +2932,10 @@ if(STRATA_NATIVE_EXPERTS)
     add_executable(expdec_bench EXCLUDE_FROM_ALL src/kernels/expdec_bench.cpp)
     target_include_directories(expdec_bench PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(expdec_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    # the MTP drafter's expert formats: one expert's cost at T = 1..8 rows, S2 Q2_0 against the native pairs, cold from DRAM
+    add_executable(mtp_expert_bench EXCLUDE_FROM_ALL src/kernels/mtp_expert_bench.cpp)
+    target_include_directories(mtp_expert_bench PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(mtp_expert_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
     if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
       # Unsloth UD-Q4_K_XL's three expert pairs (and Q8_0 alone, its embedding) on synthetic ggml-quantized weights
       # at 2560/640: GPU and CPU experts against the float reference, GPU dequantizers against to_float.
