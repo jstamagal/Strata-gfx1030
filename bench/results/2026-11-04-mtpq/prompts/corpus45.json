@@ -1,0 +1,410 @@
+{
+ "source": "Strata bench/profile_corpus.json (45 prompts, 20 domains)",
+ "cases": [
+  {
+   "id": "00_code",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Write a Python function that merges two sorted lists into one sorted list without using sort(). Include type hints and a short docstring."
+    }
+   ]
+  },
+  {
+   "id": "01_code",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Implement an LRU cache in Python using OrderedDict with get and put methods, and write three unit tests with pytest."
+    }
+   ]
+  },
+  {
+   "id": "02_code",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Write a JavaScript function debounce(fn, wait) and explain how it differs from throttle, with a small usage example."
+    }
+   ]
+  },
+  {
+   "id": "03_code",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Write a C++ class template for a fixed-capacity ring buffer with push, pop and size, using std::array. Mention thread-safety."
+    }
+   ]
+  },
+  {
+   "id": "04_code",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Show a Rust function that reads a file line by line, counts word frequencies in a HashMap and prints the top 5 words."
+    }
+   ]
+  },
+  {
+   "id": "05_code",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Write a Go HTTP handler that returns JSON {\"status\":\"ok\"} and a middleware that logs the request duration."
+    }
+   ]
+  },
+  {
+   "id": "06_code",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Write a SQL query that returns the top 3 customers by total order value per country from tables customers(id,country) and orders(id,customer_id,amount)."
+    }
+   ]
+  },
+  {
+   "id": "07_code",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Write a bash script that finds all files larger than 100 MB under /var/log, sorted by size, and prints them in human readable form."
+    }
+   ]
+  },
+  {
+   "id": "08_code",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Explain this Python error and how to fix it:\nTraceback (most recent call last):\n  File \"app.py\", line 12, in <module>\n    print(data['users'][0]['name'])\nKeyError: 'users'"
+    }
+   ]
+  },
+  {
+   "id": "09_code",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Refactor this function to be more readable:\ndef f(a):\n    r=[]\n    for i in range(len(a)):\n        if a[i]%2==0:\n            r.append(a[i]*a[i])\n    return r"
+    }
+   ]
+  },
+  {
+   "id": "10_code",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Write a regular expression that matches ISO 8601 dates like 2026-10-11 and explain each part."
+    }
+   ]
+  },
+  {
+   "id": "11_code",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Write a TypeScript interface for a paginated API response and a generic fetch helper that validates the shape at runtime."
+    }
+   ]
+  },
+  {
+   "id": "12_math",
+   "messages": [
+    {
+     "role": "user",
+     "content": "A train leaves a station at 9:15 and travels at 80 km/h. A second train leaves the same station at 10:00 on the same track at 120 km/h. At what time does the second catch the first? Show the steps."
+    }
+   ]
+  },
+  {
+   "id": "13_math",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Prove that the sum of the first n odd numbers is n squared, using induction."
+    }
+   ]
+  },
+  {
+   "id": "14_math",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Solve the system: 3x + 2y = 16 and x - y = 2. Then check the solution."
+    }
+   ]
+  },
+  {
+   "id": "15_math",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the probability of getting exactly two heads in five fair coin flips? Explain the formula you use."
+    }
+   ]
+  },
+  {
+   "id": "16_reason",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Three friends, Ann, Ben and Cara, each own exactly one of a cat, a dog and a parrot. Ann does not own the dog. Ben owns neither the cat nor the parrot. Who owns what? Explain your reasoning."
+    }
+   ]
+  },
+  {
+   "id": "17_reason",
+   "messages": [
+    {
+     "role": "user",
+     "content": "I have a 3 liter jug and a 5 liter jug and unlimited water. How can I measure exactly 4 liters?"
+    }
+   ]
+  },
+  {
+   "id": "18_chat",
+   "messages": [
+    {
+     "role": "user",
+     "content": "I have a job interview tomorrow for a junior data analyst role and I am nervous. Can you give me practical advice?"
+    }
+   ]
+  },
+  {
+   "id": "19_chat",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What are some good ways to learn a new language as an adult with only 30 minutes a day?"
+    }
+   ]
+  },
+  {
+   "id": "20_chat",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Recommend a weekly meal prep plan for someone who wants high protein, vegetarian meals on a budget."
+    }
+   ]
+  },
+  {
+   "id": "21_chat",
+   "messages": [
+    {
+     "role": "user",
+     "content": "My laptop gets very hot and the fan is loud when I open many browser tabs. What can I check?"
+    }
+   ]
+  },
+  {
+   "id": "22_creative",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Write a short story (about 300 words) about a lighthouse keeper who discovers that the light attracts something other than ships."
+    }
+   ]
+  },
+  {
+   "id": "23_creative",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Write a poem about autumn rain in the style of a haiku sequence, five stanzas."
+    }
+   ]
+  },
+  {
+   "id": "24_creative",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Describe a bustling night market in a fantasy city, using all five senses."
+    }
+   ]
+  },
+  {
+   "id": "25_science",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Explain how a transformer neural network processes a sentence, from tokens to the next-token prediction, for a software engineer who has not studied machine learning."
+    }
+   ]
+  },
+  {
+   "id": "26_science",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Why is the sky blue and sunsets red? Explain Rayleigh scattering without heavy math."
+    }
+   ]
+  },
+  {
+   "id": "27_science",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Explain how CRISPR-Cas9 edits a gene, and name two ethical concerns."
+    }
+   ]
+  },
+  {
+   "id": "28_history",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Summarize the causes and consequences of the fall of the Western Roman Empire in a few paragraphs."
+    }
+   ]
+  },
+  {
+   "id": "29_history",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Compare the economic policies of the New Deal with those of the Reagan era."
+    }
+   ]
+  },
+  {
+   "id": "30_law",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Explain the difference between a trademark, a copyright and a patent, with one everyday example of each."
+    }
+   ]
+  },
+  {
+   "id": "31_business",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Draft a polite email to a customer whose order is delayed by two weeks, offering a 10 percent discount and a new delivery date."
+    }
+   ]
+  },
+  {
+   "id": "32_business",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Write a one-page project proposal outline for migrating a small company's file server to a cloud storage service."
+    }
+   ]
+  },
+  {
+   "id": "33_data",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Create a markdown table comparing PostgreSQL, MySQL and SQLite on concurrency, typical use cases, licensing and scaling."
+    }
+   ]
+  },
+  {
+   "id": "34_data",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Return a JSON object describing a fictional book with fields title, author, year, genres (array) and a nested publisher object. Only output JSON."
+    }
+   ]
+  },
+  {
+   "id": "35_tool",
+   "messages": [
+    {
+     "role": "user",
+     "content": "You are an assistant with a tool get_weather(city, unit). The user asks: 'Do I need an umbrella in Hamburg tomorrow?' Write the tool call you would make as JSON and then explain what you would tell the user once you get the result."
+    }
+   ]
+  },
+  {
+   "id": "36_summ",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Summarize in three bullet points: Photosynthesis converts light energy into chemical energy. In the light-dependent reactions, chlorophyll absorbs photons and splits water, releasing oxygen and producing ATP and NADPH. In the Calvin cycle, these carriers drive the fixation of carbon dioxide into sugars. The rate of photosynthesis depends on light intensity, carbon dioxide concentration and temperature."
+    }
+   ]
+  },
+  {
+   "id": "37_fr",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Explique en fran\u00e7ais comment fonctionne un moteur \u00e0 combustion \u00e0 quatre temps, avec des phrases simples."
+    }
+   ]
+  },
+  {
+   "id": "38_de",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Schreibe eine kurze, freundliche E-Mail auf Deutsch, in der du einen Termin beim Zahnarzt von Dienstag auf Donnerstag verschiebst."
+    }
+   ]
+  },
+  {
+   "id": "39_es",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Dame una receta sencilla de tortilla espa\u00f1ola y explica los errores m\u00e1s comunes al hacerla."
+    }
+   ]
+  },
+  {
+   "id": "40_zh",
+   "messages": [
+    {
+     "role": "user",
+     "content": "\u8bf7\u7528\u4e2d\u6587\u89e3\u91ca\u4ec0\u4e48\u662f\u533a\u5757\u94fe\uff0c\u5e76\u4e3e\u4e00\u4e2a\u65e5\u5e38\u751f\u6d3b\u4e2d\u7684\u4f8b\u5b50\u3002"
+    }
+   ]
+  },
+  {
+   "id": "41_ja",
+   "messages": [
+    {
+     "role": "user",
+     "content": "\u65e5\u672c\u8a9e\u3067\u3001\u521d\u5fc3\u8005\u5411\u3051\u306bPython\u306e\u30ea\u30b9\u30c8\u5185\u5305\u8868\u8a18\u3092\u8aac\u660e\u3057\u3066\u304f\u3060\u3055\u3044\u3002"
+    }
+   ]
+  },
+  {
+   "id": "42_ru",
+   "messages": [
+    {
+     "role": "user",
+     "content": "\u041e\u0431\u044a\u044f\u0441\u043d\u0438 \u043f\u0440\u043e\u0441\u0442\u044b\u043c\u0438 \u0441\u043b\u043e\u0432\u0430\u043c\u0438, \u0447\u0435\u043c \u043e\u0442\u043b\u0438\u0447\u0430\u0435\u0442\u0441\u044f \u043f\u0440\u043e\u0446\u0435\u0441\u0441 \u043e\u0442 \u043f\u043e\u0442\u043e\u043a\u0430 \u0432 \u043e\u043f\u0435\u0440\u0430\u0446\u0438\u043e\u043d\u043d\u043e\u0439 \u0441\u0438\u0441\u0442\u0435\u043c\u0435."
+    }
+   ]
+  },
+  {
+   "id": "43_trivia",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Who wrote 'The Master and Margarita', and what is the novel about? Answer in a short paragraph."
+    }
+   ]
+  },
+  {
+   "id": "44_essay",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Write a balanced essay of about 350 words on whether remote work is better than office work for software teams."
+    }
+   ]
+  }
+ ]
+}
