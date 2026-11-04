@@ -1,0 +1,100 @@
+S2 grouped kernel with Q4_0 down rows ("S2Q4D"): design note (approved as a plan only; build decided after AB2)
+
+WHY
+  Offline, Q4_0 on the down matrix alone removes 49% of the S2 -> Q4_0 expert error for 1/3 of the extra bytes
+  (matrix split, c33acd0d9).  All-Q4_0 (q4n) is +2.3% tok/s stall-free in AB1, but its experts take 675 MiB more
+  VRAM.
+
+BYTES
+  Per expert:
+    S2                1,382,400 B  (gate/up 921,600; down 460,800)
+    S2Q4D             1,843,200 B  (+33%)
+    native Q4_0/Q4_0  2,764,800 B
+  512 experts:
+    S2                675 MiB
+    S2Q4D             900 MiB  (+225)
+    q4n               1350 MiB (+675)
+  CUDA1 free memory measured in AB1:
+    live (S2)         1712 MiB
+    q4n               1038 MiB, still 11776 slots
+    S2Q4D             ~1487 MiB (inferred)
+
+THERE IS A ROUTE WITH NO KERNEL WORK, AND IT GOES FIRST
+  The runtime's native expert format already takes separate gate/up and down types.  `--experts native:q2_0/q4_0`
+  gives exactly S2Q4D's bytes (1,843,200 B per expert) through native_expert_grouped.  mtp_gptq already quantizes
+  both types; the down Hessian is taken through the quantized gate/up.
+  after_cap2 builds q38-native-q2q4-gptq-c (corpus-calibrated) and scores it offline on agent B and edit.
+
+  Kernel cost (microbench, device 1, T=1, 10 experts):
+    S2/Q2_0              44.0 us
+    N/Q2_0/Q2_0          59.1 us  (gate/up 32.6, down 16.7)
+    N/Q4_0/Q4_0          77.0 us  (gate/up 48.0, down 26.3)
+  Inferred:
+    N/Q2_0/Q4_0          ~69 us
+    S2Q4D on the S2 kernel's 314 GB/s   ~59 us
+  The difference is ~10 us per step, about 55 us per round (5.5 steps).  The pipelined decode hides the drafter
+  chain: CL->CD is 3.7-4.0 ms under stage 1's ~10 ms window.  q4n's +33 us per step cost no tok/s in AB1.
+
+  So: A/B q38-native-q2q4-gptq-c first.  Build the kernel below only if the route's quality holds AND one of
+  these is true:
+    - the chain's timing shows the native path is not hidden (e.g. a config where draft() sits on the critical
+      path);
+    - the S2 arena layout is needed for VRAM reasons.
+
+KERNEL PLAN (if built)
+  Blob layout (planar like S2; every offset a multiple of 16 B; blob sizes are multiples of 1024 B):
+    [gate/up codes 2FF x 640 B @0]
+    [down Q4 codes H x 320 B @819,200]   (= S2's O_D_CODES)
+    [gate/up fp16 scales 2FF x 40 @1,638,400]
+    [down fp16 scales H x 20 @1,740,800]
+  Down codes per 32-chunk: 16 B in ggml's nibble order (element j<16 in the low nibble of byte j, j>=16 in the high
+  nibble of byte j-16); value (q - 8) * d, one scale per 32.
+
+  Files:
+  1. include/strata/kernels/cpu/expert.hpp
+     - S2Q4D constants: BLOB_Q4D, O_GU_SCALES_Q4D, O_D4_SCALES, ROW_D4 = 320, SC_D4 = 20.
+  2. src/kernels/cuda/s2_expert_grouped.cu
+     - Tagged group pointers: bit 0 of grp_ptr[g] = S2Q4D. A block serves one group (blockIdx.y), so the tag is
+       uniform per block and causes no divergence.
+     - gu_grouped_t_kernel / gu_grouped_kernel: scales offset by tag; code offsets unchanged; tag stripped.
+     - down_grouped_t_kernel / down_grouped_kernel, tag branch:
+       - row stride 320 B;
+       - lanes c < 20 load one uint4;
+       - lo = w & 0x0F0F0F0F goes to dp4a with X[i], hi = (w >> 4) & 0x0F0F0F0F with X[4+i];
+       - result s - 8 * sum(x), where sum(x) is the already-staged hs_dh.y;
+       - scale index c (not c >> 1).
+       Activation staging (stage_chunk, hs_w / hs_dh) is unchanged.
+     - The per-hit and cpu_order kernels are untouched; assert that no tagged pointer reaches them.
+  3. include/strata/kernels/mtp_experts.hpp, src/kernels/cuda/mtp_experts.cu
+     - mtp_tagged_plan: split_plan_kernel's bookkeeping, one plan.
+     - map[e] gives the byte offset plus the tag.
+     - It replaces moe_group_resident for this format, so any mix of S2 and S2Q4D experts is ONE gate/up launch
+       and ONE down launch (no second plan, no native launch).
+  4. src/core/mtp.cpp
+     - experts.txt `format s2q4d` and `format mixed-s2q4d <n_hi>` with hi lines.
+     - ex_fmt_ 3 runs: tagged plan -> quantize_q8_0_scaled -> moe_grouped_s2 (same entry point, same scratch).
+     - Arena size in the VRAM accounting.
+     - Capture unchanged.
+  5. Tools
+     - tools/mtp_quant.py: `--experts s2q4d | mixed-s2q4d:HI_FILE`. The blob writer reuses s2_blob's gate/up
+       planes; GPTQ via mtp_gptq.expert(t_gu=42, t_d=2), which already exists.
+     - tools/mtp_score.py: decodes s2q4d blobs.
+
+PARITY TESTS
+  1. Bit-exact lift
+     - Convert an S2 blob losslessly to S2Q4D: down code v in {-1..2} becomes q = v + 8, and the 64-block scale is
+       copied to both 32-chunks.
+     - moe_grouped_s2's out must then be BITWISE identical to the S2 blob's: the integer sums are equal
+       (sum((v+8)x) - 8 sum(x) = sum(code x) - sum(x)) and the float operation order is the same.
+     - Coverage: T = 1..16; groups of 1..GMAX entries; the single-entry and multi-entry kernels; the fast and old
+       selections; all-S2Q4D and mixed plans.
+     - Add it to src/kernels/s2_expert_grouped_parity.cpp --selftest (already a ctest).
+  2. Float64 reference
+     - Real GPTQ'd S2Q4D blobs against a CPU float64 reference that dequantizes and uses the same q8_0-scaled
+       activations: relative error <= 1e-5 of each output row's norm.
+     - A mixed launch must equal the two formats run separately.
+  3. Engine
+     - A short STRATA_MTP_CAPTURE run; the offline replay of the recorded y with the S2Q4D weights must match
+       (the replay check used for S2).
+     - Then the A/B gates: text md5 identical to live, CUDA1 11776 expert slots, 4 zero-doorbell graphs, 100%
+       resident.
