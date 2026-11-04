@@ -1,0 +1,37 @@
+  offset 0: GPU draft == emitted token on 96/6814 = 0.014
+  offset 1: GPU draft == emitted token on 160/6812 = 0.023
+  offset 2: GPU draft == emitted token on 4026/6807 = 0.591
+  offset 3: GPU draft == emitted token on 340/6801 = 0.050
+  6824 steps, position offset 2, chain steps 5570
+  head: /home/ronald_rump/inbox/agents/claude/mtpq/cache/head-Qwen3.8-Flash-Next-GSQ-RCO-abliterated-IQ3_S-00001-of-00002.gguf-draft_vocab_en.bin.f16.npy (40525 draft tokens)
+  routed experts for 6 variants over 6824 steps (0 s)
+/home/ronald_rump/inbox/agents/claude/strata-q38-mtpq/tools/mtp_score.py:247: RuntimeWarning: overflow encountered in exp
+  return x / (1.0 + np.exp(-x))
+/home/ronald_rump/inbox/agents/claude/strata-q38-mtpq/tools/mtp_score.py:251: RuntimeWarning: overflow encountered in exp
+  return 1.0 / (1.0 + np.exp(-x))
+
+6824 steps, 6807 with an emitted target (6600 in the draft vocabulary); the GPU's own drafts (2-bit proxy head) accepted 0.5914
+variant                                                    =bf16   accept  acc_j0  acc_j1  logp(t)  conf    KL      p>=0.7: drafted acc
+bf16                                                       1.0000  0.5954  0.8220  0.5443  -5.1973  0.8671  0.00000  0.7999 0.6948
+rt:/home/ronald_rump/Strata-data/mtp/rt                    0.9194  0.5914  0.8196  0.5400  -4.7937  0.8595  0.07700  0.7864 0.6977
+rt:/home/ronald_rump/Strata-data/mtp/q38-s2-gptq-a         0.9405  0.5945  0.8156  0.5447  -5.0166  0.8661  0.05081  0.7987 0.6905
+/home/ronald_rump/Strata-data/mtp/q38-native-iq2xxs-gptq-a 0.9464  0.5947  0.8212  0.5436  -5.0710  0.8646  0.03913  0.7989 0.6929
+nald_rump/inbox/agents/claude/mtpq/res/tier-iq2-hot85.json 0.9534  0.5939  0.8236  0.5421  -5.1518  0.8654  0.03157  0.7980 0.6933
+t:/home/ronald_rump/Strata-data/mtp/q38-native-q2q4-gptq-a 0.9555  0.5969  0.8204  0.5465  -5.1321  0.8679  0.02987  0.8027 0.6900
+
+prefix-correct steps per depth: 1253 996 822 646 503 139 112 2
+variant                                                    E[L]   E[L|p>=0.7]  p>=0.4  p>=0.5  p>=0.7   per-depth acceptance (prefix-correct)
+bf16                                                       3.820  3.064         3.685   3.557   3.064   0.822 0.830 0.839 0.822 0.877 0.820 0.768 1.000
+rt:/home/ronald_rump/Strata-data/mtp/rt                    3.710  2.959         3.589   3.423   2.959   0.820 0.827 0.830 0.816 0.861 0.806 0.750 1.000
+rt:/home/ronald_rump/Strata-data/mtp/q38-s2-gptq-a         3.803  2.979         3.674   3.521   2.979   0.816 0.830 0.844 0.834 0.871 0.820 0.741 1.000
+/home/ronald_rump/Strata-data/mtp/q38-native-iq2xxs-gptq-a 3.797  3.043         3.659   3.530   3.043   0.821 0.829 0.839 0.820 0.875 0.835 0.732 1.000
+nald_rump/inbox/agents/claude/mtpq/res/tier-iq2-hot85.json 3.801  3.033         3.686   3.543   3.033   0.824 0.823 0.842 0.819 0.875 0.827 0.759 1.000
+t:/home/ronald_rump/Strata-data/mtp/q38-native-q2q4-gptq-a 3.844  3.034         3.710   3.530   3.034   0.820 0.832 0.844 0.828 0.875 0.820 0.768 1.000
+
+paired vs rt:/home/ronald_rump/Strata-data/mtp/rt: steps this variant's draft is accepted and rt:/home/ronald_rump/Strata-data/mtp/rt's is not (+), and the reverse (-); the same for gated drafts
+bf16                                                       +  108 -   81   gated +  103 -   55
+rt:/home/ronald_rump/Strata-data/mtp/rt                    +    0 -    0   gated +    0 -    0
+rt:/home/ronald_rump/Strata-data/mtp/q38-s2-gptq-a         +  102 -   81   gated +   96 -   77
+/home/ronald_rump/Strata-data/mtp/q38-native-iq2xxs-gptq-a +  105 -   83   gated +  105 -   72
+nald_rump/inbox/agents/claude/mtpq/res/tier-iq2-hot85.json +  107 -   90   gated +  106 -   75
+t:/home/ronald_rump/Strata-data/mtp/q38-native-q2q4-gptq-a +  105 -   68   gated +   97 -   62
