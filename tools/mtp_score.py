@@ -456,8 +456,7 @@ def cmd_score(a):
     src, cap, fx, gg = load_common(a)
     imat = dict(np.load(a.imatrix)) if a.imatrix else None
     names = a.variants.split(",")
-    if names[0] != "bf16":
-        names.insert(0, "bf16")
+    names = ["bf16"] + [v for v in dict.fromkeys(names) if v != "bf16"]   # the reference first, each variant once
     variants = [Variant(v, src, gg, imat) for v in names]
     n = len(cap)
     allidx = np.arange(n)
