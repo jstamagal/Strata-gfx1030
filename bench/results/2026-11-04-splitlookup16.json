@@ -3,10 +3,34 @@
   "date": "2026-11-04",
   "branch": "basalt38/split-lookup16",
   "base_commit": "02c1f2719",
-  "status": "HIP gfx1030/16-row build and six CPU checks passed after window13 release; five-arm coordinator A/B script prepared, not started",
-  "built_source_commit": "1eb7ca8d7 (f3363b176 plus explicit int64_t budget-minimum compile correction)",
+  "status": "ROW/SET truncation repaired; fixed HIP build and7 CPU tests passed; coordinator six-arm L16B GPU rerun pending",
+  "coordinator_window_l16": {
+    "source": "/home/ronald_rump/inbox/agents/claude/strata-ab/batch34.out and ab/wl16_*/engine.log,pipeline.trace",
+    "tested_binary_sha256": "3e22af24c39d1242d6facb050cdf3d44bddb2a85dc6adc0eae0012b4340d1043",
+    "edit_tok_s": {"base": 366.1, "long16": 245.9, "wide_gate_off": 362.1},
+    "edit_exactness": "long16 differs on all3 cases; equal-geometry wide_gate_off matches base on all3",
+    "long_acceptance": {"json": "105/210 across14 windows", "docstrings": "196/375 across25 windows", "rename": "184/345 across23 windows"},
+    "trace_observation": "Almost every16-row verdict rejects at a=8, the first output of the second half. Agent_long has no >8-row L0 or L1 launch, yet differs from agent_base; these agent arms have different workspace/reserve geometry and no agent wide_off arm was run.",
+    "build_rule": "After committing a fix, send ready to build; await strata-ab/buildslot.open with until-loop/sleep30; build nice10/-j16 only during the slot; touch strata-ab/buildslot.done.dflash2 after pass or fail. No GPU jobs or subagents."
+  },
+  "dispatcher_repair": {
+    "commit": "27d713fbcb4a8808f68a349887b723d26864b918",
+    "scope": "standalone cherry-pickable native MMVQ dispatcher fix, separate from lookup16",
+    "root_cause": "gfx103x-default MMVQ_ROW and MMVQ_SET accept MAX_NCOLS16, but both switches defaulted counts8..16 to an8-column kernel and returned success. Output columns8..15 remained stale; generic wide fallback was bypassed.",
+    "fix": "Shared CPU-testable exact1..16 column dispatch; keep narrow1..8 kernel choices unchanged. Wide ROW capped at two matrix rows/wave and transpose sums<=32; avoid unreachable R4 instantiations for>8 columns.",
+    "cpu_test": "PASSED: mmvq_dispatch_test38805 checks, ROW/SET output sentinels and8/12/16 build limits",
+    "remaining_eight_row_uses_audited": ["handoff input/output copy counts use fullT; both parities allocate o.spec rows", "head mixes/projections explicitly loop over8-row chunks to cover fullT", "BF16 aux/pair, fused GDN and route-plan fast paths explicitly decline wide inputs and use full-width fallbacks", "CPU expert jobs split at MAXT8 while window tables accept16", "PLE ticket buffers grow with token count;8-token PLE read-ahead is not a verifier cap", "positions/steps, KV append, GDN replay and commit, sampler and penalty staging use fullT/max_t", "neural MTP/DF2 widths and batch-MTP stay intentionally narrow;8-stage arrays are not token counts"],
+    "main_audit_commit": "bdd0168ae",
+    "main_exposed": ["HIP single-GPU/serial explicit --lookup-max-t9..16", "plain batch9..16, including a layer split, excluding narrow batch-MTP", "experimental STRATA_PL_LOOKUP_MAX_T9..12 can load MTP wide; legacy prompt/catch-up prefill then uses12-column projections"],
+    "main_not_exposed": ["live solo layer split/PW2/spec8/mtp-max-t3 without experimental long env or plain batch>8", "normal batched target prefill GEMM/MMQ and MTP draft_kv MMQ", "Qwen3.6 TP shared native-MMVQ calls explicitly slice to<=8; separate src/split has no shared native_mmvq callers"],
+    "build_state": "PASSED in coordinator slot: nice10/-j16; all7 CPU tests passed, zero failures; buildslot.done.dflash2 touched2026-11-04T13:35:20-05:00; no GPU jobs",
+    "validation": {"mmvq_dispatch_test": "38805 checks passed", "lookup_window_test": "952 catch-up plans passed", "lookup_default_test": "ok", "window_limits_test": "11 checks passed, window16 rows", "serve_stop_bound_test": "2736 cases passed", "penalty_window_test": "18 checks passed", "slot_history_test": "43645 checks passed"},
+    "logs": ["build-dispatch.log", "build/dispatcher-cpu-check.log"],
+    "gpu_parity": "not run by this agent; coordinator rerun still required"
+  },
+  "built_source_commit": "27d713fbc (standalone dispatcher repair on top of lookup16 and1eb7ca8d7 compile correction)",
   "binary": "/home/ronald_rump/inbox/agents/claude/strata-q38-splitlookup/build/strata",
-  "binary_sha256": "3e22af24c39d1242d6facb050cdf3d44bddb2a85dc6adc0eae0012b4340d1043",
+  "binary_sha256": "4e9cc81478629ee215f01b749e9a9a63c6bc1be3f3f8f390334de4a2facc0c6f",
   "restrictions": ["no build/configure/link before release", "no GPU or target-model runs by this agent", "no subagents", "no /tmp", "no main/build-hip/live-config changes", "no push"],
   "implementation": {
     "enable": "--lookup-max-t 16 (15 is also supported), or STRATA_PL_LOOKUP_MAX_T=16 on explicit/automatic pipeline selection",
@@ -34,13 +58,24 @@
     "not_run": ["GPU qualification", "full-model md5 or performance A/B"],
     "remaining_risk": "Compilation and CPU checks passed, but live HIP16-row graph execution, partial-reject rollback, accepted-prefix numerical parity and cached continuations still require coordinator validation. Extra graph/workspace reserve changes cache geometry, so compare equal-geometry gate-off/on as well as real base/long; a text mismatch is a failed exactness gate, not a speed result."
   },
-  "validation_after_build_release": {
+  "initial_lookup_build_validation_before_gpu_failure": {
     "build": "PASSED: nice -n10, --parallel8, isolated worktree/build; Release, gfx1030, STRATA_WINDOW_MAX_T=16, ROCm Clang C/C++/HIP",
     "build_attempts": ["Mixed GCC C / Clang C++ initially rejected Clang-only ggml warning flags; configured fresh with matching ROCm Clang C/C++", "Compiler found mixed int64_t(long)/max_new(long long) std::min deduction in the new serial budget clamp; explicit int64_t fixed it in1eb7ca8d7", "Incremental final build exit0, linked HIP strata successfully"],
     "cpu_result": "6/6 passed, zero CPU-check failures",
     "cpu_checks": {"lookup_window_test": "passed952 catch-up plans plus gate/reset/threshold/request-isolation,15/16/narrow-backend cap and budget assertions", "lookup_default_test": "ok", "window_limits_test": "11 checks passed, window16 rows", "serve_stop_bound_test": "2736 cases passed", "penalty_window_test": "18 checks passed", "slot_history_test": "43645 checks passed"},
     "harness_checks": "bash -n passed; five synthetic Python checker cases passed (matching text, mismatched text, no long activation, illegal control activation, missing response); whole A/B script was not started",
     "logs": ["build-cmake.log", "build.log (failed mixed-type attempt)", "build-retry.log (success)", "build/cpu-check.log", "build/script-check.log"]
+  },
+  "coordinator_rerun_l16b": {
+    "script": "/home/ronald_rump/inbox/agents/claude/strata-ab/staging/windowl16b.sh",
+    "script_sha256": "8cf9c543cb179b2467b45daa86129b13ac03940741efcee8805b5d6e4fea1575",
+    "binary_guard": "fixed binary mtime1793817320 > fix commit1793816047; prerequisite satisfied",
+    "state": "prepared/executable, bash -n passed; not started by this agent",
+    "guard": "binary must exist/be executable and mtime>1793816047 (27d713fbc commit time), otherwise clean skip",
+    "arms": "edit and agent each base / lookup16 gate1 / lookup16 gate0",
+    "comparison": "full MD5/text: long vs base, long vs equal-geometry wide_off, wide_off vs base; print all comparisons",
+    "output": "batch37.out; final echo WINDOWL16B DONE",
+    "cpu_checker": "four synthetic comparison scenarios and four binary-age guard cases passed, including equal wide arms with a different base and missing/older/equal/newer binary; whole script not started"
   },
   "ab_plan": {
     "owner": "coordinator runs every target-model A/B",
