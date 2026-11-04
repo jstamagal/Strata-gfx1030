@@ -14,6 +14,8 @@ engine's native grouped kernels take, optionally activation-weighted (an imatrix
                           every quantizer then minimizes the importance-weighted squared error.  Without it: plain.
   --dense k=v,...         a projection's format (default q8_0 for all ten; the prompt path's batched draft K/V wants
                           fc_embedding, fc_hidden, k_proj, v_proj at q8_0)
+  --experts-from DIR      take experts.bin / experts.txt from another runtime dir as they are (hard links), for a
+                          dense-only variant
   --gptq CAP[,CAP]        GPTQ (tools/mtp_gptq.py) for every Q2_0 / Q4_0 / Q8_0 expert matrix, each expert's Hessian
                           from its own recorded routes in these STRATA_MTP_CAPTURE dirs (--gptq-shrink toward the
                           diagonal, --gptq-beta blend with all steps' inputs, --gptq-damp); experts with fewer than
@@ -210,6 +212,7 @@ def main() -> int:
     ap.add_argument("--dense", default="")
     ap.add_argument("--ggml-lib")
     ap.add_argument("--jobs", type=int, default=8)
+    ap.add_argument("--experts-from")
     ap.add_argument("--gptq")
     ap.add_argument("--gptq-shrink", type=float, default=0.1)
     ap.add_argument("--gptq-beta", type=float, default=0.1)
@@ -290,9 +293,19 @@ def main() -> int:
         return blob, errs, orel
 
     jobs = [(e, False) for e in lo_ids] + [(e, True) for e in hi_ids]   # S2 blobs first, then the native ones
+    if a.experts_from:
+        jobs = []
+        for fn in ("experts.bin", "experts.txt"):
+            sp = Path(a.experts_from) / fn
+            if sp.exists():
+                try:
+                    os.link(sp, out / fn)
+                except OSError:
+                    shutil.copy2(sp, out / fn)
+        report["experts"] = "from " + a.experts_from
     import multiprocessing as mp
     _CTX["one"] = one
-    with open(out / "experts.bin", "wb") as f, mp.get_context("fork").Pool(max(1, a.jobs)) as pool:
+    with open(out / ("experts.bin" if jobs else ".experts.unused"), "wb") as f, mp.get_context("fork").Pool(max(1, a.jobs)) as pool:
         orels = []
         for i, (blob, errs, orel) in enumerate(pool.imap(_one, jobs, chunksize=4)):
             f.write(blob)
@@ -307,7 +320,8 @@ def main() -> int:
         report["gptq"]["experts"] = len(orels)
         report["gptq"]["out_rel_err_mean"] = float(np.mean(orels)) if orels else None
         print(f"gptq: {len(orels)} experts, calibration output rel err mean {report['gptq']['out_rel_err_mean']}", flush=True)
-    if mode != "s2":
+    (out / ".experts.unused").unlink(missing_ok=True)
+    if mode != "s2" and not a.experts_from:
         lines = [f"format {'native' if mode == 'native' else 'mixed'} {gu_t} {d_t}" + (f" {len(hi_ids)}" if mode == "mixed" else "")]
         if mode == "mixed":
             lines.append("hi " + " ".join(str(e) for e in hi_ids))
