@@ -3,7 +3,7 @@
   "date": "2026-11-04",
   "branch": "basalt38/split-lookup16",
   "base_commit": "02c1f2719",
-  "status": "cost-aware admission implemented on repaired lookup16; source and CPU tests prepared, compilation/tests await coordinator build slot; no GPU runs",
+  "status": "cost-aware admission built in coordinator slot3; seven CPU regressions passed, including20798 cost-policy checks and952 catch-up plans; WINDOWL16C staged/qualified, coordinator GPU results pending; no GPU runs by this agent",
   "pipeline_cost_policy": {
     "scope": "host-only PW2 split lookup admission; original two-saturation/min-match/reset correctness gate still runs first; serial lookup policy and all target/MMVQ arithmetic unchanged",
     "model": "bounded source/output runway, horizon512; expected full windows=full*(1-q^N)/(1-q), q=whole-window-full*conditional-successor-bonus; savings=expected_full*(2*narrow_ms-wide_ms), minus entry when widening and recovery_ms*(1-q^N). Admit only positive net above margin. Width9..15 costs interpolated; entry-only min-run hysteresis avoids a forced early exit.",
@@ -13,14 +13,16 @@
     "env_prefix": "STRATA_LOOKUP_LONG_",
     "env_suffixes": ["POLICY", "MIN_RUN", "HORIZON", "NARROW_MS", "WIDE_MS", "ENTRY_MS", "RECOVERY_MS", "PRIOR_FULL", "PRIOR_BONUS", "HISTORY", "MARGIN_MS"],
     "controls": "POLICY=0 bypasses only the cost model; LONG_GATE=0 still forbids wide windows with equal allocations/captures. LC trace records seq, available source rows, selected cap; per-request lookup cost line prints config/check/admit/decline counters.",
-    "cpu_tests": "added deterministic break-even, recovery/bonus/full acceptance learning, no-successor handling, request isolation, safety/control precedence, runway/context/source bounds, invalid env fallback, counters, and exhaustive decision invariants; not compiled or run yet",
+    "cpu_tests": "PASSED: lookup_window_test952 catch-up plans and20798 cost-policy checks: deterministic break-even, recovery/bonus/full acceptance learning, stale-wide recovery from narrow copies, no-successor handling, request isolation, safety/control precedence, runway/context/source bounds, invalid env fallback, nonfinite/fail-closed handling, counters, and exhaustive decision invariants. All7 selected CPU regressions passed, zero failures.",
     "source_commit": "12179156f0b0c7f937dac30d772d1fe6cd612730 (cost admission fa4bc5fd3 plus stale-evidence recovery)",
     "staged_script": "/home/ronald_rump/inbox/agents/claude/strata-ab/staging/windowl16c.sh",
-    "staged_script_sha256": "0e6df413b32ec18f9f49481afb405e4d46de206cdb04c9e4dd3fc3f20ff4d70a",
+    "staged_script_sha256": "11c7f804307eb70d41f207442779b5ad83d40e8435b5f9764fccd02e3c8d61c5",
     "staged_output": "/home/ronald_rump/inbox/agents/claude/strata-ab/windowl16c.out (batch38.out already belongs to another run; preserved)",
     "staged_arms": ["edit base", "edit policy min_run128", "edit policy min_run192(default)", "edit policy min_run256", "edit wide_off", "agent base", "agent policy min_run192", "agent wide_off"],
-    "script_validation": "bash -n and17 synthetic validation/guard scenarios passed; compares complete text and full MD5 against base and equal-geometry controls; requires edit policy checks but permits zero wide admissions; guards require newer-than-source binary plus fresh seven-test CPU pass log; script not launched",
-    "build": "ready to build sent; coordinator registered dflash2 for slot3 after audit window15, roughly40-60min. Background watcher bm6zjie03 awaits buildslot.open, then nice10/-j16 engine and seven CPU targets, runs CPU tests, touches buildslot.done.dflash2 on pass or fail. Compilation has not started.",
+    "script_validation": "bash -n and18 synthetic validation/guard scenarios passed; compares complete text and full MD5 against base and equal-geometry controls; requires edit policy checks but permits zero wide admissions; guards require newer-than-source binary plus fresh seven-test CPU pass log. Corrected qualification regex for this CTest's '100% tests passed out of7' format and verified the guard against the actual binary/log without launching the engine. Script not launched by this agent.",
+    "build": "PASSED in coordinator slot3: background watcher bm6zjie03 waited for buildslot.open, built nice10/-j16, ran seven CPU regressions successfully and touched buildslot.done.dflash2 at epoch1793822095. Binary mtime1793822094; no GPU jobs. No rebuild after qualification-guard shell-only fix.",
+    "binary_sha256": "72a2bd8abdcebfd3e20bee776ba4e0dc52b57102ed3d6abd61c7c102cfeedac3",
+    "logs": ["build-cost-policy.log", "build/cost-policy-cpu-check.log", "build/windowl16c-script-check.log"],
     "gpu": "not run; coordinator owns all WINDOWL16C qualification"
   },
   "pipeline_analysis_l16b_edits": {
@@ -58,6 +60,7 @@
   "dispatcher_repair": {
     "commit": "27d713fbcb4a8808f68a349887b723d26864b918",
     "scope": "standalone cherry-pickable native MMVQ dispatcher fix, separate from lookup16",
+    "binary_sha256_before_cost_policy": "4e9cc81478629ee215f01b749e9a9a63c6bc1be3f3f8f390334de4a2facc0c6f",
     "root_cause": "gfx103x-default MMVQ_ROW and MMVQ_SET accept MAX_NCOLS16, but both switches defaulted counts8..16 to an8-column kernel and returned success. Output columns8..15 remained stale; generic wide fallback was bypassed.",
     "fix": "Shared CPU-testable exact1..16 column dispatch; keep narrow1..8 kernel choices unchanged. Wide ROW capped at two matrix rows/wave and transpose sums<=32; avoid unreachable R4 instantiations for>8 columns.",
     "cpu_test": "PASSED: mmvq_dispatch_test38805 checks, ROW/SET output sentinels and8/12/16 build limits",
@@ -70,9 +73,9 @@
     "logs": ["build-dispatch.log", "build/dispatcher-cpu-check.log"],
     "gpu_parity": "coordinator WINDOWL16B edit rerun passes all3 complete-text comparisons against both base and equal-geometry wide_off; CPU comparison verified response strings. Agent arms and broader cached-continuation qualification are not reported here. No GPU runs by this agent."
   },
-  "built_source_commit": "27d713fbc (standalone dispatcher repair on top of lookup16 and1eb7ca8d7 compile correction)",
+  "built_source_commit": "12179156f (pipeline-cost-aware admission fa4bc5fd3 plus stale-wide-evidence recovery; includes standalone dispatcher repair27d713fbc)",
   "binary": "/home/ronald_rump/inbox/agents/claude/strata-q38-splitlookup/build/strata",
-  "binary_sha256": "4e9cc81478629ee215f01b749e9a9a63c6bc1be3f3f8f390334de4a2facc0c6f",
+  "binary_sha256": "72a2bd8abdcebfd3e20bee776ba4e0dc52b57102ed3d6abd61c7c102cfeedac3",
   "restrictions": ["no build/configure/link before release", "no GPU or target-model runs by this agent", "no subagents", "no /tmp", "no main/build-hip/live-config changes", "no push"],
   "implementation": {
     "enable": "--lookup-max-t 16 (15 is also supported), or STRATA_PL_LOOKUP_MAX_T=16 on explicit/automatic pipeline selection",
