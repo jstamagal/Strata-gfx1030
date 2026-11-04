@@ -1,0 +1,6 @@
+# python3 -I matrix_split.py cap/agentB q38-s2-gptq-a q38-q4_0-gptq-a hi-A-rate40.txt  (held-out B, 134 experts)
+134 experts: route-weighted output rel err vs BF16
+  s2    0.4382  (error removed vs S2-GPTQ: 0.000)
+  gu    0.3496  (gate+up Q4_0 only: 0.364 removed, 2/3 of the extra bytes)
+  down  0.3124  (down Q4_0 only: 0.492 removed, 1/3 of the extra bytes)
+  all   0.1086  (0.939 removed)
