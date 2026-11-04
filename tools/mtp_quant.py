@@ -182,6 +182,13 @@ def s2_blob(gq: np.ndarray, uq: np.ndarray, dq: np.ndarray) -> bytes:
     return out
 
 
+_CTX: dict = {}
+
+
+def _one(job):   # a pool worker's entry (fork: the closure in _CTX is inherited, only this name is pickled)
+    return _CTX["one"](job)
+
+
 def quant_rows(gg: Ggml | None, t: int, x: np.ndarray, imp: np.ndarray | None) -> np.ndarray:
     if t == 42:
         return q2_0(x, imp)
@@ -198,6 +205,7 @@ def main() -> int:
                     help="importance = (1 - a) * expert's own + a * all experts' mean (a smooths experts with few samples)")
     ap.add_argument("--dense", default="")
     ap.add_argument("--ggml-lib")
+    ap.add_argument("--jobs", type=int, default=8)
     ap.add_argument("--draft-vocab", default=str(Path.home() / "Strata-data/mtp/rt/draft_vocab.bin"))
     a = ap.parse_args()
     out = Path(a.out)
@@ -243,25 +251,34 @@ def main() -> int:
         w = np.ones(x.shape[1], np.float32) if imp is None else imp
         return float(np.sqrt(((x - y) ** 2 * w).sum() / max(((x ** 2) * w).sum(), 1e-30)))
 
-    from_gguf = None
-    with open(out / "experts.bin", "wb") as f:
-        for e in lo_ids:   # S2 Q2_0 first (all of them for --experts s2)
-            g, u, d = src.expert(e)
-            ig, idn = imp_of("gu", e), imp_of("down", e)
-            gq, uq, dq = q2_0(g, ig), q2_0(u, ig), q2_0(d, idn)
-            if e % 64 == 0:
-                rel["gate"].append(relerr(g, dq_q2_0(gq, H), ig)); rel["up"].append(relerr(u, dq_q2_0(uq, H), ig))
-                rel["down"].append(relerr(d, dq_q2_0(dq, FF), idn))
-            f.write(s2_blob(gq, uq, dq))
-        for e in hi_ids:   # then the native blobs: [gate rows | up rows | down rows], GGUF row blocks
-            g, u, d = src.expert(e)
-            ig, idn = imp_of("gu", e), imp_of("down", e)
+    def one(job):
+        """(expert, native?) -> (blob bytes, sampled relative errors or None); runs in a worker"""
+        e, native = job
+        g, u, d = src.expert(e)
+        ig, idn = imp_of("gu", e), imp_of("down", e)
+        if native:   # [gate rows | up rows | down rows], GGUF row blocks
             gq, uq, dq = quant_rows(gg, gu_t, g, ig), quant_rows(gg, gu_t, u, ig), quant_rows(gg, d_t, d, idn)
-            if e % 64 == 0 or e == hi_ids[0]:
-                from gguf_dq import dequant   # noqa: E402  (tools/gguf_dq.py)
-                rel["gate"].append(relerr(g, dequant(gu_t, gq, H), ig)); rel["up"].append(relerr(u, dequant(gu_t, uq, H), ig))
-                rel["down"].append(relerr(d, dequant(d_t, dq, FF), idn))
-            f.write(gq.tobytes()); f.write(uq.tobytes()); f.write(dq.tobytes())
+            blob = gq.tobytes() + uq.tobytes() + dq.tobytes()
+            gt, dt = gu_t, d_t
+        else:        # S2 Q2_0
+            gq, uq, dq = q2_0(g, ig), q2_0(u, ig), q2_0(d, idn)
+            blob = s2_blob(gq, uq, dq)
+            gt = dt = 42
+        errs = None
+        if e % 64 == 0:
+            from gguf_dq import dequant   # noqa: E402  (tools/gguf_dq.py)
+            errs = (relerr(g, dequant(gt, gq, H), ig), relerr(u, dequant(gt, uq, H), ig), relerr(d, dequant(dt, dq, FF), idn))
+        return blob, errs
+
+    jobs = [(e, False) for e in lo_ids] + [(e, True) for e in hi_ids]   # S2 blobs first, then the native ones
+    import multiprocessing as mp
+    _CTX["one"] = one
+    with open(out / "experts.bin", "wb") as f, mp.get_context("fork").Pool(max(1, a.jobs)) as pool:
+        for blob, errs in pool.imap(_one, jobs, chunksize=4):
+            f.write(blob)
+            if errs:
+                for k, v in zip(("gate", "up", "down"), errs):
+                    rel[k].append(v)
     if mode != "s2":
         lines = [f"format {'native' if mode == 'native' else 'mixed'} {gu_t} {d_t}" + (f" {len(hi_ids)}" if mode == "mixed" else "")]
         if mode == "mixed":
