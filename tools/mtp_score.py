@@ -423,7 +423,7 @@ def cmd_score(a):
     del mixed
     pos = {int(t): i for i, t in enumerate(fx.vocab)}
     res = {v: {"top_ref": 0, "acc": 0, "acc_j": [0, 0], "n_j": [0, 0], "lp": 0.0, "conf": 0.0, "kl": 0.0, "acc_gated": 0,
-               "drafted_gated": 0, "gpu_same": 0} for v in names}
+               "drafted_gated": 0, "gpu_same": 0, "hit": np.zeros(n, bool), "ghit": np.zeros(n, bool)} for v in names}
     tot = 0
     for s0 in range(0, n, a.chunk):
         idx = np.arange(s0, min(n, s0 + a.chunk))
@@ -451,6 +451,8 @@ def cmd_score(a):
             if vi > 0:
                 r["kl"] += float((np.exp(ref_lsm) * (ref_lsm - lsm)).sum())
             gate = conf >= a.min_p
+            r["hit"][idx] = ok & (top == tgt)
+            r["ghit"][idx] = gate & ok & (top == tgt)
             r["drafted_gated"] += int((gate & ok).sum())
             r["acc_gated"] += int((gate & ok & (top == tgt)).sum())
         tot += len(idx)
@@ -472,6 +474,15 @@ def cmd_score(a):
         o = out[v]
         print(f"{v[-58:]:58s} {o['top1_vs_bf16']:.4f}  {o['accept']:.4f}  {o['accept_j0']:.4f}  {o['accept_j1']:.4f}  "
               f"{o['logp_target']:.4f}  {o['conf']:.4f}  {o['kl']:.5f}  {o['gated_drafted']:.4f} {o['gated_accept']:.4f}")
+    pref = names[1] if len(names) > 1 else names[0]   # paired against the first non-BF16 variant (McNemar counts)
+    print(f"\npaired vs {pref}: steps this variant's draft is accepted and {pref}'s is not (+), and the reverse (-); "
+          f"the same for gated drafts")
+    for v in names:
+        hv, hp = res[v]["hit"], res[pref]["hit"]
+        gv, gp = res[v]["ghit"], res[pref]["ghit"]
+        out[v].update({"vs": pref, "wins": int((hv & ~hp).sum()), "losses": int((~hv & hp).sum()),
+                       "gated_wins": int((gv & ~gp).sum()), "gated_losses": int((~gv & gp).sum())})
+        print(f"{v[-58:]:58s} +{out[v]['wins']:5d} -{out[v]['losses']:5d}   gated +{out[v]['gated_wins']:5d} -{out[v]['gated_losses']:5d}")
     if a.out:
         Path(a.out).write_text(json.dumps(out, indent=1))
 
