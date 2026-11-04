@@ -17,7 +17,6 @@ build's codes with the tuned scales (fp16), its dense.bin / draft_vocab.bin as t
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import shutil
 import sys
@@ -32,7 +31,6 @@ import mtp_quant as mq  # noqa: E402
 import mtp_score as ms  # noqa: E402
 
 H, FF, NE, HC, K = 2560, 640, 512, 4, 10
-TOK_DT = np.dtype([("cell", "<i8"), ("tok", "<i4"), ("req", "<i4")])
 
 
 # ------------------------------------------------------------------------------------------------ S2 blob <-> codes
@@ -110,39 +108,6 @@ class Replay:
         return torch.log_softmax(s @ self.head.T, dim=1)
 
 
-# ------------------------------------------------------------------------------------------------ data discipline
-def req_sigs(d: Path, n=256) -> dict:
-    """{sha1 of a request's first n emitted tokens: (dir, req)} from tokens.bin - the same prompt run twice (greedy)
-    emits the same tokens, so equal signatures mean the request is in both sets"""
-    t = np.fromfile(d / "tokens.bin", dtype=TOK_DT)
-    t = t[t["cell"] >= 0]
-    out = {}
-    for r in np.unique(t["req"]):
-        x = t[t["req"] == r]
-        x = x[np.argsort(x["cell"], kind="stable")]["tok"][:n]
-        if len(x) >= 64:   # (the harness warm-up request emits 16 tokens and is the same in every set)
-            out[hashlib.sha1(x.astype("<i4").tobytes()).hexdigest()] = (str(d), int(r))
-    return out
-
-
-def check_disjoint(train: list[Path], others: dict[str, list[Path]]):
-    tr = {}
-    for d in train:
-        tr.update(req_sigs(d))
-    for name, dirs in others.items():
-        both = {str(p.resolve()) for p in train} & {str(p.resolve()) for p in dirs}
-        if both:
-            raise SystemExit(f"--train shares capture dirs with {name}: {sorted(both)}")
-        hit = []
-        for d in dirs:
-            if not (d / "tokens.bin").exists():
-                raise SystemExit(f"{name}: {d}/tokens.bin missing, cannot check disjointness")
-            hit += [(tr[s], v) for s, v in req_sigs(d).items() if s in tr]
-        if hit:
-            raise SystemExit(f"--train shares {len(hit)} requests with {name}, e.g. {hit[:3]}")
-        print(f"  disjoint from {name}: {len(tr)} train requests vs {', '.join(str(d) for d in dirs)}", flush=True)
-
-
 # ------------------------------------------------------------------------------------------------ main
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -177,7 +142,7 @@ def main() -> int:
     train_dirs = [Path(p) for p in a.train.split(",")]
     test_dirs = [Path(p) for p in a.test.split(",") if p]
     if not a.allow_overlap:
-        check_disjoint(train_dirs, {"the base's GPTQ calibration set": calib, "--test": test_dirs})
+        ms.check_disjoint(train_dirs, {"the base's GPTQ calibration set": calib, "--test": test_dirs})
 
     src = mq.Src(Path(a.src))
     ex = np.memmap(base / "experts.bin", dtype=np.uint8, mode="r")

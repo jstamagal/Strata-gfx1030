@@ -18,6 +18,7 @@ imatrix-weighted) | s2[:w] (Q2_0 everywhere, Strata's signed-scale search) | mix
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 import time
@@ -128,6 +129,42 @@ class Cap:
             pi, i = self.rows[r][0], self.rows[r][1]
             out[k] = np.asarray(self.parts[pi][1][i, o: o + 4 * n]).view(dt)
         return out
+
+
+# ------------------------------------------------------------------------------------------------ data discipline
+TOK_DT = np.dtype([("cell", "<i8"), ("tok", "<i4"), ("req", "<i4")])
+
+
+def req_sigs(d: Path, n=256) -> dict:
+    """{sha1 of a request's first n emitted tokens: (dir, req)} from tokens.bin - the same prompt run twice (greedy)
+    emits the same tokens, so equal signatures mean the request is in both sets"""
+    t = np.fromfile(d / "tokens.bin", dtype=TOK_DT)
+    t = t[t["cell"] >= 0]
+    out = {}
+    for r in np.unique(t["req"]):
+        x = t[t["req"] == r]
+        x = x[np.argsort(x["cell"], kind="stable")]["tok"][:n]
+        if len(x) >= 64:   # (the harness warm-up request emits 16 tokens and is the same in every set)
+            out[hashlib.sha1(x.astype("<i4").tobytes()).hexdigest()] = (str(d), int(r))
+    return out
+
+
+def check_disjoint(train: list[Path], others: dict[str, list[Path]]):
+    tr = {}
+    for d in train:
+        tr.update(req_sigs(d))
+    for name, dirs in others.items():
+        both = {str(p.resolve()) for p in train} & {str(p.resolve()) for p in dirs}
+        if both:
+            raise SystemExit(f"--train shares capture dirs with {name}: {sorted(both)}")
+        hit = []
+        for d in dirs:
+            if not (d / "tokens.bin").exists():
+                raise SystemExit(f"{name}: {d}/tokens.bin missing, cannot check disjointness")
+            hit += [(tr[s], v) for s, v in req_sigs(d).items() if s in tr]
+        if hit:
+            raise SystemExit(f"--train shares {len(hit)} requests with {name}, e.g. {hit[:3]}")
+        print(f"  disjoint from {name}: {len(tr)} train requests vs {', '.join(str(d) for d in dirs)}", flush=True)
 
 
 # ------------------------------------------------------------------------------------------------ fixed weights
