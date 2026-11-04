@@ -74,6 +74,11 @@ int policy_tests() {
     check(learned.evaluate(16, 8, 512, 1024).bonus < initial.bonus);
     check(!learned.evaluate(16, 8, 512, 1024).admit);
     check(fresh.evaluate(16, 8, 512, 1024).admit); //request isolation
+    LookupPipelineCost recover_from_narrow;
+    recover_from_narrow.observe(true, 16, 14, true, false);
+    check(!recover_from_narrow.evaluate(16, 8, 512, 1024).admit);
+    for (int i = 0; i < 128; ++i) recover_from_narrow.observe(true, 8, 7, true, true);
+    check(recover_from_narrow.evaluate(16, 8, 512, 1024).admit); //no permanent cold-arm lockout
     for (int i = 0; i < 128; ++i) learned.observe(true, 16, 15, true, true);
     check(learned.evaluate(16, 8, 512, 1024).admit);
     learned.observe(true, 16, 14, true, true);
@@ -88,6 +93,14 @@ int policy_tests() {
     c = LookupPipelineConfig{};
     c.wide_ms = 100;
     check(!LookupPipelineCost(c).evaluate(16, 8, 512, 1024).admit);
+    c = LookupPipelineConfig{};
+    c.entry_ms = std::numeric_limits<double>::quiet_NaN();
+    check(!LookupPipelineCost(c).evaluate(16, 8, 512, 1024).admit);
+    LookupPipelineCost nonfinite;
+    const auto before_nf = nonfinite.evaluate(16, 8, 512, 1024);
+    nonfinite.observe(true, 8, 7, true, true, false);
+    check(nonfinite.evaluate(16, 8, 512, 1024).full < before_nf.full);
+    check(nonfinite.evaluate(16, 8, 512, 1024).bonus == before_nf.bonus);
     c = LookupPipelineConfig{};
     c.enabled = false;
     LookupPipelineCost disabled(c);

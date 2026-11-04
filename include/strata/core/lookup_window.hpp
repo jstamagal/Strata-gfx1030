@@ -107,6 +107,15 @@ public:
         full_[rows] += alpha * ((full ? 1.0 : 0.0) - full_[rows]);
         if (full && bonus_known)
             bonus_[rows] += alpha * ((bonus_on ? 1.0 : 0.0) - bonus_[rows]);
+        if (rows == 8) {
+            // Otherwise one wide failure could ban wide mode forever: an unused
+            // width would never receive another observation. Age stale wide evidence
+            // toward the current narrow projection, on committed COPY windows only.
+            for (int t = 9; t <= 16; ++t) {
+                full_[t] += alpha * (std::pow(full_[8], t / 8.0) - full_[t]);
+                bonus_[t] += alpha * (bonus_[8] - bonus_[t]);
+            }
+        }
     }
 
     Decision evaluate(int rows, int previous_rows, int64_t available, int64_t budget) const {
@@ -115,8 +124,8 @@ public:
         d.runway = std::max<int64_t>(0, std::min({available, budget, (int64_t) c_.horizon}));
         d.blocks = (int) (d.runway / rows);
         if (!d.blocks) return d;
-        // Narrow evidence informs an untried wide size, but cannot erase an actual
-        // wide failure. Width-specific full-window rates avoid confusing97% token
+        // Narrow evidence informs an untried wide size without instantly erasing
+        // a recent wide failure. Width-specific full-window rates avoid confusing97% token
         // accuracy with97% pipeline survival. 9..15 costs are linear interpolations.
         d.full = std::clamp(std::min(full_[rows], std::pow(full_[8], rows / 8.0)), 0.0, 1.0);
         d.bonus = std::clamp(std::min(bonus_[rows], bonus_[8]), 0.0, 1.0);
