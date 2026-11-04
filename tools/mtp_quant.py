@@ -14,6 +14,10 @@ engine's native grouped kernels take, optionally activation-weighted (an imatrix
                           every quantizer then minimizes the importance-weighted squared error.  Without it: plain.
   --dense k=v,...         a projection's format (default q8_0 for all ten; the prompt path's batched draft K/V wants
                           fc_embedding, fc_hidden, k_proj, v_proj at q8_0)
+  --gptq CAP[,CAP]        GPTQ (tools/mtp_gptq.py) for every Q2_0 / Q4_0 / Q8_0 expert matrix, each expert's Hessian
+                          from its own recorded routes in these STRATA_MTP_CAPTURE dirs (--gptq-shrink toward the
+                          diagonal, --gptq-beta blend with all steps' inputs, --gptq-damp); experts with fewer than
+                          --gptq-min routes, and the other formats, keep the importance-weighted quantizers
 
 Q2_0 (S2 and native) is quantized here: per 64-block, the signed fp16 scale minimizing the (weighted) squared error
 over the grid {-1, 0, 1, 2} x d (both signs: the +2 level on either side), refined by weighted least squares.  Every
@@ -206,6 +210,11 @@ def main() -> int:
     ap.add_argument("--dense", default="")
     ap.add_argument("--ggml-lib")
     ap.add_argument("--jobs", type=int, default=8)
+    ap.add_argument("--gptq")
+    ap.add_argument("--gptq-shrink", type=float, default=0.1)
+    ap.add_argument("--gptq-beta", type=float, default=0.1)
+    ap.add_argument("--gptq-damp", type=float, default=0.01)
+    ap.add_argument("--gptq-min", type=int, default=16)
     ap.add_argument("--draft-vocab", default=str(Path.home() / "Strata-data/mtp/rt/draft_vocab.bin"))
     a = ap.parse_args()
     out = Path(a.out)
@@ -251,34 +260,53 @@ def main() -> int:
         w = np.ones(x.shape[1], np.float32) if imp is None else imp
         return float(np.sqrt(((x - y) ** 2 * w).sum() / max(((x ** 2) * w).sum(), 1e-30)))
 
+    routes = None
+    if a.gptq:
+        import mtp_gptq   # noqa: E402  (tools/mtp_gptq.py)
+        routes = mtp_gptq.Routes(a.gptq.split(","))
+        report["gptq"] = {"cap": a.gptq, "shrink": a.gptq_shrink, "beta": a.gptq_beta, "damp": a.gptq_damp,
+                          "min_routes": a.gptq_min, "steps": int(len(routes.x))}
+        print(f"gptq: {len(routes.x)} recorded steps from {a.gptq}", flush=True)
+
     def one(job):
-        """(expert, native?) -> (blob bytes, sampled relative errors or None); runs in a worker"""
+        """(expert, native?) -> (blob bytes, sampled relative errors or None, GPTQ output rel err or None)"""
         e, native = job
         g, u, d = src.expert(e)
         ig, idn = imp_of("gu", e), imp_of("down", e)
-        if native:   # [gate rows | up rows | down rows], GGUF row blocks
+        gt, dt = (gu_t, d_t) if native else (42, 42)
+        orel = None
+        if routes is not None and gt in mtp_gptq.FMT and dt in mtp_gptq.FMT and len(routes.by_e[e][0]) >= a.gptq_min:
+            X, w = routes.of(e)
+            gq, uq, dq, orel = mtp_gptq.expert(g, u, d, X, w, gt, dt, a.gptq_shrink, routes.glob, a.gptq_beta, a.gptq_damp)
+        elif native:   # [gate rows | up rows | down rows], GGUF row blocks
             gq, uq, dq = quant_rows(gg, gu_t, g, ig), quant_rows(gg, gu_t, u, ig), quant_rows(gg, d_t, d, idn)
-            blob = gq.tobytes() + uq.tobytes() + dq.tobytes()
-            gt, dt = gu_t, d_t
-        else:        # S2 Q2_0
+        else:          # S2 Q2_0
             gq, uq, dq = q2_0(g, ig), q2_0(u, ig), q2_0(d, idn)
-            blob = s2_blob(gq, uq, dq)
-            gt = dt = 42
+        blob = gq.tobytes() + uq.tobytes() + dq.tobytes() if native else s2_blob(gq, uq, dq)
         errs = None
         if e % 64 == 0:
             from gguf_dq import dequant   # noqa: E402  (tools/gguf_dq.py)
             errs = (relerr(g, dequant(gt, gq, H), ig), relerr(u, dequant(gt, uq, H), ig), relerr(d, dequant(dt, dq, FF), idn))
-        return blob, errs
+        return blob, errs, orel
 
     jobs = [(e, False) for e in lo_ids] + [(e, True) for e in hi_ids]   # S2 blobs first, then the native ones
     import multiprocessing as mp
     _CTX["one"] = one
     with open(out / "experts.bin", "wb") as f, mp.get_context("fork").Pool(max(1, a.jobs)) as pool:
-        for blob, errs in pool.imap(_one, jobs, chunksize=4):
+        orels = []
+        for i, (blob, errs, orel) in enumerate(pool.imap(_one, jobs, chunksize=4)):
             f.write(blob)
             if errs:
                 for k, v in zip(("gate", "up", "down"), errs):
                     rel[k].append(v)
+            if orel is not None:
+                orels.append(orel)
+            if routes is not None and i % 64 == 63:
+                print(f"  {i + 1}/{len(jobs)} experts ({time.time() - t0:.0f} s)", flush=True)
+    if routes is not None:
+        report["gptq"]["experts"] = len(orels)
+        report["gptq"]["out_rel_err_mean"] = float(np.mean(orels)) if orels else None
+        print(f"gptq: {len(orels)} experts, calibration output rel err mean {report['gptq']['out_rel_err_mean']}", flush=True)
     if mode != "s2":
         lines = [f"format {'native' if mode == 'native' else 'mixed'} {gu_t} {d_t}" + (f" {len(hi_ids)}" if mode == "mixed" else "")]
         if mode == "mixed":
