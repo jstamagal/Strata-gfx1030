@@ -3,7 +3,30 @@
   "date": "2026-11-04",
   "branch": "basalt38/split-lookup16",
   "base_commit": "02c1f2719",
-  "status": "ROW/SET truncation repaired; fixed HIP build and7 CPU tests passed; coordinator six-arm L16B GPU rerun pending",
+  "status": "ROW/SET repair passes coordinator edit md5; lookup16 is2.5% slower overall; CPU trace analysis identifies width-transition/rollback overhead; no new build",
+  "pipeline_analysis_l16b_edits": {
+    "source": "coordinator batch37.out and wl16b_edit_{base,long,wide_off}/pipeline.trace,engine.log; analysis is CPU-only, excludes16-token warmup",
+    "tok_s": {"base": 371.2, "long": 362.0, "wide_off": 371.4},
+    "exactness": "CPU compared complete response strings: base==long==wide_off on all3 edit cases; base MD5 JSON4e5d39445d4bb7a26ae854bd16feb62e, docstringsc8a4b4501c9ef71584cfa88a3bdcd22e, renameae962017b20503df20a5a58d98239097;163 long windows,2380/2445 drafts accepted,156 fully accepted",
+    "trace_mean_ms_all_verified": [
+      {"arm": "long", "T": 1, "n": 5, "card0": 8.163, "handoff_ready_gap": 1.582, "card1": 8.767, "card1_bubble": 0.183},
+      {"arm": "long", "T": 2, "n": 3, "card0": 9.044, "handoff_ready_gap": 0.421, "card1": 9.801, "card1_bubble": 7.249},
+      {"arm": "long", "T": 3, "n": 37, "card0": 10.041, "handoff_ready_gap": 0.074, "card1": 10.398, "card1_bubble": 6.070},
+      {"arm": "long", "T": 4, "n": 2, "card0": 11.222, "handoff_ready_gap": 2.302, "card1": 12.074, "card1_bubble": 6.312},
+      {"arm": "long", "T": 7, "n": 1, "card0": 15.810, "handoff_ready_gap": 15.660, "card1": 16.937, "card1_bubble": 0.059},
+      {"arm": "base", "T": 8, "n": 456, "card0": 17.877, "handoff_ready_gap": 0.057, "card1": 16.404, "card1_bubble": 3.466},
+      {"arm": "long", "T": 8, "n": 138, "card0": 17.515, "handoff_ready_gap": 1.591, "card1": 16.530, "card1_bubble": 6.023},
+      {"arm": "long", "T": 16, "n": 163, "card0": 32.719, "handoff_ready_gap": 0.164, "card1": 31.580, "card1_bubble": 5.509}
+    ],
+    "exact_same_token_comparison": {"n_blocks": 116, "tokens": 1856, "condition": "one full16 vs two consecutive full8s at identical output token offsets in the same prompt", "long_ms": {"card0": 32.9418, "handoff_ready_gap": 0.1758, "card1": 31.6746, "verdict_cycle": 36.6858, "peer_overlap": 29.7682, "card1_without_card0_window": 1.9065}, "two8_ms": {"card0": 36.0127, "handoff_ready_gap": 0.1226, "card1": 32.8853, "verdict_cycle": 38.3015, "peer_overlap": 32.8731, "card1_without_card0_window": 0.0121}, "result": "long saves8.5% card0 work,3.7% card1 wall time and4.2% verdict time on these full-copy blocks"},
+    "total_ms_3600_tokens": {"base": {"span": 9697.298, "card0_all_windows": 9455.260, "card0_verified": 8534.348, "card0_doomed": 920.912, "card0_uncovered": 242.038, "card1_windows": 7876.531, "card1_bubbles": 1796.118, "peer_overlap": 7711.977}, "long": {"span": 9941.399, "card0_all_windows": 9330.836, "card0_verified": 8227.888, "card0_doomed": 1102.948, "card0_uncovered": 610.563, "card1_windows": 7927.794, "card1_bubbles": 1989.069, "peer_overlap": 7428.871}, "delta": {"span": 244.101, "card0_all_windows": -124.424, "card0_doomed": 182.036, "card0_uncovered": 368.525, "card1_windows": 51.263, "card1_bubbles": 192.951}},
+    "width_transitions": {"steady8_on_cycle_ms": 18.002, "steady16_on_cycle_ms": 33.175, "saving_per16_steady_ms": 2.829, "entry8_to16_on_bubble_ms": 15.460, "steady8_on_bubble_ms": 1.589, "entry8_to16_cycle_ms": 46.589, "entry_extra_vs_steady16_ms": 13.414, "wide_bursts": 23, "median_wide_blocks_per_burst": 6, "entry_alone_break_even_blocks": 5, "doomed16_count": 8, "doomed16_card0_ms": 261.657},
+    "mtp": {"pure_gpu_catchup_time": "not observable: lookup-continuation chains do not emit an independent completion event", "copy_host_enqueue_median_ms": {"T8": 0.003, "T16": 0.011}, "recovery_first_window_decision_mean_ms": {"T8": 1.866, "T16_accepted_prefix_ge8": 2.195}, "T16_recovery_sample_n": 11, "mean_f1_to_verdict_ms": 0.003, "interpretation": "no material late-MTP host stall; output-availability latency includes draft steps/host scheduling, not catchup alone; hidden card1 contention is included in stage wall intervals"},
+    "limits": ["L0..F0 and L1..F1 are host-observed stage wall intervals, not pure GPU kernel times", "F0..L1 is scheduling/handoff-ready gap; actual export/import is inside stage intervals", "same16-token handoff payload is819456 bytes each way whether1x16 or2x8", "traces cannot distinguish ROW/SET, attention and experts; no kernel-level claim is justified", "uncovered intervals may include snapshot/commit work, not literal idle silicon"],
+    "recommended_next_change": "pipeline-aware wide admission: retain the two-saturation/match gate but price8->16 transition, whole-window/bonus survival and expected remaining copy run; keep8 for short bursts and reserve16 for long profitable copy stretches. Start conservatively with a192-token continuation/run requirement and an explicit estimated-positive-benefit test; this threshold needs A/B qualification, not treatment as a measured optimum.",
+    "cost_and_gain": "small host-policy patch plus CPU tests, roughly100-200 lines, no extra verifier/VRAM or target arithmetic change. Recovering the observed regression is~2.5% over forced-wide. Steady long stretches show~8.5% throughput headroom over8, not47%; workload gain is unmeasured until A/B.",
+    "secondary_kernel_experiment": "opt-in1 output row/wave for>8-column ROW and SET only:16 rather than32 live transpose sums may improve occupancy. Need about1.5ms saved per long window (~4.6% card0) to offset the current whole-workload regression, but these traces provide no kernel attribution or forecast. No build authorized or performed."
+  },
   "coordinator_window_l16": {
     "source": "/home/ronald_rump/inbox/agents/claude/strata-ab/batch34.out and ab/wl16_*/engine.log,pipeline.trace",
     "tested_binary_sha256": "3e22af24c39d1242d6facb050cdf3d44bddb2a85dc6adc0eae0012b4340d1043",
@@ -26,7 +49,7 @@
     "build_state": "PASSED in coordinator slot: nice10/-j16; all7 CPU tests passed, zero failures; buildslot.done.dflash2 touched2026-11-04T13:35:20-05:00; no GPU jobs",
     "validation": {"mmvq_dispatch_test": "38805 checks passed", "lookup_window_test": "952 catch-up plans passed", "lookup_default_test": "ok", "window_limits_test": "11 checks passed, window16 rows", "serve_stop_bound_test": "2736 cases passed", "penalty_window_test": "18 checks passed", "slot_history_test": "43645 checks passed"},
     "logs": ["build-dispatch.log", "build/dispatcher-cpu-check.log"],
-    "gpu_parity": "not run by this agent; coordinator rerun still required"
+    "gpu_parity": "coordinator WINDOWL16B edit rerun passes all3 complete-text comparisons against both base and equal-geometry wide_off; CPU comparison verified response strings. Agent arms and broader cached-continuation qualification are not reported here. No GPU runs by this agent."
   },
   "built_source_commit": "27d713fbc (standalone dispatcher repair on top of lookup16 and1eb7ca8d7 compile correction)",
   "binary": "/home/ronald_rump/inbox/agents/claude/strata-q38-splitlookup/build/strata",
