@@ -17596,6 +17596,7 @@ int main(int argc, char** argv) {
                 req_cum.observe_cpu(drive.d.draft_cpu_bytes - cum_cpu, drive.d.draft_routed_bytes - cum_routed);
                 cum_cpu = drive.d.draft_cpu_bytes; cum_routed = drive.d.draft_routed_bytes;
             };
+            strata::core::mtp_capture_request((int64_t) ids.size());   // STRATA_MTP_CAPTURE (off: a no-op)
             if (use_mtp) {
                 mtp.set_draft_cum(cum_on ? &req_cum : nullptr);
                 if (!mtp.begin_context(ids.data(), (int64_t) ids.size(), err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
@@ -18502,6 +18503,7 @@ int main(int argc, char** argv) {
                     bool eos = false;
                     for (int i = 0; !nf && i <= a && produced_n < max_new && !eos; ++i) {
                         std::printf("T %d\n", (int) outp[(size_t) i]);
+                        strata::core::mtp_capture_token(A.p + i + 1, outp[(size_t) i]);
                         if (req_logprobs >= 0) emit_lp_line(V1(A), i, outp[(size_t) i], req_logprobs, req_allowed);
                         strata::core::progress_beat();
                         ++produced_n;
@@ -19178,6 +19180,7 @@ int main(int argc, char** argv) {
                 bool eos = false;
                 for (int i = merged ? a : 0; i <= a && produced_n < max_new && !eos; ++i) {   // (merged: row T-1 only)
                     std::printf("T %d\n", (int) outv[(size_t) i]);
+                    strata::core::mtp_capture_token(p + i + 1, outv[(size_t) i]);
                     if (req_logprobs >= 0) emit_lp_line(ver, i, outv[(size_t) i], req_logprobs, req_allowed);
                     strata::core::progress_beat();
                     ++produced_n;

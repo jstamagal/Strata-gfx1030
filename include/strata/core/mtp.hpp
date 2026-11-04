@@ -39,6 +39,14 @@ namespace strata::core {
 
 class NativeHead;
 
+/// STRATA_MTP_CAPTURE=<dir> (offline requantization data; off by default): the drafter appends one record per MoE
+/// evaluation to <dir>/steps.bin (strata/kernels/mtp_experts.hpp's layout) and the decode loop the tokens it emits
+/// to <dir>/tokens.bin: int64 cell, int32 token, int32 request, one per emitted token (`cell` = the token's position).
+/// mtp_capture_request() starts a request (call before its prompt is read); both are no-ops unless the switch is on.
+bool mtp_capture_on();
+void mtp_capture_request(int64_t n_prompt);
+void mtp_capture_token(int64_t cell, int32_t token);
+
 class MtpDrafter {
 public:
     MtpDrafter() = default;
@@ -331,6 +339,24 @@ private:
     std::vector<Tensor> tensors_;
     uint8_t* dense_ = nullptr;
     uint8_t* experts_ = nullptr;
+    // the routed experts' format (rt/experts.txt; strata/kernels/mtp_experts.hpp): 0 = every expert a cpu::BLOB (S2
+    // Q2_0, no experts.txt), 1 = every expert native (ex_gu_ / ex_d_), 2 = mixed (ex_n_lo_ S2 blobs, then ex_n_hi_ native)
+    int ex_fmt_ = 0, ex_gu_ = -1, ex_d_ = -1, ex_n_lo_ = 0, ex_n_hi_ = 0;
+    uint64_t ex_hi_bytes_ = 0, ex_total_ = 0;      ///< one native blob; the whole block
+    int32_t* ex_map_ = nullptr;                    ///< device [n_expert]: >= 0 S2 slot, < 0 -(native slot + 1)
+    std::vector<int32_t> ex_map_host_;
+    bool load_experts_txt(const std::string& rt_dir, std::string& err);
+    // the native experts' activations (q8_1) and the second plan of a mixed table
+    uint8_t* nat_xq_ = nullptr;
+    unsigned long long* grpB_ptr_ = nullptr;
+    int32_t *grpB_start_ = nullptr, *grpB_counts_ = nullptr, *entB_dst_ = nullptr, *entB_tok_ = nullptr;
+    // STRATA_MTP_CAPTURE: R_ before the MoE write, and the mapped ring the records go to
+    float* cap_R_ = nullptr;
+    uint8_t *cap_ring_h_ = nullptr, *cap_ring_d_ = nullptr;
+    uint32_t *cap_ctr_h_ = nullptr, *cap_ctr_d_ = nullptr;
+    int cap_slots_ = 0;
+    uint64_t cap_rec_ = 0;
+    void capture_start();
     // the prompt room: the experts' pinned host snapshot, its size, and whether a prompt has taken their contents
     // (the block itself stays where it is - see experts_lend)
     void* experts_host_ = nullptr;
