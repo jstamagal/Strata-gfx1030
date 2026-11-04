@@ -27,13 +27,18 @@ def rec_bytes(n=H, hc=HC, k=K):
 class Routes:
     """every recorded drafter MoE step's input and routing, grouped by expert"""
 
-    def __init__(self, dirs: list[str]):
+    def __init__(self, dirs: list[str], max_steps: int = 0):
         rb = rec_bytes()
         xs, ids, ws = [], [], []
-        for d in dirs:
+        sizes = [Path(d, "steps.bin").stat().st_size // rb for d in dirs]
+        frac = min(1.0, max_steps / max(sum(sizes), 1)) if max_steps else 1.0   # a uniform subsample of every dir
+        for d, n_all in zip(dirs, sizes):
             raw = np.memmap(Path(d) / "steps.bin", dtype=np.uint8, mode="r")
-            n = raw.size // rb
-            recs = raw[: n * rb].reshape(n, rb)
+            recs = raw[: n_all * rb].reshape(n_all, rb)
+            if frac < 1.0:
+                keep = np.sort(np.random.default_rng(1234).choice(n_all, max(1, int(round(n_all * frac))), replace=False))
+                recs = recs[keep]
+            n = recs.shape[0]
             assert (np.ascontiguousarray(recs[:, :4]).view(np.int32)[:, 0] == 0x4D545043).all(), f"{d}: bad magic"
             ids.append(np.ascontiguousarray(recs[:, 64: 64 + 4 * K]).view(np.int32).reshape(n, K))
             ws.append(np.ascontiguousarray(recs[:, 64 + 4 * K: 64 + 8 * K]).view(np.float32).reshape(n, K))

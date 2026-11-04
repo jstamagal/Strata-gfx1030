@@ -240,6 +240,7 @@ def main() -> int:
     ap.add_argument("--gptq-damp", type=float, default=0.01)
     ap.add_argument("--gptq-min", type=int, default=16)
     ap.add_argument("--gptq-act-order", action="store_true")
+    ap.add_argument("--gptq-max-steps", type=int, default=0, help="a uniform subsample of the recorded steps (RAM: 10 KB each)")
     ap.add_argument("--draft-vocab", default=str(Path.home() / "Strata-data/mtp/rt/draft_vocab.bin"))
     a = ap.parse_args()
     out = Path(a.out)
@@ -288,7 +289,7 @@ def main() -> int:
     routes = None
     if a.gptq:
         import mtp_gptq   # noqa: E402  (tools/mtp_gptq.py)
-        routes = mtp_gptq.Routes(a.gptq.split(","))
+        routes = mtp_gptq.Routes(a.gptq.split(","), a.gptq_max_steps)
         report["gptq"] = {"cap": a.gptq, "shrink": a.gptq_shrink, "beta": a.gptq_beta, "damp": a.gptq_damp,
                           "min_routes": a.gptq_min, "act_order": a.gptq_act_order,
                           "steps": int(len(routes.x))}
