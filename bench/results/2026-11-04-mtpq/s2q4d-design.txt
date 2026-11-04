@@ -107,3 +107,21 @@ PARITY TESTS
        (the replay check used for S2).
      - Then the A/B gates: text md5 identical to live, CUDA1 11776 expert slots, 4 zero-doorbell graphs, 100%
        resident.
+
+CHN (coordinator, ledger section "Window CHN")
+  Forcing the guessed chain to 1 step (STRATA_PL_GUESS_T=1) still leaves 99% of speculative windows chain-late.
+  Chain wait falls only from 10.3% to 7.6-7.9% of agent decode.  About 3/4 of the chain wait is fixed latency
+  (verdict -> chain outputs -> stage 0); about 1/4 (~2.5 points) scales with drafter steps.
+  So a cheaper drafter step is worth a few tenths of a percent.  The ~10 us per step this kernel saves over the
+  native route is worth less than that.  The kernel ranks below acceptance-length work.
+
+  Offline quality, held-out agent B, gated E[L] (offline/score-heldagentB-q2q4.txt):
+
+    drafter                          gated E[L]   vs live   expert table
+    live S2                          2.959        --        675 MiB
+    s2gptq-a                         2.979        +0.7%     675 MiB
+    native Q2_0/Q4_0 (q2q4-gptq-a)   3.034        +2.5%     900 MiB
+    q4g-a                            3.078        +4.0%     1350 MiB
+    BF16 experts                     3.064        +3.5%     --
+
+  The q2q4 route needs no kernel; it goes to an A/B as is.
