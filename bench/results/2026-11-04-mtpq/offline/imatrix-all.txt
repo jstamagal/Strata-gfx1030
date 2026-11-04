@@ -1,0 +1,6 @@
+  offset 0: GPU draft == emitted token on 221/13383 = 0.017
+  offset 1: GPU draft == emitted token on 343/13377 = 0.026
+  offset 2: GPU draft == emitted token on 8252/13360 = 0.618
+  offset 3: GPU draft == emitted token on 550/13338 = 0.041
+  13406 steps, position offset 2, chain steps 10646
+wrote res/imat-all.npz: 134060 routed samples over 13406 steps, 470 experts used; the top 64 experts take 0.539 of the routes, top 128 0.733, top 256 0.922

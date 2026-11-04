@@ -1,0 +1,14 @@
+# python3 -I tools/mtp_score.py check --cap mtpq/cap/agent --n 256   (capture of 2026-11-04 14:21, live rt, live IQ3_S config)
+  offset 0: GPU draft == emitted token on 181/12414 = 0.015
+  offset 1: GPU draft == emitted token on 299/12411 = 0.024
+  offset 2: GPU draft == emitted token on 7420/12401 = 0.598
+  offset 3: GPU draft == emitted token on 516/12387 = 0.042
+  12428 steps, position offset 2, chain steps 10158
+router: same top-10 set 1.000, weight max abs diff 2.98e-07
+MoE + shared vs the GPU's y: median rel 1.10e-02, p95 1.21e-02
+final mixer (per-stream norm True) vs the GPU's head input: median rel 3.64e-04, p95 6.81e-04
+final mixer (per-stream norm False) vs the GPU's head input: median rel 1.28e-01, p95 2.83e-01
+head (swift-abl-IQ3_S output.weight Q6_K rows of draft_vocab_en) top-1 on the GPU's head input == the GPU's draft (2-bit proxy head): 0.992
+accept rate of the GPU's drafts vs emitted: 0.522; this head's: 0.522
+# drafter records per request (agent): 3283 / 2854 / 2741 / 2711 for 1200 tokens each = ~5.5 MoE steps per verify round
+# edit: 411 / 274 / 244 records for 1200 tokens each (edit is drafted by suffix lookup: 995 of 1103 accepted drafts)

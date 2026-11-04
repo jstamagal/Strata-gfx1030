@@ -1,0 +1,12 @@
+cal 5609 steps, ho 6824 steps; routes per expert cal median 47 (p10 0, p90 309), unused cal 54 ho 64
+experts [np.int64(439), np.int64(443), np.int64(417), np.int64(159), np.int64(146), np.int64(18), np.int64(424), np.int64(266), np.int64(455), np.int64(339), np.int64(454), np.int64(359), np.int64(341), np.int64(53), np.int64(169), np.int64(203)] cal routes [925, 412, 303, 227, 165, 135, 104, 85, 67, 53, 42, 33, 25, 17, 10, 0] ho routes [884, 638, 259, 72, 87, 183, 66, 145, 10, 32, 37, 26, 37, 13, 10, 8]
+
+type q4_0 over 16 experts (165 s): route-weighted output rel err
+  rtn                held-out 0.1338   calibration 0.1334
+  rtn-imat           held-out 0.1210   calibration 0.1152
+  gptq s.1           held-out 0.1138   calibration 0.0305
+  gptq s.3           held-out 0.1097   calibration 0.0356
+  gptq s.3 b.1       held-out 0.1073   calibration 0.0360
+  gptq s.3 ao        held-out 0.1115   calibration 0.0291
+  gptq s.5 b.1 ao    held-out 0.1074   calibration 0.0354
+  gptq s.3 b.1 ao    held-out 0.1102   calibration 0.0295
