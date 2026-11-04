@@ -26,8 +26,12 @@ PROF=(
     "live|$M/rt"
     "q4n|$M/q38-native-q4_0-rtn"
     "mixr40|$M/q38-mix-r40-gptq-a"
+    "n2live|$M/q38-native-q2_0-live"
 )
+# STRATA_HIP_MTP_PRIORITY=0 profile arms (read by the mtpq agent; not in the summary)
+NOPRIO=("live|$M/rt" "q4n|$M/q38-native-q4_0-rtn")
 cd "$H" || exit 1
+for a in "${NOPRIO[@]}"; do [ -e "$H/ab/mtpq1_prof_${a%%|*}_noprio" ] && { echo "GATE FAIL: mtpq1_prof_${a%%|*}_noprio exists"; exit 1; }; done
 [ -x "$E" ] || { echo "GATE FAIL: $E missing"; exit 1; }
 sha256sum "$E"
 for a in "${ARMS[@]}" "${PROF[@]}"; do
@@ -51,6 +55,7 @@ for a in "${ARMS[@]}"; do run "mtpq1_${a%%|*}_agent_p1" "$AGENT" "${a#*|}"; run 
 for (( i=${#ARMS[@]}-1; i>=0; i-- )); do a=${ARMS[$i]}
     run "mtpq1_${a%%|*}_edit_p2" "$EDIT" "${a#*|}"; run "mtpq1_${a%%|*}_agent_p2" "$AGENT" "${a#*|}"; done
 for a in "${PROF[@]}"; do run "mtpq1_prof_${a%%|*}" "$AGENT" "${a#*|}" "STRATA_DRAFT_TIMING=1" "STRATA_MTP_PROFILE=1" "STRATA_PIPELINE_DEBUG=1" "STRATA_PIPELINE_TRACE=pipeline.tsv"; done
+for a in "${NOPRIO[@]}"; do run "mtpq1_prof_${a%%|*}_noprio" "$AGENT" "${a#*|}" "STRATA_DRAFT_TIMING=1" "STRATA_MTP_PROFILE=1" "STRATA_PIPELINE_DEBUG=1" "STRATA_PIPELINE_TRACE=pipeline.tsv" "STRATA_HIP_MTP_PRIORITY=0"; done
 python3 -I - "$H/ab" "${#ARMS[@]}" "${ARMS[@]}" "${PROF[@]}" <<'PY'
 import glob, hashlib, json, os, re, sys
 root = sys.argv[1]; na = int(sys.argv[2])
