@@ -1697,6 +1697,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 a.q8_down = (const uint8_t*) wd[half]->hc_q8; a.q8_up = (const uint8_t*) wu[half]->hc_q8;
                 a.q8_inject = (const uint8_t*) wi[half]->hc_q8;
                 a.s_down = i8 ? wd[half]->dec_i8_scale : wd[half]->q8_scale; a.s_up = i8 ? wu[half]->dec_i8_scale : wu[half]->q8_scale;
+                a.down_stride = (int) (i8 ? wd[half]->dec_i8_row_bytes : wd[half]->hc_row_bytes / (wd[half]->q8_scale ? 1 : 2));
+                a.up_stride = (int) (i8 ? wu[half]->dec_i8_row_bytes : wu[half]->hc_row_bytes / (wu[half]->q8_scale ? 1 : 2));
                 a.s16 = i8 && wd[half]->dec_i8_s16;   // STRATA_HC_REQ8=2 (both matrices made together)
                 a.eps = EPS; a.lo = lo_ + t * g.hc_lr; a.rs = rs_ + t * HC;
                 a.inject_out = inj_out + t * HC; a.mixed = mixed_ + t * N;
@@ -2869,6 +2871,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             for (int t = h0; t < h0 + HT; ++t) {
                 FusedGrArgs& a = fa[t - h0];
                 a.R = Rt(t); a.R_out = Rt(t); a.apply = false;
+                a.down_stride = (int) (hd->hc_row_bytes / 2); a.up_stride = (int) (hu->hc_row_bytes / 2);
                 a.w_norm = (const float*) hn->data; a.w_down = (const uint16_t*) hd->data;
                 a.w_up = (const uint16_t*) hu->data; a.w_inject = nullptr;
                 a.q8_down = (const uint8_t*) hd->hc_q8; a.q8_up = (const uint8_t*) hu->hc_q8;
@@ -2887,6 +2890,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 a.w_norm = (const float*) hn->data;
                 a.w_down = (const uint16_t*) hd->data;
                 a.w_up = (const uint16_t*) hu->data;
+                a.down_stride = (int) (hd->hc_row_bytes / 2); a.up_stride = (int) (hu->hc_row_bytes / 2);
                 a.w_inject = nullptr;
                 a.eps = EPS;
                 a.lo = lo_ + t * g.hc_lr;
@@ -2910,6 +2914,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             for (int t = h0; t < h0 + HT; ++t) {
                 FusedGrArgs& a = fa[t - h0];
                 a.R = Rt(t); a.R_out = Rt(t); a.apply = false;
+                a.down_stride = (int) (hd->hc_row_bytes / 2); a.up_stride = (int) (hu->hc_row_bytes / 2);
                 a.w_norm = (const float*) hn->data; a.w_down = (const uint16_t*) hd->data;
                 a.w_up = (const uint16_t*) hu->data; a.eps = EPS;
                 a.lo = lo_ + t * g.hc_lr; a.rs = rs_ + t * HC; a.mixed = head_mixed_ + t * N;

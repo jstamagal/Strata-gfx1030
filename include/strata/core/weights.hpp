@@ -29,6 +29,7 @@
 
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
@@ -45,6 +46,7 @@ enum class WeightKind : int {
     F16InF32 = 3,   ///< an f16 value promoted to f32: a real f32->f16 conversion, not a truncation
 };
 
+struct HcPackedScratch;
 struct WeightRef {
     const void* data = nullptr;   ///< device pointer inside the arena
     uint64_t bytes = 0;
@@ -105,6 +107,12 @@ struct WeightRef {
     const void* dec_i8 = nullptr;
     const float* dec_i8_scale = nullptr;
     bool dec_i8_s16 = false;   ///< STRATA_HC_REQ8=2: dec_i8_scale holds fp16 scales, one per 16 values
+    /// STRATA_HC_PAD: physical BF16 / decode-int8 row pitches in bytes (0 = packed). Scales stay packed.
+    uint64_t hc_row_bytes = 0;
+    uint64_t dec_i8_row_bytes = 0;
+    HcPackedScratch* hc_packed = nullptr;   ///< table-owned scratch, never a per-layer packed duplicate
+    const uint16_t* packed_bf16(void* stream, int slot, int cls) const;
+    void packed_bf16_release(void* stream, int slot, int cls) const;
 };
 
 struct LoadReport {
@@ -164,6 +172,7 @@ private:
     std::map<std::string, WeightRef> table_;
     LoadReport report_;
     std::string pack_dir_;
+    std::shared_ptr<HcPackedScratch> hc_packed_;
 };
 
 }  // namespace strata::core

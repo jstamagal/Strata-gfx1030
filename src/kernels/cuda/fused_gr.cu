@@ -127,18 +127,23 @@ __device__ __forceinline__ float i8_scale(const float* sq, bool s16, size_t e) {
 }
 /// STRATA_HC_REQ8: the chunk at element `e` (a multiple of 8) of a matrix - bf16 `wb`, or (Q8 and `sq` non-null)
 /// int8 codes with scales `sq` (i8_scale), packed into the same uint4 register as 8 int8 codes in .x/.y and the chunk's
-/// scale in .z.  Q8 is a template parameter: the BF16 instantiations compile exactly as before.
+/// scale in .z. Scales use logical indices; only code / BF16 addresses use the physical row stride.
+__device__ __forceinline__ int down_ld(const FusedGrArgs& a) { return a.down_stride ? a.down_stride : D; }
+__device__ __forceinline__ int up_ld(const FusedGrArgs& a) { return a.up_stride ? a.up_stride : LR; }
 template <bool Q8>
-__device__ __forceinline__ uint4 ldw(const uint16_t* wb, const float* sq, size_t e, bool s16 = false) {
+__device__ __forceinline__ uint4 ldw(const uint16_t* wb, const float* sq, size_t e, bool s16 = false,
+                                   int cols = D, int stride = 0) {
+    // e indexes the packed scale plane; only the weight address gets the row padding.
+    const size_t physical = stride ? e + (e / cols) * (stride - cols) : e;
     if constexpr (Q8) {
         if (sq != nullptr) {
-            const uint2 v = __ldg(reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(wb) + e));
+            const uint2 v = __ldg(reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(wb) + physical));
             return make_uint4(v.x, v.y, __float_as_uint(i8_scale(sq, s16, e)), 0u);
         }
     } else {
         (void) s16;
     }
-    return __ldg(reinterpret_cast<const uint4*>(wb + e));
+    return __ldg(reinterpret_cast<const uint4*>(wb + physical));
 }
 // A chunk's contribution to a lane's sum: bf16 `acc + dot8` (as before), or STRATA_HC_REQ8's `fmaf(scale, dot8q, acc)` -
 // an explicit fma, so the int8 sums cannot depend on what the compiler contracts (the wide int8 kernels below make the
@@ -225,13 +230,13 @@ __global__ void __launch_bounds__(THREADS) gr_down_kernel(FusedGrArgs a) {
 #pragma unroll
             for (int q = 0; q < I8_TILE_Q; ++q) {
                 const int j = lane + 32 * (I8_TILE_Q * hh + q);
-                p = i8_tile_acc(p, q8, ldw<Q8>(wmat, sq, (size_t) row * D + (size_t) j * 8, a.s16), xn + j * 8);
+                p = i8_tile_acc(p, q8, ldw<Q8>(wmat, sq, (size_t) row * D + (size_t) j * 8, a.s16, D, inject_block ? 0 : a.down_stride), xn + j * 8);
             }
             acc += p;
         }
     } else {
 #pragma unroll 4
-        for (int j = lane; j < D / 8; j += 32) acc = accw<Q8>(acc, q8, ldw<Q8>(wmat, sq, (size_t) row * D + (size_t) j * 8), xn + j * 8);
+        for (int j = lane; j < D / 8; j += 32) acc = accw<Q8>(acc, q8, ldw<Q8>(wmat, sq, (size_t) row * D + (size_t) j * 8, false, D, inject_block ? 0 : a.down_stride), xn + j * 8);
     }
     acc = warp_sum(acc);
     if (lane != 0) return;
@@ -255,9 +260,9 @@ __global__ void __launch_bounds__(THREADS) gr_up_kernel(FusedGrArgs a) {
     for (int r = warp; r < HC * UP_COLS; r += WARPS) {
         const int c = r / UP_COLS, dd = r - c * UP_COLS, i = c * N + d0 + dd;
         const bool q8 = Q8;
-        float acc = firstw<Q8>(q8, ldw<Q8>(a.w_up, a.s_up, (size_t) i * LR + (size_t) lane * 8, a.s16), lo + lane * 8);
+        float acc = firstw<Q8>(q8, ldw<Q8>(a.w_up, a.s_up, (size_t) i * LR + (size_t) lane * 8, a.s16, LR, a.up_stride), lo + lane * 8);
         if (lane < LR / 8 - 32)
-            acc = accw<Q8>(acc, q8, ldw<Q8>(a.w_up, a.s_up, (size_t) i * LR + (size_t) (32 + lane) * 8, a.s16), lo + (32 + lane) * 8);
+            acc = accw<Q8>(acc, q8, ldw<Q8>(a.w_up, a.s_up, (size_t) i * LR + (size_t) (32 + lane) * 8, a.s16, LR, a.up_stride), lo + (32 + lane) * 8);
         acc = warp_sum(acc);
         if (lane == 0) {
             float rv = a.R[i];
@@ -392,7 +397,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_multi_kernel(GrMulti m) {
         uint4 wv[TQ];
         if (active) {
 #pragma unroll
-            for (int q = 0; q < TQ; ++q) wv[q] = ldw<Q8>(wmat, sq, row0 + (size_t) base + (size_t) (lane + 32 * q) * 8, m.a[0].s16);
+            for (int q = 0; q < TQ; ++q) wv[q] = ldw<Q8>(wmat, sq, row0 + (size_t) base + (size_t) (lane + 32 * q) * 8, m.a[0].s16, D, inject_block ? 0 : m.a[0].down_stride);
         }
         __syncthreads();                                   // the previous tile is consumed
         const float4* src4 = reinterpret_cast<const float4*>(m.xn);
@@ -467,10 +472,10 @@ __global__ void __launch_bounds__(THREADS) gr_up_multi_kernel(GrMulti m) {
         uint4 qa = make_uint4(0, 0, 0, 0), qb = make_uint4(0, 0, 0, 0);
         Bf16x8 wa{}, wb{};
         if constexpr (Q8) {
-            qa = ldw<true>(m.a[0].w_up, m.a[0].s_up, (size_t) i * LR + (size_t) lane * 8, m.a[0].s16);
-            if (lane < LR / 8 - 32) qb = ldw<true>(m.a[0].w_up, m.a[0].s_up, (size_t) i * LR + (size_t) (32 + lane) * 8, m.a[0].s16);
+            qa = ldw<true>(m.a[0].w_up, m.a[0].s_up, (size_t) i * LR + (size_t) lane * 8, m.a[0].s16, LR, m.a[0].up_stride);
+            if (lane < LR / 8 - 32) qb = ldw<true>(m.a[0].w_up, m.a[0].s_up, (size_t) i * LR + (size_t) (32 + lane) * 8, m.a[0].s16, LR, m.a[0].up_stride);
         } else {
-            const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR);
+            const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * up_ld(m.a[0]));
             wa = unpack8(__ldg(w4 + lane));
             wb = unpack8(lane < LR / 8 - 32 ? __ldg(w4 + 32 + lane) : make_uint4(0, 0, 0, 0));
         }
@@ -569,7 +574,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_wide_kernel(GrMulti m) {
     __syncthreads();
     if (warp < HC * UPW_COLS) {
         const int c = warp / UPW_COLS, dd = warp - c * UPW_COLS, i = c * N + d0 + dd;
-        const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR);
+        const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * up_ld(m.a[0]));
         const Bf16x8 wa = unpack8(__ldg(w4 + lane));
         const Bf16x8 wb = unpack8(lane < LR / 8 - 32 ? __ldg(w4 + 32 + lane) : make_uint4(0, 0, 0, 0));
         float rv = 0.0f, wn = 0.0f, rsc = 0.0f, bo = 0.0f, ip = 0.0f;
@@ -637,11 +642,11 @@ __global__ void __launch_bounds__(THREADS, 4) gr_up75_kernel(GrMulti m) {
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const int r = 4 * bt + i, c = r >> 1, dd = warp + WARPS * (r & 1), row = c * N + d0 + dd;
-            wa[i] = __ldg(reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) row * LR) + lane);
+            wa[i] = __ldg(reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) row * up_ld(m.a[0])) + lane);
         }
         {
             const int r = 4 * bt + ti, c = r >> 1, dd = warp + WARPS * (r & 1), row = c * N + d0 + dd;
-            wt = __ldg(reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) row * LR) + 32 + tj);
+            wt = __ldg(reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) row * up_ld(m.a[0])) + 32 + tj);
         }
         if (bt == 0) {
             for (int i = t; i < T * LR; i += THREADS) lo[i / LR][i % LR] = m.a[i / LR].lo[i % LR];
@@ -723,7 +728,7 @@ __global__ void __launch_bounds__(Q32_THREADS) gr_up_q32_kernel(GrMulti m) {
     __syncthreads();
     for (int r = warp; r < HC * Q32_COLS; r += Q32_WARPS) {
         const int c = r / Q32_COLS, dd = r - c * Q32_COLS, i = c * N + d0 + dd;
-        const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR);
+        const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * up_ld(m.a[0]));
         const Bf16x8 wa = unpack8(__ldg(w4 + lane));
         const Bf16x8 wb = unpack8(lane < LR / 8 - 32 ? __ldg(w4 + 32 + lane) : make_uint4(0, 0, 0, 0));
         // the epilogue inputs of this lane's token, fetched while the dots run
@@ -833,11 +838,12 @@ __global__ void __launch_bounds__(THREADS) gr_down_v3_kernel(GrMulti m, float* _
     const int nrows = inject_block ? ((m.a[0].w_inject != nullptr && warp < HC) ? 1 : 0) : R2;
     const bool active = nrows > 0;
     const uint16_t* wbase = inject_block ? m.a[0].w_inject : m.a[0].w_down;
+    const int wld = inject_block ? D : down_ld(m.a[0]);
     uint4 wq[(PF & 2) ? TQS : 1];   // PF bit 1: this warp's row of weights, loaded before the staging below
     if constexpr (PF != 0) static_assert(R2V == 1 && S == 1, "the prefetch variants are for the one-row-a-warp kernels");
     if constexpr ((PF & 2) != 0) {
         if (active) {
-            const uint4* w4 = reinterpret_cast<const uint4*>(wbase + (size_t) row0 * D + (size_t) c * N + (size_t) h * SL);
+            const uint4* w4 = reinterpret_cast<const uint4*>(wbase + (size_t) row0 * wld + (size_t) c * N + (size_t) h * SL);
 #pragma unroll
             for (int q = 0; q < TQS; ++q) wq[q] = ldg_v4(w4 + lane + 32 * q);
         }
@@ -944,7 +950,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_v3_kernel(GrMulti m, float* _
         const uint4* w4r[R2];
 #pragma unroll
         for (int r = 0; r < R2; ++r)
-            w4r[r] = reinterpret_cast<const uint4*>(wbase + (size_t) (row0 + (r < nrows ? r : 0)) * D + (size_t) c * N + (size_t) h * SL);
+            w4r[r] = reinterpret_cast<const uint4*>(wbase + (size_t) (row0 + (r < nrows ? r : 0)) * wld + (size_t) c * N + (size_t) h * SL);
         uint4 wch[R2][TQS];
 #pragma unroll
         for (int q = 0; q < TQS; ++q)
@@ -988,7 +994,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_v3_kernel(GrMulti m, float* _
 #pragma unroll
     for (int r = 0; r < R2; ++r) {
         if (r >= nrows) break;
-        const uint4* w4 = reinterpret_cast<const uint4*>(wbase + (size_t) (row0 + r) * D + (size_t) c * N + (size_t) h * SL);
+        const uint4* w4 = reinterpret_cast<const uint4*>(wbase + (size_t) (row0 + r) * wld + (size_t) c * N + (size_t) h * SL);
         float acc[MAX_T];
 #pragma unroll
         for (int k = 0; k < MAX_T; ++k) acc[k] = 0.0f;
@@ -1044,7 +1050,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_v3_kernel(GrMulti m, const floa
         for (int q = 0; q < RPW; ++q) {
             const int r = warp + q * WARPS;
             const int c = r / UPM_COLS, dd = r - c * UPM_COLS, i = c * N + d0 + dd;
-            const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR);
+            const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * up_ld(m.a[0]));
             pwa[q] = ldg_v4(w4 + lane);
             pwb[q] = lane < LR / 8 - 32 ? ldg_v4(w4 + 32 + lane) : make_uint4(0, 0, 0, 0);
         }
@@ -1144,7 +1150,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_v3_kernel(GrMulti m, const floa
             wa = unpack8(pwa[q]);
             wb = unpack8(pwb[q]);
         } else {
-            const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR);
+            const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * up_ld(m.a[0]));
             wa = unpack8(__ldg(w4 + lane));
             wb = unpack8(lane < LR / 8 - 32 ? __ldg(w4 + 32 + lane) : make_uint4(0, 0, 0, 0));
         }
@@ -1472,7 +1478,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_staged_kernel(GrMulti m) {
     const bool inject_block = blockIdx.x == DOWN_BLOCKS;
     const int row = inject_block ? warp : blockIdx.x * WARPS + warp;
     const bool active = !(inject_block && (m.a[0].w_inject == nullptr || warp >= HC));
-    const uint16_t* wrow = (inject_block ? m.a[0].w_inject : m.a[0].w_down) + (size_t) (active ? row : 0) * D;
+    const uint16_t* wrow = (inject_block ? m.a[0].w_inject : m.a[0].w_down) + (size_t) (active ? row : 0) * (inject_block ? D : down_ld(m.a[0]));
     const uint4* w4 = reinterpret_cast<const uint4*>(wrow);
     const size_t buf_f4 = (size_t) T * (H_TILE / 4);    // float4 per buffer (the second one follows the first)
     float acc[MAX_T];
@@ -1735,7 +1741,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_rows_kernel(GrMulti m) {
     const int T = EXACT_T ? MAX_T : m.T;
     const bool inject = blockIdx.x >= LR;
     const int row = inject ? (int) blockIdx.x - LR : (int) blockIdx.x;
-    const uint16_t* wrow = (inject ? m.a[0].w_inject : m.a[0].w_down) + (size_t) row * D;
+    const uint16_t* wrow = (inject ? m.a[0].w_inject : m.a[0].w_down) + (size_t) row * (inject ? D : down_ld(m.a[0]));
     const uint4* w4 = reinterpret_cast<const uint4*>(wrow) + h * (H_TILE / 8);
     uint4 wv[HQ];
 #pragma unroll
@@ -1788,10 +1794,11 @@ __global__ void __launch_bounds__(THREADS) gr_down_rows2_kernel(GrMulti m) {
     const bool inject = row_g >= LR;
     const int row0 = inject ? row_g - LR : row_g;
     const uint16_t* wbase = inject ? m.a[0].w_inject : m.a[0].w_down;
+    const int wld = inject ? D : down_ld(m.a[0]);
     uint4 wv[2][HQ];
 #pragma unroll
     for (int rr = 0; rr < 2; ++rr) {
-        const uint4* w4 = reinterpret_cast<const uint4*>(wbase + (size_t) (row0 + rr) * D) + h * (H_TILE / 8);
+        const uint4* w4 = reinterpret_cast<const uint4*>(wbase + (size_t) (row0 + rr) * wld) + h * (H_TILE / 8);
 #pragma unroll
         for (int q = 0; q < HQ; ++q) wv[rr][q] = __ldg(w4 + lane + 32 * q);
     }
@@ -1897,7 +1904,7 @@ __global__ void __launch_bounds__(Q32_THREADS) gr_up_q32e_kernel(GrMulti m) {
     __syncthreads();
     for (int r = warp; r < HC * Q32_COLS; r += Q32_WARPS) {
         const int c = r / Q32_COLS, dd = r - c * Q32_COLS, i = c * N + d0 + dd;
-        const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR);
+        const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * up_ld(m.a[0]));
         const Bf16x8 wa = unpack8(__ldg(w4 + lane));
         const Bf16x8 wb = unpack8(lane < LR / 8 - 32 ? __ldg(w4 + 32 + lane) : make_uint4(0, 0, 0, 0));
         float mine = 0.0f;
@@ -1936,7 +1943,7 @@ __global__ void __launch_bounds__(Q32_THREADS) gr_up_q32t_kernel(GrMulti m) {
     const bool owner = lane == s26ts::tsum_lane<P>(tk) && tk < T;
     for (int r = warp; r < HC * Q32_COLS; r += Q32_WARPS) {
         const int c = r / Q32_COLS, dd = r - c * Q32_COLS, i = c * N + d0 + dd;
-        const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR);
+        const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * up_ld(m.a[0]));
         const Bf16x8 wa = unpack8(__ldg(w4 + lane));
         const Bf16x8 wb = unpack8(lane < LR / 8 - 32 ? __ldg(w4 + 32 + lane) : make_uint4(0, 0, 0, 0));
         float acc[P];
@@ -1997,7 +2004,7 @@ __device__ __forceinline__ void tiles_i8_rows(const GrMulti& m, int row0, int T,
     const bool s16 = m.a[0].s16;
 #pragma unroll
     for (int r = 0; r < R; ++r) {
-        const uint2* w2 = reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(m.a[0].w_down) + (size_t) (row0 + r) * D) +
+        const uint2* w2 = reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(m.a[0].w_down) + (size_t) (row0 + r) * down_ld(m.a[0])) +
                           h * (H_TILE / 8);
 #pragma unroll
         for (int q = 0; q < HQ; ++q) wv[r][q] = __ldg(w2 + lane + 32 * q);
@@ -2109,7 +2116,7 @@ struct UpI8P { uint2 a, b; float sa, sb; };
 struct UpI8 { Bf16x8 wa, wb; float sa, sb; };
 __device__ __forceinline__ UpI8P up_i8_load(const GrMulti& m, int i, int lane) {
     const bool tail = lane < LR / 8 - 32;
-    const uint2* w2 = reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(m.a[0].w_up) + (size_t) i * LR);
+    const uint2* w2 = reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(m.a[0].w_up) + (size_t) i * up_ld(m.a[0]));
     UpI8P p{__ldg(w2 + lane), tail ? __ldg(w2 + 32 + lane) : make_uint2(0u, 0u), 0.0f, 0.0f};
     if (m.a[0].s16) {   // STRATA_HC_REQ8=2: fp16 lane / 2 and 16 + lane / 2 of the row
         const unsigned short* sh = reinterpret_cast<const unsigned short*>(m.a[0].s_up) + (size_t) i * (LR / 16) + (lane >> 1);
@@ -2763,7 +2770,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_fast_kernel(GrMulti m) {
 #pragma unroll
     for (int p = 0; p < 2; ++p) {
         const int r = grp + 32 * p, c = r / UPM_COLS, dd = r - c * UPM_COLS, i = c * N + d0 + dd;
-        const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR);
+        const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * up_ld(m.a[0]));
 #pragma unroll
         for (int q = 0; q < 4; ++q) w[p][q] = __ldg(w4 + j + 8 * q);
         w[p][4] = __ldg(w4 + 32 + j);
@@ -2836,7 +2843,7 @@ __global__ void __launch_bounds__(GS_WAVES * 64) gr_down_split_kernel(GrMulti m)
     const bool inject_block = blockIdx.x == DOWN_BLOCKS;
     const int row = inject_block ? wave : blockIdx.x * GS_WAVES + wave;
     const bool active = !(inject_block && (m.a[0].w_inject == nullptr || wave >= HC));
-    const uint16_t* wrow = (inject_block ? m.a[0].w_inject : m.a[0].w_down) + (size_t) (active ? row : 0) * D;
+    const uint16_t* wrow = (inject_block ? m.a[0].w_inject : m.a[0].w_down) + (size_t) (active ? row : 0) * (inject_block ? D : down_ld(m.a[0]));
     const uint4* w4 = reinterpret_cast<const uint4*>(wrow) + sl * (GS_SL / 8);
     uint4 wv[4];
     if (active) {
@@ -3751,7 +3758,9 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
         if (!x.R || !x.w_norm || !((x.w_down && x.w_up) || (x.q8_down && x.q8_up)) || !x.lo || !x.rs || !x.mixed || (x.w_inject && !x.inject_out) ||
             (x.apply && (!x.bo_prev || !x.inj_prev || !x.R_out)) || x.w_down != a[0].w_down || x.w_up != a[0].w_up ||
             x.w_inject != a[0].w_inject || x.w_norm != a[0].w_norm || x.q8_down != a[0].q8_down ||
-            x.q8_up != a[0].q8_up || x.q8_inject != a[0].q8_inject) {
+            x.q8_up != a[0].q8_up || x.q8_inject != a[0].q8_inject ||
+            x.down_stride != a[0].down_stride || x.up_stride != a[0].up_stride || x.s_down != a[0].s_down ||
+            x.s_up != a[0].s_up || x.s16 != a[0].s16) {
             std::fprintf(stderr, "fused_gr_read_multi: invalid arguments for token %d\n", t);
             std::exit(1);
         }
@@ -4236,18 +4245,19 @@ void fused_gr_check() {
 
 namespace {
 __global__ void hc_q8_bf16_kernel(const int8_t* __restrict__ q, const float* __restrict__ sc, uint16_t* __restrict__ out,
-                                  long long n) {
+                                  long long n, int cols, int stride) {
     const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    const float v = sc[i / 32] * (float) q[i];
+    const long long p = stride ? i + (i / cols) * (stride - cols) : i;
+    const float v = sc[i / 32] * (float) q[p];
     uint32_t b = __float_as_uint(v);
     b += 0x7fffu + ((b >> 16) & 1u);                  // round to nearest even (the values are finite)
     out[i] = (uint16_t) (b >> 16);
 }
 }  // namespace
 
-void hc_q8_to_bf16(const void* codes, const float* scales, uint16_t* out, long long n, void* stream) {
-    hc_q8_bf16_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>((const int8_t*) codes, scales, out, n);
+void hc_q8_to_bf16(const void* codes, const float* scales, uint16_t* out, long long n, void* stream, int cols, int stride) {
+    hc_q8_bf16_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>((const int8_t*) codes, scales, out, n, cols, stride);
 }
 
 // ================================== the read as ONE persistent kernel (opt-in STRATA_HC_PERSIST=1, CUDA + HIP) ==============
@@ -4410,7 +4420,7 @@ __global__ void __launch_bounds__(THREADS) persist_kernel(PArgs f) {
     const int nrows = inj ? NR : LR;
 #pragma unroll 3
     for (int r = hw; r < nrows; r += 16) {
-        const uint16_t* wrow = r < LR ? a0.w_down + (size_t) r * D : a0.w_inject + (size_t) (r - LR) * D;
+        const uint16_t* wrow = r < LR ? a0.w_down + (size_t) r * down_ld(a0) : a0.w_inject + (size_t) (r - LR) * D;
         const uint4 w = __ldg(reinterpret_cast<const uint4*>(wrow + col0) + hl);
         A acc[T];
 #pragma unroll
@@ -4487,7 +4497,7 @@ __global__ void __launch_bounds__(THREADS) persist_kernel(PArgs f) {
     {
         const int d0 = b * UPC;
         const int ur = tid >> 1, uh = tid & 1, uc = ur / UPC, udd = ur - uc * UPC, ui = uc * N + d0 + udd;
-        const uint4* w4u = reinterpret_cast<const uint4*>(a0.w_up + (size_t) ui * LR) + uh * 20;
+        const uint4* w4u = reinterpret_cast<const uint4*>(a0.w_up + (size_t) ui * up_ld(a0)) + uh * 20;
         A v[T];
 #pragma unroll
         for (int k = 0; k < T; ++k) v[k] = 0;

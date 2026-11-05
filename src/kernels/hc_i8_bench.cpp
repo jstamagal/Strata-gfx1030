@@ -17,9 +17,14 @@
 //           per T the fastest R for down and U for up (BEST) and the STRATA_HC_I8_ROWS / STRATA_HC_I8_UPR they spell.
 //
 //     build-hip/hc_i8_bench [iters 300] [sets 32] [T list 1,2,3,8] [--pack DIR --layer L]
+// --pad-sweep: real upload checks (both halves + final mixer), bitwise padded/unpadded fused reads at T=1..8,
+// and cold fused timing at pad=0/64/128/256, REQ8=0/1/2; PAD_BEST ranks the T1/T2/T3 read ratios.
+// --parity-only skips timing; --reverse mirrors the pad order. The slot builder selects physical cards.
 // With --pack the weights are layer L's hc_attn projections and norm from a Strata pack (its raw bf16 rows), else
 // N(0, s) bf16 (s = 0.02 down / inject, 0.05 up).  Exit 1 when a parity check differs.
 #include "strata/core/hc_req8.hpp"
+#include "strata/core/weights.hpp"
+#include <set>
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 
@@ -77,10 +82,24 @@ struct Dev {
     float *sd, *su;
     int8_t *qd16, *qu16;
     uint16_t *sd16, *su16;
+    int pad = 0;
 };
-Dev upload(const Host& h) {
-    return {dev_copy(h.wd), dev_copy(h.wu), dev_copy(h.wi), dev_copy(h.wn), dev_copy(h.qd), dev_copy(h.qu), dev_copy(h.sd), dev_copy(h.su),
-            dev_copy(h.qd16), dev_copy(h.qu16), dev_copy(h.sd16), dev_copy(h.su16)};
+template <class T> T* padded_copy(const std::vector<T>& v, int cols, int pad) {
+    T* p = nullptr;
+    const size_t row = (size_t) cols * sizeof(T), pitch = row + pad, rows = v.size() / cols;
+    CK(cudaMalloc((void**) &p, pitch * rows));
+    CK(cudaMemset(p, 0xa5, pitch * rows));   // poison the gaps: a reader that consumes padding must fail parity
+    CK(cudaMemcpy2D(p, pitch, v.data(), row, row, rows, cudaMemcpyHostToDevice));
+    return p;
+}
+Dev upload(const Host& h, int pad = 0) {
+    return {padded_copy(h.wd, D, pad), padded_copy(h.wu, LR, pad), dev_copy(h.wi), dev_copy(h.wn),
+            padded_copy(h.qd, D, pad), padded_copy(h.qu, LR, pad), dev_copy(h.sd), dev_copy(h.su),
+            padded_copy(h.qd16, D, pad), padded_copy(h.qu16, LR, pad), dev_copy(h.sd16), dev_copy(h.su16), pad};
+}
+void release(const Dev& w) {
+    const void* ptrs[] = {w.wd, w.wu, w.wi, w.wn, w.qd, w.qu, w.sd, w.su, w.qd16, w.qu16, w.sd16, w.su16};
+    for (const void* p : ptrs) CK(cudaFree((void*) p));
 }
 void quantize(Host& h) {
     auto one = [](const std::vector<uint16_t>& w, std::vector<int8_t>& q, std::vector<float>& s, std::vector<int8_t>& q16,
@@ -156,6 +175,8 @@ void make_args(K::FusedGrArgs* a, int T, const Bufs& b, const Dev& w, int lay, b
         x.w_norm = w.wn;
         x.w_down = lay == 1 ? (const uint16_t*) w.qd : lay == 2 ? (const uint16_t*) w.qd16 : w.wd;
         x.w_up = lay == 1 ? (const uint16_t*) w.qu : lay == 2 ? (const uint16_t*) w.qu16 : w.wu;
+        x.down_stride = w.pad ? D + w.pad / (lay ? 1 : 2) : 0;
+        x.up_stride = w.pad ? LR + w.pad / (lay ? 1 : 2) : 0;
         x.w_inject = inject ? w.wi : nullptr;
         if (lay == 1) { x.s_down = w.sd; x.s_up = w.su; }
         if (lay == 2) { x.s_down = (const float*) w.sd16; x.s_up = (const float*) w.su16; x.s16 = true; }
@@ -239,6 +260,170 @@ double med(std::vector<double> v) {
     std::sort(v.begin(), v.end());
     return v[v.size() / 2];
 }
+// Exercise the real upload (including compact-arena sizing and readback for int8 copies), not just bench uploads.
+int check_upload(const std::string& pack, int layer, int pad, cudaStream_t s) {
+    if (pack.empty()) return 0;
+    const std::string value = std::to_string(pad);
+#if defined(_WIN32)
+    _putenv_s("STRATA_HC_PAD", value.c_str());
+#else
+    setenv("STRATA_HC_PAD", value.c_str(), 1);
+#endif
+    std::set<std::string> skip;
+    std::FILE* ix = std::fopen((pack + "/index.txt").c_str(), "rb");
+    if (!ix) return 1;
+    char line[1024], name[256];
+    const std::string pre = "blk." + std::to_string(layer) + ".hc_";
+    while (std::fgets(line, sizeof line, ix))
+        if (line[0] != '#' && std::sscanf(line, "%255s", name) == 1 && std::string(name).rfind(pre, 0) != 0 &&
+            std::string(name).rfind("output_hc_", 0) != 0) skip.insert(name);
+    std::fclose(ix);
+    int bad = 0, matrices = 0;
+    for (int req = 0; req <= 2; ++req) {
+        strata::core::WeightTable wt;
+        std::string err;
+        uint64_t bytes = 0;
+        if (!strata::core::WeightTable::pool_bytes(pack, bytes, err, &skip)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        void* arena = nullptr; CK(cudaMalloc(&arena, bytes));
+        if (!wt.load(pack, arena, bytes, err, &skip)) { std::fprintf(stderr, "%s\n", err.c_str()); CK(cudaFree(arena)); return 1; }
+        if (req) {
+            uint64_t extra = 0; int n = 0;
+            if (!wt.make_hc_i8_copies(layer, layer + 1, extra, n, err, req == 2)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+            if (n != 4) ++bad;
+        }
+        const void* i8_base = nullptr;
+        for (const auto& [n, w] : wt.all()) {
+            if (!w.resident || w.kind != strata::core::WeightKind::Bf16InF32) continue;
+            std::vector<uint16_t> host, got((size_t) w.elements);
+            if (!wt.read_bf16_host(n, host, err)) { ++bad; continue; }
+            CK(cudaMemcpy2D(got.data(), w.ne0 * 2, w.data, w.hc_row_bytes ? w.hc_row_bytes : w.ne0 * 2,
+                            w.ne0 * 2, w.ne1, cudaMemcpyDeviceToHost));
+            if (got != host) { std::printf("PAD_UPLOAD DIFF BF16 %s pad %d req8 %d\n", n.c_str(), pad, req); ++bad; }
+            if (w.hc_row_bytes) {
+                const int slot = n.ends_with("_up.weight") ? 1 : 0;
+                for (int cls = 0; cls < 2; ++cls) {
+                    const uint16_t* p = w.packed_bf16(s, slot, cls);
+                    if (!p) { ++bad; continue; }
+                    CK(cudaMemcpyAsync(got.data(), p, got.size() * 2, cudaMemcpyDeviceToHost, s));
+                    w.packed_bf16_release(s, slot, cls);
+                    CK(cudaStreamSynchronize(s));
+                    if (got != host) { std::printf("PAD_UPLOAD DIFF packed %s class %d\n", n.c_str(), cls); ++bad; }
+                }
+            }
+            if (!w.dec_i8) continue;
+            if (!i8_base || (uintptr_t) w.dec_i8 < (uintptr_t) i8_base) i8_base = w.dec_i8;
+            std::vector<float> f(host.size()), sc(host.size() / 32), sgot(sc.size());
+            std::vector<int8_t> q(host.size()), qgot(host.size());
+            std::vector<uint16_t> sh(host.size() / 16), shgot(sh.size());
+            for (size_t i = 0; i < f.size(); ++i) f[i] = f32(host[i]);
+            if (req == 2) strata::core::hc_req8_quantize16(f.data(), f.size(), q.data(), sh.data());
+            else strata::core::hc_req8_quantize(f.data(), f.size(), q.data(), sc.data());
+            CK(cudaMemcpy2D(qgot.data(), w.ne0, w.dec_i8, w.dec_i8_row_bytes ? w.dec_i8_row_bytes : w.ne0,
+                            w.ne0, w.ne1, cudaMemcpyDeviceToHost));
+            void* dst = req == 2 ? (void*) shgot.data() : (void*) sgot.data();
+            CK(cudaMemcpy(dst, w.dec_i8_scale, sc.size() * 4, cudaMemcpyDeviceToHost));
+            const bool scales_same = req == 2 ? sh == shgot : std::memcmp(sc.data(), sgot.data(), sc.size() * 4) == 0;
+            if (q != qgot || !scales_same) { std::printf("PAD_UPLOAD DIFF int8 %s req8 %d\n", n.c_str(), req); ++bad; }
+            ++matrices;
+        }
+        if (i8_base) CK(cudaFree((void*) i8_base));   // make_hc_i8_copies' one allocation
+        CK(cudaFree(arena));
+    }
+    std::printf("PAD_UPLOAD layer %d pad %d req8 0/1/2: %s (%d int8 matrices; both packed-reader classes)\n",
+                layer, pad, bad ? "FAIL" : "BITWISE", matrices);
+    return bad;
+}
+
+int pad_sweep(const Host& h, const Dev& w0, const Bufs& b, const std::vector<float>& R, cudaStream_t s,
+              int iters, int sets, const std::vector<int>& Ts, const std::string& pack, int layer, bool reverse, bool parity_only) {
+    int failures = 0, cases = 0;
+    std::vector<int> pads = {0, 64, 128, 256};
+    if (reverse) std::reverse(pads.begin(), pads.end());
+    double times[3][4][TM + 1] = {};
+    unsigned long long* dst = nullptr;
+    CK(cudaMalloc((void**) &dst, (size_t) iters * 4 * 8));
+    std::vector<unsigned long long> stamps((size_t) iters * 4);
+    cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+    for (int pad : pads) {
+        failures += check_upload(pack, layer, pad, s);
+        const Dev wp = upload(h, pad);
+        for (int lay = 0; lay <= 2; ++lay)
+            for (int T = 1; T <= TM; ++T)
+                for (int apply = 0; apply < 2; ++apply)
+                    for (int inject = 0; inject < 2; ++inject)
+                        for (int qfuse = 0; qfuse < 2; ++qfuse)
+                            for (int variant = 0; variant < (lay ? 5 : 3); ++variant) {
+                                const bool wide = variant != 0;
+                                const Var v = lay && wide ? kVars[variant - 1] : Var{0, 0};
+                                configure(wide, variant == 2, v.rows, v.upr);
+                                K::FusedGrArgs a[TM], ap[TM];
+                                make_args(a, T, b, w0, lay, apply, inject, qfuse);
+                                make_args(ap, T, b, wp, lay, apply, inject, qfuse);
+                                const Out ref = run_once(a, T, b, R, s), got = run_once(ap, T, b, R, s);
+                                ++cases;
+                                if (std::memcmp(ref.f.data(), got.f.data(), ref.f.size() * 4) || (qfuse && ref.q != got.q)) {
+                                    ++failures;
+                                    std::printf("PAD_PARITY DIFF pad %d req8 %d T %d apply %d inject %d qfuse %d variant %d\n",
+                                                pad, lay, T, apply, inject, qfuse, variant);
+                                }
+                                if (T == 1 && !qfuse && variant == 0) {
+                                    const Out one = run_single(a[0], b, R, s), onep = run_single(ap[0], b, R, s);
+                                    ++cases;
+                                    if (std::memcmp(one.f.data(), onep.f.data(), one.f.size() * 4)) { ++failures; std::printf("PAD_PARITY DIFF single pad %d req8 %d\n", pad, lay); }
+                                }
+                            }
+        release(wp);
+        if (parity_only) continue;
+        std::vector<Dev> cold;
+        for (int c = 0; c < sets; ++c) cold.push_back(upload(h, pad));
+        std::vector<K::FusedGrArgs> as((size_t) sets * TM);
+        const int pi = pad == 0 ? 0 : pad == 64 ? 1 : pad == 128 ? 2 : 3;
+        for (int lay = 0; lay <= 2; ++lay) for (int T : Ts) {
+            // Match the live BF16 set and the requested int8 tuning; no variant changes between pads.
+            configure(1, 1, T == 1 ? 4 : 2, T <= 3 ? 2 : 1);
+            for (int c = 0; c < sets; ++c) make_args(&as[(size_t) c * TM], T, b, cold[c], lay, true, true, true);
+            CK(cudaMemcpy(b.R, R.data(), R.size() * 4, cudaMemcpyHostToDevice));
+            for (int rep = 0; rep < 2; ++rep) {
+                for (int i = 0; i < iters; ++i) {
+                    K::gpu_stamp(dst, i * 4, s);
+                    K::fused_gr_read_multi(&as[(size_t) (i % sets) * TM], T, b.xn, s, dst, i * 4 + 1);
+                    K::gpu_stamp(dst, i * 4 + 3, s);
+                }
+                CK(cudaStreamSynchronize(s));
+            }
+            CK(cudaMemcpy(stamps.data(), dst, stamps.size() * 8, cudaMemcpyDeviceToHost));
+            CK(cudaEventRecord(e0, s));
+            for (int i = 0; i < iters; ++i) K::fused_gr_read_multi(&as[(size_t) (i % sets) * TM], T, b.xn, s);
+            CK(cudaEventRecord(e1, s)); CK(cudaEventSynchronize(e1)); CK(cudaGetLastError());
+            float ms = 0; CK(cudaEventElapsedTime(&ms, e0, e1));
+            std::vector<double> dn, up;
+            for (int i = 1; i < iters; ++i) {
+                const auto* p = &stamps[(size_t) i * 4];
+                dn.push_back((double) (p[2] - p[1]) / 1e3); up.push_back((double) (p[3] - p[2]) / 1e3);
+            }
+            times[lay][pi][T] = 1e3 * ms / iters;
+            std::printf("PAD_TIME req8 %d pad %d T %d read_us %.4f down_us %.4f up_us %.4f\n", lay, pad, T, times[lay][pi][T], med(dn), med(up));
+        }
+        for (const auto& w : cold) release(w);
+    }
+    if (!parity_only) for (int lay = 0; lay <= 2; ++lay) {
+        double best = 1e30; int best_pad = 0;
+        for (int pi = 0; pi < 4; ++pi) {
+            double score = 0; int n = 0;
+            for (int T : Ts) if (T <= 3) { score += times[lay][pi][T] / times[lay][0][T]; ++n; }
+            if (n && score / n < best) { best = score / n; best_pad = pi == 0 ? 0 : pi == 1 ? 64 : pi == 2 ? 128 : 256; }
+        }
+        std::printf("PAD_BEST req8 %d pad %d score %.6f (mean T1/T2/T3 read ratio vs pad0)\n", lay, best_pad, best);
+        for (int T : Ts) {
+            int pi = 0;
+            for (int p = 1; p < 4; ++p) if (times[lay][p][T] < times[lay][pi][T]) pi = p;
+            std::printf("PAD_BEST_T req8 %d T %d pad %d read_us %.4f\n", lay, T, pi == 0 ? 0 : pi == 1 ? 64 : pi == 2 ? 128 : 256, times[lay][pi][T]);
+        }
+    }
+    std::printf("PAD_PARITY %s: %d cases, %d failures, T=1..8 req8=0/1/2 pad=0/64/128/256\n", failures ? "FAIL" : "BITWISE", cases, failures);
+    CK(cudaFree(dst)); CK(cudaEventDestroy(e0)); CK(cudaEventDestroy(e1));
+    return failures ? 1 : 0;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -251,17 +436,21 @@ int main(int argc, char** argv) {
     std::vector<std::string> pos;
     std::string pack;
     int layer = 0;
+    bool pads = false, reverse = false, parity_only = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--pack" && i + 1 < argc) pack = argv[++i];
         else if (a == "--layer" && i + 1 < argc) layer = std::atoi(argv[++i]);
+        else if (a == "--pad-sweep") pads = true;
+        else if (a == "--reverse") reverse = true;
+        else if (a == "--parity-only") parity_only = true;
         else pos.push_back(a);
     }
     const int iters = pos.size() > 0 ? std::max(10, std::atoi(pos[0].c_str())) : 300;
     const int sets = pos.size() > 1 ? std::max(1, std::atoi(pos[1].c_str())) : 32;
     std::vector<int> Ts;
     {
-        const std::string l = pos.size() > 2 ? pos[2] : "1,2,3,8";
+        const std::string l = pos.size() > 2 ? pos[2] : pads ? "1,2,3,4,5,6,7,8" : "1,2,3,8";
         for (size_t p = 0; p < l.size();) {
             const size_t q = l.find(',', p);
             const int t = std::atoi(l.substr(p, q == std::string::npos ? std::string::npos : q - p).c_str());
@@ -311,6 +500,7 @@ int main(int argc, char** argv) {
     const Dev w0 = upload(h);
     cudaStream_t s;
     CK(cudaStreamCreate(&s));
+    if (pads) return pad_sweep(h, w0, b, R, s, iters, sets, Ts, pack, layer, reverse, parity_only);
 
     // ---- PARITY: int8 wide vs int8 multi; ERROR: int8 wide vs bf16 wide; both int8 layouts
     int failures = 0, cases = 0;

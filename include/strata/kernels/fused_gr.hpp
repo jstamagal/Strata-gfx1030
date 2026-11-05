@@ -63,11 +63,15 @@ struct FusedGrArgs {
     const float* cmb_parts = nullptr;
     const float* cmb_w = nullptr;
     const float* cmb_shared = nullptr;
+    /// Physical weight row strides in elements (BF16: halves; int8: bytes), 0 = D / LR. Inject and scales stay packed.
+    int down_stride = 0;
+    int up_stride = 0;
 };
 
 bool fused_gr_supported(int64_t n_embd, int64_t hc, int64_t hc_lr);
 /// STRATA_HC_Q8: n int8 codes with one fp32 scale per 32 -> bf16 (the prompt path's GEMMs take bf16).
-void hc_q8_to_bf16(const void* codes, const float* scales, uint16_t* out, long long n, void* stream);
+void hc_q8_to_bf16(const void* codes, const float* scales, uint16_t* out, long long n, void* stream,
+                    int cols = 0, int stride = 0);
 void fused_gr_read(const FusedGrArgs& a, void* stream);
 /// STRATA_HC_Q8 on a bf16 pack: `out` (n_blocks * 34 bytes) = the Q8_0 blocks (fp16 d = amax / 127, round(x / d), ggml's
 /// reference rounding) of `n_blocks * 32` bf16 values on the device.

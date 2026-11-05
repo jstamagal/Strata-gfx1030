@@ -23,9 +23,64 @@
 #endif
 
 namespace strata::core {
+
+// Packed-only GEMM / unfused readers share one down/up pair per class, not one copy per layer.
+// Class 0 is event-ordered across prompt streams; class 1 is the session's graph-owned scalar path.
+struct HcPackedScratch {
+    void* allocation = nullptr;
+    void* buf[2][2] = {};
+    cudaEvent_t ev[2] = {};
+    bool used[2] = {};
+    int device = 0;
+    ~HcPackedScratch() {
+        int old = 0; (void) cudaGetDevice(&old); (void) cudaSetDevice(device);
+        if (allocation) (void) cudaFree(allocation);
+        for (auto e : ev) if (e) (void) cudaEventDestroy(e);
+        (void) cudaSetDevice(old);
+    }
+};
+const uint16_t* WeightRef::packed_bf16(void* stream, int slot, int cls) const {
+    if (!hc_row_bytes) return (const uint16_t*) data;
+    if (!hc_packed || slot < 0 || slot > 1 || cls < 0 || cls > 1 || q8_scale) return nullptr;
+    auto& s = *hc_packed;
+    auto st = (cudaStream_t) stream;
+    if (cls == 0 && s.used[slot] && cudaStreamWaitEvent(st, s.ev[slot], 0) != cudaSuccess) return nullptr;
+    if (cudaMemcpy2DAsync(s.buf[cls][slot], ne0 * 2, data, hc_row_bytes, ne0 * 2, ne1,
+                          cudaMemcpyDeviceToDevice, st) != cudaSuccess) return nullptr;
+    return (const uint16_t*) s.buf[cls][slot];
+}
+void WeightRef::packed_bf16_release(void* stream, int slot, int cls) const {
+    if (!hc_packed || cls != 0 || slot < 0 || slot > 1) return;
+    if (cudaEventRecord(hc_packed->ev[slot], (cudaStream_t) stream) != cudaSuccess) {
+        std::fprintf(stderr, "STRATA_HC_PAD: scratch event record failed\n"); std::exit(1);
+    }
+    hc_packed->used[slot] = true;
+}
+
 namespace {
 
 constexpr uint64_t CHUNK = 8ull << 20;   // 8 MiB of SOURCE per staging round
+
+// Keep vector loads aligned, including the int8 uint2 loads. Reject rather than silently rounding the requested pad.
+uint64_t hc_pad_bytes() {
+    const char* e = std::getenv("STRATA_HC_PAD");
+    if (!e || !*e) return 0;
+    char* end = nullptr;
+    const long long n = std::strtoll(e, &end, 10);
+    if (!end || *end || n < 0 || n > 65536 || n % 16) {
+        std::fprintf(stderr, "STRATA_HC_PAD must be 0..65536 bytes, a multiple of 16\n");
+        std::exit(1);
+    }
+    return (uint64_t) n;
+}
+bool hc_projection(const std::string& n) {
+    return n == "output_hc_down.weight" || n == "output_hc_up.weight" ||
+           (n.rfind("blk.", 0) == 0 && (n.ends_with(".hc_attn_down.weight") || n.ends_with(".hc_attn_up.weight") ||
+                                      n.ends_with(".hc_ffn_down.weight") || n.ends_with(".hc_ffn_up.weight")));
+}
+uint64_t hc_extra(const std::string& n, int kind, int64_t rows) {
+    return hc_projection(n) && (kind == 1 || kind == 4) && rows > 0 ? hc_pad_bytes() * rows : 0;
+}
 
 double now_ms() {
     using namespace std::chrono;
@@ -107,19 +162,20 @@ bool WeightTable::pool_bytes(const std::string& pack_dir, uint64_t& out, std::st
             if (std::sscanf(line, "# align %d pool %llu tensors %d", &a, &p, &tensors) == 3) { pool = p; align = a; }
             continue;
         }
-        if (skip == nullptr) continue;
+        if (skip == nullptr && hc_pad_bytes() == 0) continue;
         char name[256] = {0};
         unsigned long long dst_bytes = 0, dummy = 0;
-        int i1 = 0, i2 = 0;
-        if (std::sscanf(line, "%255s %d %d %llu %llu %llu %llu", name, &i1, &i2, &dummy, &dummy, &dummy, &dst_bytes) != 7)
-            continue;
-        if (skip->count(name)) continue;
+        long long ne0 = 0, ne1 = 0;
+        int file = 0, kind = 0;
+        if (std::sscanf(line, "%255s %d %d %llu %llu %llu %llu %lld %lld", name, &file, &kind, &dummy, &dummy, &dummy,
+                        &dst_bytes, &ne0, &ne1) != 9) continue;
+        if (skip && skip->count(name)) continue;
         const uint64_t a = align > 0 ? (uint64_t) align : 256;
-        compact += (dst_bytes + a - 1) / a * a;
+        compact += (dst_bytes + hc_extra(name, kind, ne1) + a - 1) / a * a;
     }
     std::fclose(f);
     if (pool == 0) { err = "no '# align ... pool ...' header in " + path; return false; }
-    out = skip ? compact : pool;
+    out = skip || hc_pad_bytes() ? compact : pool;
     return true;
 }
 
@@ -225,13 +281,16 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
     // Plan v0.3 P1: a skip set compacts the arena.  Kept rows are re-placed in index order at the index's
     // alignment; skipped rows keep their metadata and get no bytes.
     std::vector<bool> skipped(rows.size(), false);
-    if (skip != nullptr) {
+    uint64_t pad_total = 0;
+    if (skip != nullptr || hc_pad_bytes() != 0) {
         const uint64_t a = align > 0 ? (uint64_t) align : 256;
         uint64_t at = 0;
         for (size_t i = 0; i < rows.size(); ++i) {
-            if (skip->count(rows[i].name)) { skipped[i] = true; continue; }
+            if (skip && skip->count(rows[i].name)) { skipped[i] = true; continue; }
             rows[i].dst_off = at;
-            at += (rows[i].dst_bytes + a - 1) / a * a;
+            const uint64_t extra = hc_extra(rows[i].name, (int) rows[i].kind, rows[i].ne1);
+            pad_total += extra;
+            at += (rows[i].dst_bytes + extra + a - 1) / a * a;
         }
         pool = at;
     }
@@ -267,6 +326,7 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
     std::FILE* cur = nullptr;
     int cur_file = -1;
     table_.clear();
+    hc_packed_.reset();
     report_ = LoadReport{};
     pack_dir_ = pack_dir;
 
@@ -382,6 +442,8 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
         }
         if (bad) { cudaFreeHost(stage_in); cudaFreeHost(stage_out); return false; }
 
+        const uint64_t pad = hc_extra(r.name, (int) r.kind, r.ne1) ? hc_pad_bytes() : 0;
+        const uint64_t row_b = (uint64_t) r.ne0 * 2;
         for (int si = 0; si < n_segs; ++si) {
             const Seg& s = segs[si];
             const bool widening = (s.conv == Conv::WidenF16);
@@ -393,6 +455,14 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
             uint64_t done = 0;
             while (done < s.src_bytes) {
                 uint64_t n = std::min(CHUNK, s.src_bytes - done);
+                if (pad) {   // whole source rows: one pitched upload per staging chunk, no per-row API loop
+                    const uint64_t src_row = row_b * (r.raw16 ? 1 : 2);
+                    if (src_row > CHUNK || s.src_bytes % src_row) {
+                        err = r.name + ": invalid padded HC source rows";
+                        cudaFreeHost(stage_in); cudaFreeHost(stage_out); return false;
+                    }
+                    n -= n % src_row;
+                }
                 // WIDENING NEVER SPLITS AN ELEMENT.  CHUNK is even, so a full chunk cannot, but the tail of a
                 // plane whose length is odd would - and half an fp16 is a plausible-looking scale.
                 if (widening && (n & 1ull)) {
@@ -461,8 +531,11 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
                 }
 
                 const double u0 = now_ms();
-                if (cudaMemcpy(dst_base + r.dst_off + out_at, host_src, out_bytes, cudaMemcpyHostToDevice) !=
-                    cudaSuccess) {
+                const cudaError_t upload = pad
+                    ? cudaMemcpy2D(dst_base + r.dst_off + (out_at / row_b) * (row_b + pad), row_b + pad,
+                                   host_src, row_b, row_b, out_bytes / row_b, cudaMemcpyHostToDevice)
+                    : cudaMemcpy(dst_base + r.dst_off + out_at, host_src, out_bytes, cudaMemcpyHostToDevice);
+                if (upload != cudaSuccess) {
                     err = "cudaMemcpy failed for " + r.name;
                     cudaFreeHost(stage_in); cudaFreeHost(stage_out);
                     return false;
@@ -474,7 +547,8 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
 
         WeightRef wr;
         wr.data = dst_base + r.dst_off;
-        wr.bytes = r.dst_bytes;
+        wr.hc_row_bytes = pad ? row_b + pad : 0;
+        wr.bytes = r.dst_bytes + pad * r.ne1;
         wr.ne0 = r.ne0;
         wr.ne1 = r.ne1;
         wr.elements = r.ne0 * (r.ne1 > 0 ? r.ne1 : 1);
@@ -504,6 +578,23 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
     cudaFreeHost(stage_in);
     cudaFreeHost(stage_out);
 
+    if (pad_total) {
+        uint64_t max_elems = 0;
+        for (const auto& [name, w] : table_) if (w.hc_row_bytes) max_elems = std::max(max_elems, (uint64_t) w.elements);
+        hc_packed_ = std::make_shared<HcPackedScratch>();
+        if (cudaGetDevice(&hc_packed_->device) != cudaSuccess) { err = "HC pad scratch device"; return false; }
+        if (cudaMalloc(&hc_packed_->allocation, max_elems * 8) != cudaSuccess) { err = "HC pad packed scratch allocation"; return false; }
+        for (int c = 0; c < 2; ++c) for (int i = 0; i < 2; ++i)
+            hc_packed_->buf[c][i] = (uint8_t*) hc_packed_->allocation + (c * 2 + i) * max_elems * 2;
+        for (auto& e : hc_packed_->ev)
+            if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) { err = "HC pad scratch event"; return false; }
+        for (auto& [name, w] : table_) if (w.hc_row_bytes) w.hc_packed = hc_packed_.get();
+        std::fprintf(stderr, "STRATA_HC_PAD CUDA%d: packed-only reader scratch %llu B (%.3f MiB, 2 classes x 2 matrices)\n",
+                     hc_packed_->device, (unsigned long long) (max_elems * 8), max_elems * 8 / 1048576.0);
+        int dev = 0; (void) cudaGetDevice(&dev);
+        std::fprintf(stderr, "STRATA_HC_PAD CUDA%d: pad %llu B, BF16 arena padding %llu B (%.3f MiB); no per-layer packed duplicate\n",
+                     dev, (unsigned long long) hc_pad_bytes(), (unsigned long long) pad_total, pad_total / 1048576.0);
+    }
     report_.arena_bytes = pool;
     report_.read_ms = now_ms() - t_read0 - upload_ms;
     report_.upload_ms = upload_ms;
@@ -541,7 +632,7 @@ bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::
     if (todo.empty()) return true;
     auto al = [](uint64_t b) { return (b + 255) & ~(uint64_t) 255; };
     uint64_t total = 0;
-    for (const WeightRef* w : todo) total += al((uint64_t) w->elements) + al((uint64_t) w->elements / 32 * 4);
+    for (const WeightRef* w : todo) total += al((uint64_t) w->elements + hc_pad_bytes() * w->ne1) + al((uint64_t) w->elements / 32 * 4);
     uint8_t* dev = nullptr;
     if (cudaMalloc((void**) &dev, total) != cudaSuccess) { err = "STRATA_HC_REQ8: cudaMalloc failed"; return false; }
     std::vector<float> src;
@@ -577,10 +668,11 @@ bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::
         sc.resize(nb);
         hc_req8_quantize(src.data(), src.size(), q.data(), sc.data());   // Q8_0's rule: d = amax / 127, q = round-to-nearest-even(x / d)
         uint8_t* codes = dev + at;
-        at += al(q.size());
+        const uint64_t pitch = w->ne0 + hc_pad_bytes();
+        at += al(pitch * w->ne1);
         float* scales = (float*) (dev + at);
         at += al(sc.size() * 4);
-        if (cudaMemcpy(codes, q.data(), q.size(), cudaMemcpyHostToDevice) != cudaSuccess ||
+        if (cudaMemcpy2D(codes, pitch, q.data(), w->ne0, w->ne0, w->ne1, cudaMemcpyHostToDevice) != cudaSuccess ||
             cudaMemcpy(scales, sc.data(), sc.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
             err = "STRATA_HC_REQ8: upload failed";
             return false;
@@ -588,7 +680,8 @@ bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::
         w->data = codes;
         w->q8_scale = scales;
         w->resident = true;
-        w->bytes = q.size() + sc.size() * 4;
+        w->hc_row_bytes = hc_pad_bytes() ? pitch : 0;
+        w->bytes = pitch * w->ne1 + sc.size() * 4;
     }
     bytes = total;
     return true;
@@ -605,7 +698,7 @@ bool WeightTable::make_hc_i8_copies(int64_t lb, int64_t le, uint64_t& bytes, int
         const int64_t l = std::atoll(name.c_str() + 4);
         if (!hc || l < lb || l >= le || w.dec_i8 != nullptr) continue;
         if (!w.resident || w.data == nullptr || w.q8_scale != nullptr || w.kind != WeightKind::Bf16InF32 || w.ne0 % 32 != 0 ||
-            w.elements != w.ne0 * w.ne1 || w.bytes != (uint64_t) w.elements * 2) {
+            w.elements != w.ne0 * w.ne1 || w.bytes != (uint64_t) w.ne1 * (w.hc_row_bytes ? w.hc_row_bytes : w.ne0 * 2)) {
             err = "STRATA_HC_REQ8 (layer split): " + name + " is not a resident BF16 matrix of whole 32-value blocks on this card";
             return false;
         }
@@ -614,7 +707,7 @@ bool WeightTable::make_hc_i8_copies(int64_t lb, int64_t le, uint64_t& bytes, int
     if (todo.empty()) return true;
     auto al = [](uint64_t b) { return (b + 255) & ~(uint64_t) 255; };
     uint64_t total = 0;   // the codes, and one fp32 scale per 32 values or (s16) one fp16 per 16: the same bytes
-    for (const WeightRef* w : todo) total += al((uint64_t) w->elements) + al((uint64_t) w->elements / 32 * 4);
+    for (const WeightRef* w : todo) total += al((uint64_t) w->elements + hc_pad_bytes() * w->ne1) + al((uint64_t) w->elements / 32 * 4);
     uint8_t* dev = nullptr;
     if (cudaMalloc((void**) &dev, total) != cudaSuccess) {
         (void) cudaGetLastError();
@@ -633,7 +726,8 @@ bool WeightTable::make_hc_i8_copies(int64_t lb, int64_t le, uint64_t& bytes, int
     for (WeightRef* w : todo) {
         const size_t ne = (size_t) w->elements;
         h.resize(ne);
-        if (cudaMemcpy(h.data(), w->data, ne * 2, cudaMemcpyDeviceToHost) != cudaSuccess) {
+        if (cudaMemcpy2D(h.data(), w->ne0 * 2, w->data, w->hc_row_bytes ? w->hc_row_bytes : w->ne0 * 2,
+                         w->ne0 * 2, w->ne1, cudaMemcpyDeviceToHost) != cudaSuccess) {
             err = "STRATA_HC_REQ8 (layer split): reading the BF16 rows back failed";
             return false;
         }
@@ -655,10 +749,11 @@ bool WeightTable::make_hc_i8_copies(int64_t lb, int64_t le, uint64_t& bytes, int
         }
         const size_t sbytes = ne / 32 * 4;   // (= ne / 16 * 2)
         uint8_t* codes = dev + at;
-        at += al(ne);
+        const uint64_t pitch = w->ne0 + hc_pad_bytes();
+        at += al(pitch * w->ne1);
         float* scales = (float*) (dev + at);
         at += al(sbytes);
-        if (cudaMemcpy(codes, q.data(), ne, cudaMemcpyHostToDevice) != cudaSuccess ||
+        if (cudaMemcpy2D(codes, pitch, q.data(), w->ne0, w->ne0, w->ne1, cudaMemcpyHostToDevice) != cudaSuccess ||
             cudaMemcpy(scales, shost, sbytes, cudaMemcpyHostToDevice) != cudaSuccess) {
             err = "STRATA_HC_REQ8 (layer split): upload failed";
             return false;
@@ -666,6 +761,7 @@ bool WeightTable::make_hc_i8_copies(int64_t lb, int64_t le, uint64_t& bytes, int
         w->dec_i8 = codes;
         w->dec_i8_scale = scales;
         w->dec_i8_s16 = s16;
+        w->dec_i8_row_bytes = hc_pad_bytes() ? pitch : 0;
         ++n;
     }
     bytes = total;

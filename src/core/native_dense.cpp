@@ -464,14 +464,14 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     !hc_q8_name(name) || !(name.ends_with("_down.weight") || name.ends_with("_up.weight"))) continue;
                 const bool skipped = ref.data == nullptr;
                 if (skipped && ref.resident) continue;
-                if (ref.ne0 % 32 != 0 || ref.elements != ref.ne0 * ref.ne1 || (!skipped && ref.bytes != (uint64_t) ref.elements * 2)) {
+                if (ref.ne0 % 32 != 0 || ref.elements != ref.ne0 * ref.ne1 || (!skipped && ref.bytes != (uint64_t) ref.ne1 * (ref.hc_row_bytes ? ref.hc_row_bytes : ref.ne0 * 2))) {
                     err = "native dense (STRATA_HC_Q8): " + name + " is not a bf16 matrix"; return false;
                 }
                 const uint64_t nb = (uint64_t) ref.elements / 32, bytes = nb * 34;
                 void* p = nullptr;
                 if (cudaMalloc(&p, bytes) != cudaSuccess) { err = "native dense (STRATA_HC_Q8) alloc " + name; return false; }
                 weights_.push_back(p);
-                if (skipped) {
+                if (skipped || ref.hc_row_bytes) {
                     std::vector<uint16_t> host;
                     if (!table.read_bf16_host(name, host, err)) return false;
                     const std::vector<uint8_t> q8 = q8_0_of_bf16(host.data(), (uint64_t) host.size());
@@ -562,7 +562,8 @@ bool NativeDense::add_hc_skip(const std::string& pack_dir, std::set<std::string>
     return true;
 }
 
-const uint16_t* NativeDense::hc_bf16_view(const WeightRef& w, void* stream, int slot, int cls) {
+const uint16_t* NativeDense::hc_bf16_view(const WeightRef& w, void* stream, int slot, int cls, bool packed) {
+    if (packed && w.hc_row_bytes && !w.q8_scale) return w.packed_bf16(stream, slot, cls);
     if (w.data != nullptr) return (const uint16_t*) w.data;
     if (w.hc_q8 == nullptr) return nullptr;
     // the device's scratch (allocated at load, one pair per device): the prompt path and the single-token read run one
@@ -577,7 +578,8 @@ const uint16_t* NativeDense::hc_bf16_view(const WeightRef& w, void* stream, int 
     return (const uint16_t*) buf;
 }
 
-void NativeDense::hc_bf16_release(void* stream, int slot, int cls) {
+void NativeDense::hc_bf16_release(void* stream, int slot, int cls, const WeightRef* w) {
+    if (w && w->hc_packed) { w->packed_bf16_release(stream, slot, cls); return; }
     int dev = 0;
     if (cls != 0 || slot < 0 || slot > 1 || cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64 || g_hc_ev[dev][slot] == nullptr) return;
     cudaEventRecord(g_hc_ev[dev][slot], (cudaStream_t) stream);
