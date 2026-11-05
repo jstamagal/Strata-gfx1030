@@ -44,7 +44,8 @@ def rec_bytes(n=H, hc=HC, k=K):
 class Cap:
     """steps.bin (memmapped records) + tokens.bin, joined: target[i] = the emitted token at the step's cell + OFF."""
 
-    def __init__(self, dirs: list[str], off: int | None = None, max_steps: int = 0):
+    def __init__(self, dirs: list[str], off: int | None = None, max_steps: int = 0, max_chain: int = 8):
+        self.max_chain = max_chain   # the engine's --spec: no chain has more drafts, so a longer run is two chains
         self.parts = []
         for d in dirs:
             p = Path(d)
@@ -103,7 +104,7 @@ class Cap:
         pc = np.ones(n_all, bool)
         for n in range(1, n_all):
             a, b = self.rows[n - 1], self.rows[n]
-            if a[0] == b[0] and a[6] == b[6] and b[3] == a[3] + 1 and b[2] == a[2] + 1:
+            if a[0] == b[0] and a[6] == b[6] and b[3] == a[3] + 1 and b[2] == a[2] + 1 and depth[n - 1] + 1 < self.max_chain:
                 depth[n] = depth[n - 1] + 1
                 pc[n] = pc[n - 1] and self.target[n - 1] >= 0 and self.gpu_out[n - 1] == self.target[n - 1]
         self.depth, self.pc = depth, pc
@@ -396,7 +397,7 @@ def draft_of(fx: Fixed, R, inj, y):
 
 def load_common(a, need_head=True):
     src = mq.Src(Path(a.src))
-    cap = Cap(a.cap.split(","), a.offset, a.max_steps)
+    cap = Cap(a.cap.split(","), a.offset, a.max_steps, a.max_chain)
     print(f"  {len(cap)} steps, position offset {cap.off}, chain steps {int(cap.j.sum())}")
     fx = Fixed(src, Path(a.rt), Path(a.vocab), Path(a.head) if need_head else None, a.head_cache)
     gg = mq.Ggml(a.ggml_lib or mq.default_ggml_lib())
@@ -635,6 +636,7 @@ def main():
                     help="where the gathered f16 draft head is kept between runs")
     ap.add_argument("--offset", type=int)
     ap.add_argument("--max-steps", type=int, default=0)
+    ap.add_argument("--max-chain", type=int, default=8, help="the engine's --spec: chain depth never reaches this")
     ap.add_argument("--n", type=int, default=256)
     ap.add_argument("--chunk", type=int, default=256)
     ap.add_argument("--variants", default="rt:" + str(Path.home() / "Strata-data/mtp/rt"))
