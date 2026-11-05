@@ -1,0 +1,54 @@
+# mtpq edit24 A/B (insert 54, 19:32-19:54): live/s2gptq on main build-hip, livebr/iq2g on the mtpq branch binary; 24 edit cases, 2 passes
+# live p2: engine exit 1 on wedit_py_rename_4 (#267 'window never finished'), py_rename_4/5 have pass 1 only
+# paired line '(held-out cases)' below = the 20 non-JSON cases (JSON cases drift up to 110 accepted tokens pass to pass within one arm)
+== edit24: per arm, both passes, stall-free (vs live)
+live        300.02 tok/s ( +0.0%)   20.89 ms/rd ( +0.0%)  6.267 tok/rd ( +0.0%)  accepted/pass 22993  draft acc rate 0.904  passes 299.3 300.8  text 24/24 same as live  gates OK FAIL['11776', '11776']/zd8  drafter 839/839,839 MiB  CUDA1 free 1712/1712,1712  gaps>300ms [] [910, 722]
+s2gptq      310.97 tok/s ( +3.6%)   20.40 ms/rd ( -2.4%)  6.343 tok/rd ( +1.2%)  accepted/pass 22976  draft acc rate 0.910  passes 300.3 312.2  text 24/24 same as live  gates OK OK  drafter 839/839 MiB  CUDA1 free 1712/1712  gaps>300ms [328, 1154] []
+livebr      304.48 tok/s ( +1.5%)   20.39 ms/rd ( -2.4%)  6.210 tok/rd ( -0.9%)  accepted/pass 22968  draft acc rate 0.908  passes 302.2 302.6  text 24/24 same as live  gates OK OK  drafter 839/839 MiB  CUDA1 free 1712/1712  gaps>300ms [1879, 778] [1070, 1230]
+iq2g        309.88 tok/s ( +3.3%)   20.16 ms/rd ( -3.5%)  6.248 tok/rd ( -0.3%)  accepted/pass 22906  draft acc rate 0.911  passes 307.4 312.4  text 24/24 same as live  gates OK OK  drafter 802/802 MiB  CUDA1 free 1750/1750  gaps>300ms [833, 483, 301] []
+
+== per-case paired acceptance (mean accepted tokens over passes; same text => fewer rounds; |delta| <= 2 is a tie)
+s2gptq vs live: 4 won / 3 lost / 17 tied, sign test p = 1.000; accepted 22971.5 vs 22973.5 (-0.01%)
+   json_config_0:-4  json_config_1:-12  json_config_2:+1.5  json_config_3:-3.5  py_docstrings_0:+1  py_docstrings_1:-1  py_docstrings_2:+5  py_rename_0:-2  py_rename_1:+2  py_rename_2:+0  py_rename_3:+4  py_rename_4:+1  py_rename_5:+0  py_rename_6:+0  py_rename_7:-2  py_rename_8:+0  rs_doccomments_0:+2  rs_doccomments_1:+3  rs_doccomments_2:-2  rs_rename_0:+4  rs_rename_1:+0  rs_rename_2:-0.5  rs_rename_3:-0.5  rs_rename_4:+2
+s2gptq vs live (held-out cases): 4 won / 0 lost / 16 tied, sign test p = 0.125; accepted 19271.0 vs 19255.0 (+0.08%)
+livebr vs live: 1 won / 3 lost / 20 tied, sign test p = 0.625; accepted 22905.5 vs 22973.5 (-0.30%)
+   json_config_0:+0  json_config_1:-9.5  json_config_2:-58  json_config_3:-5  py_docstrings_0:+0  py_docstrings_1:+0  py_docstrings_2:+0  py_rename_0:+0  py_rename_1:+0  py_rename_2:+0  py_rename_3:+0  py_rename_4:+0  py_rename_5:+1  py_rename_6:+0  py_rename_7:-1  py_rename_8:+0  rs_doccomments_0:+1  rs_doccomments_1:+0.5  rs_doccomments_2:+0  rs_rename_0:+3  rs_rename_1:+0  rs_rename_2:-0.5  rs_rename_3:-0.5  rs_rename_4:+1
+livebr vs live (held-out cases): 1 won / 0 lost / 19 tied, sign test p = 1.000; accepted 19259.5 vs 19255.0 (+0.02%)
+iq2g vs livebr: 5 won / 3 lost / 16 tied, sign test p = 0.727; accepted 22934.0 vs 22905.5 (+0.12%)
+   json_config_0:+5  json_config_1:-46  json_config_2:+64.5  json_config_3:+1.5  py_docstrings_0:+1  py_docstrings_1:+0  py_docstrings_2:+5  py_rename_0:+1  py_rename_1:+0.5  py_rename_2:+0  py_rename_3:+4  py_rename_4:+0  py_rename_5:+0  py_rename_6:-2  py_rename_7:-1  py_rename_8:+0  rs_doccomments_0:+3  rs_doccomments_1:-1.5  rs_doccomments_2:-3  rs_rename_0:+1  rs_rename_1:-1.5  rs_rename_2:+0  rs_rename_3:+0  rs_rename_4:-3
+iq2g vs livebr (held-out cases): 3 won / 2 lost / 15 tied, sign test p = 1.000; accepted 19263.0 vs 19259.5 (+0.02%)
+iq2g vs live: 6 won / 3 lost / 15 tied, sign test p = 0.508; accepted 22934.0 vs 22973.5 (-0.17%)
+   json_config_0:+5  json_config_1:-55.5  json_config_2:+6.5  json_config_3:-3.5  py_docstrings_0:+1  py_docstrings_1:+0  py_docstrings_2:+5  py_rename_0:+1  py_rename_1:+0.5  py_rename_2:+0  py_rename_3:+4  py_rename_4:+0  py_rename_5:+1  py_rename_6:-2  py_rename_7:-2  py_rename_8:+0  rs_doccomments_0:+4  rs_doccomments_1:-1  rs_doccomments_2:-3  rs_rename_0:+4  rs_rename_1:-1.5  rs_rename_2:-0.5  rs_rename_3:-0.5  rs_rename_4:-2
+iq2g vs live (held-out cases): 4 won / 1 lost / 15 tied, sign test p = 0.375; accepted 19263.0 vs 19255.0 (+0.04%)
+iq2g vs s2gptq: 3 won / 3 lost / 18 tied, sign test p = 1.000; accepted 22934.0 vs 22971.5 (-0.16%)
+   json_config_0:+9  json_config_1:-43.5  json_config_2:+5  json_config_3:+0  py_docstrings_0:+0  py_docstrings_1:+1  py_docstrings_2:+0  py_rename_0:+3  py_rename_1:-1.5  py_rename_2:+0  py_rename_3:+0  py_rename_4:-1  py_rename_5:+1  py_rename_6:-2  py_rename_7:+0  py_rename_8:+0  rs_doccomments_0:+2  rs_doccomments_1:-4  rs_doccomments_2:-1  rs_rename_0:+0  rs_rename_1:-1.5  rs_rename_2:+0  rs_rename_3:+0  rs_rename_4:-4
+iq2g vs s2gptq (held-out cases): 1 won / 2 lost / 17 tied, sign test p = 1.000; accepted 19263.0 vs 19271.0 (-0.04%)
+
+pass-to-pass acceptance/text drift:
+  live wedit_json_config_1: accepted 969 / 959, text same
+  live wedit_json_config_2: accepted 919 / 911, text same
+  live wedit_json_config_3: accepted 1014 / 1007, text same
+  live wedit_rs_doccomments_0: accepted 994 / 992, text same
+  live wedit_rs_doccomments_1: accepted 961 / 959, text same
+  live wedit_rs_rename_0: accepted 1017 / 1011, text same
+  live wedit_rs_rename_2: accepted 1030 / 1031, text same
+  live wedit_rs_rename_3: accepted 940 / 943, text same
+  live wedit_rs_rename_4: accepted 1004 / 996, text same
+  s2gptq wedit_json_config_1: accepted 955 / 949, text same
+  s2gptq wedit_json_config_2: accepted 919 / 914, text same
+  s2gptq wedit_rs_rename_4: accepted 1001 / 1003, text same
+  livebr wedit_json_config_1: accepted 959 / 950, text same
+  livebr wedit_json_config_2: accepted 912 / 802, text same
+  livebr wedit_json_config_3: accepted 1007 / 1004, text same
+  livebr wedit_py_rename_7: accepted 1027 / 1029, text same
+  livebr wedit_rs_doccomments_1: accepted 961 / 960, text same
+  livebr wedit_rs_rename_4: accepted 1003 / 999, text same
+  iq2g wedit_json_config_1: accepted 865 / 952, text same
+  iq2g wedit_json_config_2: accepted 930 / 913, text same
+  iq2g wedit_py_rename_0: accepted 957 / 947, text same
+  iq2g wedit_py_rename_1: accepted 875 / 876, text same
+  iq2g wedit_rs_rename_1: accepted 1004 / 1003, text same
+  iq2g wedit_rs_rename_4: accepted 1000 / 996, text same
+stalls dropped:
+  s2gptq wedit_json_config_1 p1: 180.9 vs 235.3 tok/s
+  livebr wedit_json_config_3 p2: 231.2 vs 289.7 tok/s
