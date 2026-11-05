@@ -72,3 +72,48 @@ head and 40525/248320-row argmax.
   - exact text/work-count checks, dispatch/residency gates, stage T1/T2/T3 medians.
 
 No speed claim until the slot and the window run.
+
+
+Written by the coordinator from the PRPORT agent's fix-up message. Untracked on purpose: editing the tracked REPORT.md
+before the window reads would trip the window's clean-tree gate. Fold it into REPORT.md after window PRPORT.
+
+## The 07:28 slot failure
+`PRPORT FAILED: MISMATCH batched commit whole state+history` with STRATA_GDN_PR3226=1 on card 0. The run stopped there,
+so the head NT and argmax parity never ran.
+
+## Fix
+- The failing batched-commit launch is excluded from #3226's optimization. Both flag settings now use the original
+  full-barrier kernel.
+  - gfx1030 ISA shows one non-templated batched kernel with the original barriers and three `buffer_gl0_inv` sites.
+  - The underlying cache/compiler mechanism is unproven: the source has no explicit cross-block global-memory exchange.
+- Whole-state/history parity kept, plus a comparison against independent per-layer launches. Failures name T, the
+  acceptance count and the first differing byte. Fixture copies/fills explicitly use the kernel stream.
+- The builder runs every port in a fresh process, parity and bench separately on both cards: 12 runs, each with its own
+  status, aggregate nonzero exit on any failure. The window requires every status to pass.
+- Fixed an argmax fixture overrun that had never run before: the tie case used column 8192 in narrower rows.
+
+## Verified without GPU
+HIP engine/test compile, cache-option match, shell syntax, batched-kernel ISA, and CPU mock tests showing all 12 runs
+continue after injected failures while returning nonzero.
+
+## Benches from the failed 07:28 run (still valid for the kept kernels)
+| kernel | old us | new us |
+|---|---|---|
+| node_fused T=3 | 24.0 | 16.1 |
+| commit_layers L=19 T=3 | 136.7 | 129.1 |
+| rec Q=1 T=8 | 33.9 | 39.7 (slower) |
+| convab T=1 | 8.4 | 10.3 (slower) |
+
+## Second slot fix (053c2834a) and window PRPORT result (coordinator)
+- **08:13 card-0 GDN parity fault:** the fixture's `D<T>::up()/get()` handed reallocating pageable vectors to
+  hipMemcpyAsync (kernel log: SDMA0 host-page read fault). Every fixture transfer now goes through a port-lifetime
+  pinned buffer in exact <=1 MiB chunks. The slot at 12:19 passed.
+- **Window 13:28-14:22:**
+  - g (GDN #3226): +0.15% agent, +0.07% edit, text identical;
+  - r (argmax #26812): +0.16% agent, card-1 stages -44..-62 us, text identical;
+  - n (head NT #25362): -0.76% agent, card-1 stages +165 us, edit text 3/24 differs, one GPU hang. Dead.
+- The window's GATE FAIL came from reader artifacts:
+  - `KFD.*evict` matches the benign "KFD at READY" line;
+  - draft-work differences from the load state are counted as text differences.
+- Next: g + r (without n) are merge candidates on top of the live switch.
+- Ledger: Strata main 6ab9be972.
