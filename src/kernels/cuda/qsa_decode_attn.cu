@@ -5,6 +5,7 @@
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/dp4a.hpp"
 #if defined(STRATA_HIP_GFX906)
 #include "strata/kernels/gfx_arch.hpp"
 #endif
@@ -541,7 +542,10 @@ __device__ __forceinline__ float load_v1(const QsaAttnPools& p, long long row, i
     }
 }
 
-template <int KV_MODE, int NC_ = 2, bool DPP_ = false>
+// Owner 0eac777b4: leave K in int8, quantize Q per 32 dimensions, then fold
+// eight integer block dots. KV_Q8_GROUP is 64 here (one K scale for two Q blocks).
+// This changes Q rounding, NOT an exact replacement for the FP32 score path.
+template <int KV_MODE, int NC_ = 2, bool DPP_ = false, bool KQ8 = false>
 __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* __restrict__ q, QsaAttnPools p,
                                                              const int32_t* __restrict__ ids,
                                                              const int32_t* __restrict__ step, int n_kv_heads,
@@ -555,7 +559,15 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
     part_acc += (size_t) blockIdx.z * (size_t) scratch_stride;
     part_m += (size_t) blockIdx.z * (size_t) scratch_stride;
     part_l += (size_t) blockIdx.z * (size_t) scratch_stride;
-    __shared__ __align__(16) float sq[G][HD];     // 12 KB: this KV head's query heads (dead once the scores are done)
+    static_assert(!KQ8 || KV_MODE == 1, "int8 QK requires int8 K/V pools");
+    // Both query layouts die before spt is written: 3456 B vs 12288 B LDS.
+    __shared__ __align__(16) float sq[G][KQ8 ? HD / 4 + HD / 32 : HD];
+    int (*const qq)[HD / 4] = reinterpret_cast<int (*)[HD / 4]>(&sq[0][0]);
+    float (*const qd)[HD / 32] = reinterpret_cast<float (*)[HD / 32]>(qq + G);
+    // Phase 2 (#30792/#31234/#28507): the integer scorer also reads K once
+    // per GQA group. Keep codes/scales native in LDS, not an FP16 expansion.
+    __shared__ __align__(16) int sk[KQ8 ? CHUNK : 1][HD / 4];
+    __shared__ float skd[KQ8 ? CHUNK : 1][HD / KV_Q8_GROUP];
     __shared__ float sp[G][CHUNK];                // scores
     __shared__ long long srow[CHUNK];             // pool row of each cell (page, kv head, slot)
     // probabilities, cell-major: the value loop reads one cell's 12 as three float4.  They are first written after the
@@ -573,7 +585,29 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
         if (t < G) { part_m[slot * G + t] = -FLT_MAX; part_l[slot * G + t] = 0.0f; }
         return;
     }
-    for (int i = t; i < G * HD; i += THREADS) sq[i / HD][i % HD] = q[(size_t) (kvh * G) * HD + i];
+    if constexpr (KQ8) {
+        if (t < G * (HD / 32)) {
+            const int h = t / (HD / 32), b = t % (HD / 32);
+            const float* src = q + (size_t) (kvh * G + h) * HD + b * 32;
+            float amax = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 32; ++j) amax = fmaxf(amax, fabsf(src[j]));
+            const float id = amax > 0.0f ? 127.0f / amax : 0.0f;
+            qd[h][b] = amax / 127.0f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                uint32_t packed = 0;
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const int v = max(-127, min(127, __float2int_rn(src[4 * j + e] * id)));
+                    packed |= (uint32_t) (uint8_t) (int8_t) v << (8 * e);
+                }
+                qq[h][b * 8 + j] = (int) packed;
+            }
+        }
+    } else {
+        for (int i = t; i < G * HD; i += THREADS) sq[i / HD][i % HD] = q[(size_t) (kvh * G) * HD + i];
+    }
     if (t < CHUNK) {
         long long r = -1;
         if (t < n_here) {
@@ -586,6 +620,41 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
         srow[t] = r;
     }
     __syncthreads();
+    if constexpr (KQ8) {
+        for (int i = t; i < CHUNK * HD / 16; i += THREADS) {
+            const int c = i / (HD / 16), j = i % (HD / 16);
+            const long long r = srow[c];
+            reinterpret_cast<int4*>(sk[c])[j] = c < n_here && r >= 0
+                ? reinterpret_cast<const int4*>(p.k_q + r * HD)[j] : make_int4(0, 0, 0, 0);
+        }
+        for (int i = t; i < CHUNK * (HD / KV_Q8_GROUP); i += THREADS) {
+            const int c = i / (HD / KV_Q8_GROUP), b = i % (HD / KV_Q8_GROUP);
+            const long long r = srow[c];
+            skd[c][b] = c < n_here && r >= 0
+                ? __half2float(__ushort_as_half(p.k_scale[r * (HD / KV_Q8_GROUP) + b])) : 0.f;
+        }
+        __syncthreads();
+        // One thread owns a cell and three heads: no K dequantization and no
+        // score shuffles. K codes/scales are reused by all twelve heads.
+        const int c = t % CHUNK;
+        for (int h = t / CHUNK; h < G; h += THREADS / CHUNK) {
+            float sum = 0.0f;
+            if (c < n_here && srow[c] >= 0) {
+#pragma unroll
+                for (int b = 0; b < HD / 32; ++b) {
+                    const int* k = sk[c] + b * 8;
+                    int dot = 0;
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) dot = STRATA_DP4A(k[j], qq[h][b * 8 + j], dot);
+                    const float dk = skd[c][b * 32 / KV_Q8_GROUP];
+                    sum += dk * qd[h][b] * (float) dot;
+                }
+                sp[h][c] = sum * scale;
+            } else {
+                sp[h][c] = -FLT_MAX;
+            }
+        }
+    } else {
     // scores: each warp takes cells warp, warp+8, ...; each lane holds 8 of the 256 dimensions.  NC cells per step
     // (warp + 8 * (i + j)): a lane's q slice comes out of shared memory once for all of them, which cuts the traffic
     // that bounds this phase (24 x 16 B per lane per cell, against the FMAs) by NC; every dot product is the same
@@ -645,6 +714,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
             }
         }
     }
+    } // FP32 / int8 score paths join before the unchanged softmax and V fold.
     __syncthreads();
     // per-head chunk max and exp-sum: warp w handles heads w and w+8.
     for (int h = warp; h < G; h += WARPS) {
@@ -917,6 +987,29 @@ bool lane_cell_attn() {
     return on;
 }
 
+// Owner attention is opt-in and RDNA2-only. Thread-local device cache avoids a
+// cross-stage race; selection happens before graph capture, never in a kernel.
+bool owner_kq8_attn() {
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    static const bool on = [] { const char* v = std::getenv("STRATA_QSA_KQ8"); return v && std::strcmp(v, "1") == 0; }();
+    if (!on) return false;
+    static thread_local int last = -1;
+    static thread_local bool supported = false;
+    int dev = -1;
+    if (hipGetDevice(&dev) != hipSuccess) return false;
+    if (dev != last) {
+        hipDeviceProp_t prop{};
+        if (hipGetDeviceProperties(&prop, dev) != hipSuccess) return false;
+        supported = std::strncmp(prop.gcnArchName, "gfx103", 6) == 0 && prop.warpSize == 32;
+        last = dev;
+        if (supported) std::fprintf(stderr, "strata owner: STRATA_QSA_KQ8=1 device=%d QK int8/32, K scales/%d (not exact)\n", dev, KV_Q8_GROUP);
+    }
+    return supported;
+#else
+    return false;
+#endif
+}
+
 // 0 fp16, 1 int8, 2 q4_0, 3 int8 K with q4_0 V
 int attn_kv_mode(const QsaAttnPools& p) {
     return p.k_q4 != nullptr ? 2 : (p.k_q != nullptr && p.v_q4 != nullptr ? 3 : (p.k_q != nullptr ? 1 : 0));
@@ -957,6 +1050,13 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
     float* part_l = part_m + (size_t) n_chunks * s.n_head;
     const float scale = 1.0f / sqrtf((float) HD);
     const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (kv_mode == 1 && (kernel == 2 || (kernel < 0 && owner_kq8_attn()))) {
+        attn_chunk_kernel_pre75<1, 8, true, true><<<grid, THREADS, 0, st>>>(q, pools, ids, steps,
+            (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+        return;
+    }
+#endif
 #if defined(STRATA_ATTN_PRE75_BUILT)
     const bool pre = kernel < 0 ? pre75_attn() : kernel == 1;
 #endif
@@ -1085,6 +1185,7 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
         }
         if (attn_kv_mode(pools.p[z]) != kv_mode) return false;
     }
+    if (kv_mode == 1 && owner_kq8_attn()) return false; // caller uses each slot's batched owner path
     const bool lane_cell = lane_cell_attn();
     // only where qsa_decode_attn_batch runs attn_chunk_kernel; its other variants keep the per-query calls
 #if defined(STRATA_ATTN_PRE75_BUILT)
@@ -1149,7 +1250,7 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
     // The plain kernel is what qsa_decode_attn_batch runs unless one of its variants is on (lane-cell scoring, the
     // pre-sm_75 / gfx103x kernel, the gfx906 swizzle): there each row goes through that call, one launch per row.
     static const bool lane_cell_rows = [] { const char* v = std::getenv("STRATA_ATTN_LANECELL"); return v && v[0] == '1'; }();
-    bool per_row = lane_cell_rows;
+    bool per_row = lane_cell_rows || (kv_mode == 1 && owner_kq8_attn());
 #if defined(STRATA_ATTN_PRE75_BUILT)
     per_row = per_row || pre75_attn();
 #endif
@@ -1206,6 +1307,10 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
     const float scale = 1.0f / sqrtf((float) HD);
     const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv);
     cudaStream_t st = (cudaStream_t) stream;
+    if (kv_mode == 1 && owner_kq8_attn()) {
+        qsa_decode_attn_batch(q, pools, ids, step, cap, s, scratch, attn, 1, stream);
+        return;
+    }
 #if !defined(__HIPCC__)
     if (kv_mode == 1 && attn_v3_on())
         attn_chunk_q8_v3_kernel<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
@@ -1239,7 +1344,7 @@ void qsa_decode_attn_chunks_only(const float* q, const QsaAttnPools& pools, cons
                                  int64_t cap, const QsaShapes& s, float* scratch, int64_t n_q, int daily_chunk,
                                  void* stream) {
     if (n_q <= 0 || n_q > 65535 || s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch ||
-        !q || !ids || !steps || !pools.page_table || (daily_chunk != 0 && daily_chunk != 1)) {
+        !q || !ids || !steps || !pools.page_table || (daily_chunk != 0 && daily_chunk != 1 && daily_chunk != 2)) {
         std::fprintf(stderr, "qsa_decode_attn_chunks_only: unsupported geometry or missing buffers\n");
         std::exit(1);
     }

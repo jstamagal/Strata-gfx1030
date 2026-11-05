@@ -370,6 +370,14 @@ bool park_async_env() {   // STRATA_PARK_ASYNC (strata/core/conversation_snapsho
     return on;
 }
 bool ckpt_pool_env() {
+    if (strata::core::checkpoint_recycle_on()) {
+        static const bool said = [] {
+            std::fprintf(stderr, "strata owner: STRATA_CKPT_RECYCLE=1: non-zeroing payloads, dropped-checkpoint pool on; DMA staging unchanged\n");
+            return true;
+        }();
+        (void) said;
+        return true;
+    }
     static const bool on = [] {
         const char* v = std::getenv("STRATA_CKPT_POOL");
         return v && v[0] != '0';

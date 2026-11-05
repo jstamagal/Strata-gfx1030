@@ -164,9 +164,9 @@ inline long test_slow_copy_us() {
     return v;
 }
 
-template<class T>
-inline std::vector<T> copy_beating(const std::vector<T>& src) {
-    std::vector<T> out;
+template<class T, class A>
+inline std::vector<T, A> copy_beating(const std::vector<T, A>& src) {
+    std::vector<T, A> out;
     out.reserve(src.size());
     const size_t step = std::max<size_t>(1, ((size_t) 1 << 20) / sizeof(T));
     for (size_t at = 0; at < src.size(); at += step) {

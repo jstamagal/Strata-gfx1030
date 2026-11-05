@@ -56,8 +56,11 @@ std::vector<uint8_t> random_rows(ggml_type type, int64_t rows, int64_t cols, std
     }
     std::uniform_real_distribution<float> u(0.01f, 0.03f);
     for (size_t b = 0; b * bs < out.size(); ++b) {
-        const ggml_fp16_t d = ggml_fp32_to_fp16(u(rng));
-        std::memcpy(out.data() + b * bs, &d, 2);
+        // Q3_K/Q6_K keep d at the END of the block. Random bytes there
+        // can be Inf/NaN; use finite scales before adding these owner cases.
+        const size_t doff = type == GGML_TYPE_Q6_K ? 208 : type == GGML_TYPE_Q3_K ? 108 : 0;
+        const ggml_fp16_t d = ggml_fp32_to_fp16(u(rng) / (doff ? 32.0f : 1.0f));
+        std::memcpy(out.data() + b * bs + doff, &d, 2);
         if (type == GGML_TYPE_Q4_1 || type == GGML_TYPE_Q5_1 || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
             // Q4_K / Q5_K: {f16 d; f16 dmin; 6-bit scales and minima; codes} - d and dmin scale 6-bit integers
             const bool k = type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K;

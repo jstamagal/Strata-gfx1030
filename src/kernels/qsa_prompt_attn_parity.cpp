@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <string>
 #include <vector>
 
 namespace k = strata::kernels;
@@ -243,6 +244,14 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
     if (fmt == 1) ck(cudaMemcpy(im.data(), d_im, im.size() * 4, cudaMemcpyDeviceToHost), "down");
     ck(cudaMemcpy(o.data(), d_old, o.size() * 4, cudaMemcpyDeviceToHost), "down");
     ck(cudaMemcpy(nw.data(), d_new, nw.size() * 4, cudaMemcpyDeviceToHost), "down");
+    if (const char* prefix = std::getenv("STRATA_OWNER_PA_DUMP")) {
+        const std::string path = std::string(prefix) + ".fmt" + std::to_string(fmt) + ".ctx" + std::to_string(ctx) + ".T" + std::to_string(nq) + ".bin";
+        FILE* f = std::fopen(path.c_str(), "wb");
+        if (!f) { std::perror(path.c_str()); std::exit(2); }
+        const bool good = std::fwrite(nw.data(), sizeof(float), nw.size(), f) == nw.size();
+        const int closed = std::fclose(f);
+        if (!good || closed) std::exit(2);
+    }
     {   // a hash of the new kernel's output bits (bitwise A/B of two builds / switches)
         uint64_t hh = 1469598103934665603ull;
         for (float x : nw) { uint32_t u; std::memcpy(&u, &x, 4); hh = (hh ^ u) * 1099511628211ull; }

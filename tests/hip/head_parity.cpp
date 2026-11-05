@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <string>
 #include <vector>
 
 using namespace strata::kernels;
@@ -88,6 +89,20 @@ int main(int argc, char** argv) {
                     ck(cudaMemcpy(hb.data(), yb, (size_t) T * n_out * 4, cudaMemcpyDeviceToHost), "yb");
                     ck(cudaMemcpy(pb.data(), ob, T * 4, cudaMemcpyDeviceToHost), "ob");
                     ck(cudaMemcpy(nb.data(), fb, T * kNonfiniteBlocks * 4, cudaMemcpyDeviceToHost), "fb");
+                    if (const char* prefix = std::getenv("STRATA_OWNER_HEAD_DUMP");
+                        prefix && pass == 0 && n_out == big && T <= 3 && gv == 0) {
+                        // Complete live-shape logits, for byte-wise comparisons
+                        // across compile variants (not only within one binary).
+                        for (int which = 0; which < 2; ++which) {
+                            const std::string path = std::string(prefix) + ".T" + std::to_string(T) + (which ? ".wide.bin" : ".dense.bin");
+                            FILE* f = std::fopen(path.c_str(), "wb");
+                            if (!f) { std::perror(path.c_str()); return 2; }
+                            const size_t count = (size_t) T * n_out;
+                            const bool good = std::fwrite(which ? hb.data() : ha.data(), sizeof(float), count, f) == count;
+                            const int closed = std::fclose(f);
+                            if (!good || closed) return 2;
+                        }
+                    }
                     ++cases;
                     const bool same = std::memcmp(ha.data(), hb.data(), (size_t) T * n_out * 4) == 0;
                     bool pick = true, flag = true;

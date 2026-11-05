@@ -51,8 +51,8 @@ ConversationBuffer pattern(size_t n, uint8_t seed) {
     return b;
 }
 
-std::vector<uint8_t> bytes_of(size_t n, uint8_t seed) {
-    std::vector<uint8_t> v(n);
+CheckpointBytes bytes_of(size_t n, uint8_t seed) {
+    CheckpointBytes v(n);
     for (size_t i = 0; i < n; ++i) v[i] = uint8_t(i * 7u + seed);
     return v;
 }

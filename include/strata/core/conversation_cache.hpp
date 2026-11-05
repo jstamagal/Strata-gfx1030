@@ -9,6 +9,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <memory>
 #include <utility>
@@ -22,10 +24,30 @@ struct ConversationImageKey {
     bool operator==(const ConversationImageKey&) const = default;
 };
 
+// Owner b1330d32b: only checkpoint payloads opt into default initialization.
+// Every save / file read overwrites the complete payload before publishing it.
+// Explicit fill values and copies still construct their actual values. Pinning
+// is deliberately unchanged: HOST_IMMUNE already owns a persistent DMA buffer.
+inline bool checkpoint_recycle_on() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_CKPT_RECYCLE"); return e && std::strcmp(e, "1") == 0; }();
+    return on;
+}
+template<class T> struct CheckpointAllocator : std::allocator<T> {
+    template<class U> struct rebind { using other = CheckpointAllocator<U>; };
+    CheckpointAllocator() = default;
+    template<class U> CheckpointAllocator(const CheckpointAllocator<U>&) noexcept {}
+    template<class U> void construct(U* p) {
+        if (checkpoint_recycle_on()) ::new ((void*) p) U;
+        else ::new ((void*) p) U();
+    }
+    template<class U, class... A> void construct(U* p, A&&... a) { ::new ((void*) p) U(std::forward<A>(a)...); }
+};
+using CheckpointBytes = std::vector<uint8_t, CheckpointAllocator<uint8_t>>;
+
 struct ConversationCheckpoint {
     std::vector<int32_t> ids;
     std::vector<ConversationImageKey> imgs;
-    std::vector<uint8_t> gdn, ple, tails, dead, block_pos;
+    CheckpointBytes gdn, ple, tails, dead, block_pos;
     uint64_t used = 0; // upstream root-pinned/LRU checkpoint retention
     // STRATA_CKPT_VRAM_SLOTS: the tag of the device copy of `gdn` (0: none).  Set by conversation_checkpoint_save, the
     // only writer of a checkpoint's GDN bytes besides a whole copy (which keeps them equal, so it keeps the tag).
