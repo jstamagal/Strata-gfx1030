@@ -115,7 +115,10 @@ def tests():
                  '--write-reference' if v=='base' else '--check-reference',out/f'pf-{t}']
             txt=run(f'{v}-pf-{t}',cmd)
             refs=list(out.glob(f'pf-{t}.*.bin'))
-            if not refs: raise RuntimeError(f'{v}: prompt type {t} never ran')
+            if not refs:
+                if 'no kernel for it on this card' in txt:
+                    print('SKIP',v,'prompt type',t,'(no native prompt kernel for this type on gfx1030)',flush=True); continue
+                raise RuntimeError(f'{v}: prompt type {t} never ran')
             if v!='base':
                 counts=re.findall(r'MMQ parity \d+ outputs: (\d+) different bits',txt)
                 if len(counts)!=len(refs) or any(int(n) for n in counts):
