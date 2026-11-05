@@ -482,6 +482,61 @@ __device__ __forceinline__ void warp_first(float& bv, int& bi) {
     }
 }
 
+// #26812's portable two-stage shape. Keep Strata's order (lowest ID on ties, ignore NaNs and -inf;
+// zero if no candidate), not upstream's -FLT_MAX sentinel/strict-only tile merge. Penalty arithmetic is
+// unchanged; each tile has a small membership bitmap, but counts still come from the original history.
+constexpr int kArgTile = 8192;
+constexpr int kArgThreads = 256;
+__global__ void __launch_bounds__(kArgThreads)
+sampler_arg_tile_kernel(const float* __restrict__ logits, int nv, const int* __restrict__ history, int history_len,
+                        SamplerParams p, int nt, int2* __restrict__ partial) {
+    const int row = blockIdx.y, lo = blockIdx.x * kArgTile;
+    const int hi = lo + kArgTile < nv ? lo + kArgTile : nv;
+    const int* hrow = history ? history + (size_t) row * history_len : nullptr;
+    const int hlen = hrow ? max(0, min(p.penalty_last_n, history_len)) : 0;
+    if (hrow) hrow += history_len - hlen;
+    __shared__ unsigned bits[kArgTile / 32];
+    if (hlen > 0) {
+        bits[threadIdx.x] = 0;
+        __syncthreads();
+        for (int i = threadIdx.x; i < hlen; i += kArgThreads) {
+            const int v = hrow[i];
+            if (v >= lo && v < hi) atomicOr(&bits[(v - lo) >> 5], 1u << (v & 31));
+        }
+        __syncthreads();
+    }
+    float bv = __int_as_float(0xff800000u);
+    int bi = nv;
+    for (int v = lo + threadIdx.x; v < hi; v += kArgThreads) {
+        const int count = hlen && (bits[(v - lo) >> 5] & (1u << (v & 31))) ? history_count(hrow, hlen, v) : 0;
+        const float raw = logits[(size_t) row * nv + v];
+        const float x = apply_penalties(p.logit_bias ? raw + p.logit_bias[v] : raw, count, p);
+        if (x > bv) { bv = x; bi = v; }
+    }
+    warp_first(bv, bi);
+    __shared__ int2 waves[8];
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+    if (lane == 0) waves[wave] = make_int2(bi, __float_as_int(bv));
+    __syncthreads();
+    if (wave == 0) {
+        bv = lane < 8 ? __int_as_float(waves[lane].y) : __int_as_float(0xff800000u);
+        bi = lane < 8 ? waves[lane].x : nv;
+        warp_first(bv, bi);
+        if (lane == 0) partial[(size_t) row * nt + blockIdx.x] = make_int2(bi, __float_as_int(bv));
+    }
+}
+__global__ void __launch_bounds__(32)
+sampler_arg_merge_kernel(const int2* __restrict__ partial, int nt, int nv, int* __restrict__ out) {
+    float bv = __int_as_float(0xff800000u);
+    int bi = nv;
+    for (int i = threadIdx.x; i < nt; i += 32) {
+        const int2 c = partial[(size_t) blockIdx.x * nt + i];
+        take_first(bv, bi, __int_as_float(c.y), c.x);
+    }
+    warp_first(bv, bi);
+    if (threadIdx.x == 0) out[blockIdx.x] = bi < nv ? bi : 0;
+}
+
 /// **THE TAIL ON ONE WARP, WITH `sampler_kernel`'S ARITHMETIC.**  `sel_ids` / `sel_logit` (shared, `k` entries) are
 /// the top_k list in selection order; the 32 lanes of one warp call this and lane 0 writes `out[t]`.  The old tail
 /// ran on all 1,024 threads, each computing the same ~4k double `exp`s - FP64 issues at 1/64 of FP32 on GeForce.
@@ -1385,7 +1440,21 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
         }();
         // One block per token, 1,024 threads over the vocabulary.  See `sampler_greedy_kernel`.
         const int gthreads = 1024;
-        if (!(multi && shmem == 0 && !p.logit_bias && sample_greedy_cluster(logits, n_tokens, n_vocab, out, stream)))
+        const char* tile_env = std::getenv("STRATA_ARGMAX_PR26812");
+        const int nt = (n_vocab - 1) / kArgTile + 1;
+        int2* tiles = nullptr;
+        // Like the existing sampled split: never allocate during capture. Live post-window greedy calls are
+        // outside capture; head_wide's captured picks already use a fused multi-block reduction.
+        if (tile_env && tile_env[0] == '1' && tile_env[1] == '\0' && nt >= 4 && nt <= kSplitMaxBlocks &&
+            n_tokens <= kSplitMaxRows && !stream_capturing(stream))
+            tiles = split_scratch(stream, (size_t) (n_tokens > 16 ? n_tokens : 16) * nt);
+        if (tiles) {
+            static std::once_flag note;
+            std::call_once(note, [] { std::fprintf(stderr, "PRPORT argmax #26812: portable tiled greedy reduction enabled\n"); });
+            sampler_arg_tile_kernel<<<dim3((unsigned) nt, (unsigned) n_tokens), kArgThreads, 0, (cudaStream_t) stream>>>(
+                logits, n_vocab, history, history_len, p, nt, tiles);
+            sampler_arg_merge_kernel<<<(unsigned) n_tokens, 32, 0, (cudaStream_t) stream>>>(tiles, nt, n_vocab, out);
+        } else if (!(multi && shmem == 0 && !p.logit_bias && sample_greedy_cluster(logits, n_tokens, n_vocab, out, stream)))
             sampler_greedy_kernel<<<(unsigned) n_tokens, gthreads, shmem, (cudaStream_t) stream>>>(
                 logits, n_vocab, history, history_len, p, p.penalty_last_n, p.penalty_last_n, out);
     } else if (sampled_path() == SampledPath::Old) {
