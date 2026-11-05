@@ -1,0 +1,51 @@
+063bf7542446d28ca8f2c4fda4de8c794ce75c59c9bf71b44b6a223b94a743cc  /home/ronald_rump/Strata_donttouch/build-hip/strata
+mtpq_tgtcheck REDO (XXS arms, PLE from shard 1; coordinator 01:10) start 01:33
+mtpqt_rco_s2g_p1 code_async_batcher              1200 tok  135.7 tok/s drafts 658/805 4f656164848a
+mtpqt_rco_s2g_p1 code_rust_committed_ring        1200 tok  158.0 tok/s drafts 709/822 452d421a115c
+mtpqt_rco_s2g_p1 code_typescript_tool_dispatch   1200 tok  172.9 tok/s drafts 726/865 0bc5cfef3445
+mtpqt_rco_s2g_p1 json_multi_tool_result_merge    1200 tok  165.3 tok/s drafts 721/875 fd198f9588c5
+mtpqt_rco_s2g_p1 json_parallel_tool_plan         1200 tok  210.2 tok/s drafts 817/947 c7e2738bea18
+mtpqt_rco_s2g_p1 json_patch_tool_payload         1200 tok  154.2 tok/s drafts 752/877 a5a39b65cd05
+mtpqt_rco_s2g_p1 TOTAL 7200 tok 163.2 tok/s
+HARNESS_STATUS mtpqt_rco_s2g_p1 0
+mtpqt_ablxxs_s2g_p1 code_async_batcher              1200 tok  163.0 tok/s drafts 713/856 2ebd0f250dce
+mtpqt_ablxxs_s2g_p1 code_rust_committed_ring        1200 tok  162.9 tok/s drafts 696/805 c4bc945de813
+mtpqt_ablxxs_s2g_p1 code_typescript_tool_dispatch   1200 tok  145.8 tok/s drafts 681/802 5b2af3b85622
+mtpqt_ablxxs_s2g_p1 json_multi_tool_result_merge    1200 tok  153.6 tok/s drafts 689/787 793d9101d1bd
+mtpqt_ablxxs_s2g_p1 json_parallel_tool_plan         1200 tok  205.7 tok/s drafts 761/800 faa0705c8806
+mtpqt_ablxxs_s2g_p1 json_patch_tool_payload         1200 tok  182.1 tok/s drafts 722/801 59c96220e19b
+mtpqt_ablxxs_s2g_p1 TOTAL 7200 tok 166.7 tok/s
+HARNESS_STATUS mtpqt_ablxxs_s2g_p1 0
+mtpqt_ablxxs_s2g_p2 code_async_batcher              1200 tok  151.5 tok/s drafts 707/831 2ebd0f250dce
+mtpqt_ablxxs_s2g_p2 code_rust_committed_ring        1200 tok  165.9 tok/s drafts 692/790 c4bc945de813
+mtpqt_ablxxs_s2g_p2 code_typescript_tool_dispatch   1200 tok  159.4 tok/s drafts 674/777 5b2af3b85622
+mtpqt_ablxxs_s2g_p2 json_multi_tool_result_merge    1200 tok  164.9 tok/s drafts 688/764 793d9101d1bd
+mtpqt_ablxxs_s2g_p2 json_parallel_tool_plan         1200 tok  207.5 tok/s drafts 760/790 faa0705c8806
+mtpqt_ablxxs_s2g_p2 json_patch_tool_payload         1200 tok  184.9 tok/s drafts 742/853 59c96220e19b
+mtpqt_ablxxs_s2g_p2 TOTAL 7200 tok 170.5 tok/s
+HARNESS_STATUS mtpqt_ablxxs_s2g_p2 0
+mtpqt_rco_s2g_p2 code_async_batcher              1200 tok  149.1 tok/s drafts 658/805 4f656164848a
+mtpqt_rco_s2g_p2 code_rust_committed_ring        1200 tok  167.5 tok/s drafts 703/805 452d421a115c
+mtpqt_rco_s2g_p2 code_typescript_tool_dispatch   1200 tok  173.4 tok/s drafts 723/866 0bc5cfef3445
+mtpqt_rco_s2g_p2 json_multi_tool_result_merge    1200 tok  165.7 tok/s drafts 721/873 fd198f9588c5
+mtpqt_rco_s2g_p2 json_parallel_tool_plan         1200 tok  210.9 tok/s drafts 817/944 c7e2738bea18
+mtpqt_rco_s2g_p2 json_patch_tool_payload         1200 tok  180.9 tok/s drafts 752/881 a5a39b65cd05
+mtpqt_rco_s2g_p2 TOTAL 7200 tok 172.7 tok/s
+HARNESS_STATUS mtpqt_rco_s2g_p2 0
+== per case: tok/rd (tokens / rounds) and per-step accept (accepted / drafted), pass 1 / pass 2
+case                                            abl_s2g                ud4_s2g                 abl_rt                 ud4_rt                rco_s2g             ablxxs_s2g
+code_async_batcher               2.105/2.102 0.791/0.788 2.041/2.138 0.771/0.805 2.055/2.055 0.773/0.774 2.495/2.643 0.828/0.856 2.214/2.214 0.817/0.817 2.464/2.434 0.833/0.851
+code_rust_committed_ring         2.386/2.386 0.854/0.859 2.353/2.429 0.871/0.866 2.317/2.317 0.856/0.856 2.281/2.128 0.810/0.801 2.444/2.414 0.863/0.873 2.381/2.362 0.865/0.876
+code_typescript_tool_dispatch    2.400/2.390 0.842/0.836 2.459/2.312 0.862/0.833 2.381/2.381 0.838/0.838 2.264/2.390 0.819/0.860 2.532/2.516 0.839/0.835 2.312/2.281 0.849/0.867
+json_multi_tool_result_merge     2.429/2.344 0.826/0.906 2.286/2.312 0.874/0.917 2.372/2.330 0.848/0.878 2.303/2.290 0.818/0.912 2.505/2.505 0.824/0.826 2.348/2.344 0.875/0.901
+json_parallel_tool_plan          3.333/2.643 0.843/0.938 2.709/2.784 0.946/0.866 2.620/2.620 0.924/0.938 2.970/2.791 0.848/0.882 3.133/3.133 0.863/0.865 2.733/2.727 0.951/0.962
+json_patch_tool_payload          2.128/2.102 0.795/0.828 2.027/2.326 0.800/0.839 2.030/2.030 0.796/0.796 1.917/2.139 0.743/0.816 2.679/2.679 0.857/0.854 2.510/2.620 0.901/0.870
+
+== pooled over cases and passes (vs abl with the same drafter)
+abl_s2g      tok/rd 2.359 (+0.0% vs abl)  per-step accept 0.842  residency: strata serve: layer split: 100% of the experts resident, the prompt path's streamed ring 96 slots | strata serve: layer split: 100% of the experts resident, the prompt path's streamed ring 96 slots
+ud4_s2g      tok/rd 2.330 (-1.2% vs abl)  per-step accept 0.855  residency: ? | ?
+abl_rt       tok/rd 2.275 (+0.0% vs abl)  per-step accept 0.843  residency: strata serve: layer split: 100% of the experts resident, the prompt path's streamed ring 96 slots | strata serve: layer split: 100% of the experts resident, the prompt path's streamed ring 96 slots
+ud4_rt       tok/rd 2.352 (+3.4% vs abl)  per-step accept 0.833  residency: ? | ?
+rco_s2g      tok/rd 2.552 (+8.2% vs abl)  per-step accept 0.845  residency: strata serve: layer split: 100% of the experts resident, the prompt path's streamed ring 96 slots | strata serve: layer split: 100% of the experts resident, the prompt path's streamed ring 96 slots
+ablxxs_s2g   tok/rd 2.451 (+3.9% vs abl)  per-step accept 0.883  residency: strata serve: layer split: 100% of the experts resident, the prompt path's streamed ring 96 slots | strata serve: layer split: 100% of the experts resident, the prompt path's streamed ring 96 slots
+mtpq_tgtcheck end 01:44
