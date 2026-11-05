@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <mutex>
 #include <utility>
+#include <type_traits>
 #include <vector>
 
 namespace strata::kernels {
@@ -73,7 +74,34 @@ void check(const char* what) {
     if (e != cudaSuccess) { std::fprintf(stderr, "%s: %s\n", what, cudaGetErrorString(e)); std::exit(1); }
 }
 
+// PR #3226: only communication through LDS is ordered here. Global inputs are immutable for the launch;
+// global results are consumed after kernel completion, not by another block at these barriers.
+static bool gdn_pr3226() {
+    const char* e = std::getenv("STRATA_GDN_PR3226");
+    const bool on = e && e[0] == '1' && e[1] == '\0';
+    if (on) {
+        static std::once_flag note;
+        std::call_once(note, [] { std::fprintf(stderr, "PRPORT GDN #3226: LDS-only barriers + recurrence staging enabled\n"); });
+    }
+    return on;
+}
+template <typename F>
+void gdn_launch(F f) {
+    if (gdn_pr3226()) f(std::true_type{});
+    else f(std::false_type{});
+}
+template <bool OPT>
+__device__ __forceinline__ void vk_sync_lds() {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1030__)
+    if constexpr (OPT) asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+    else __syncthreads();
+#else
+    __syncthreads();
+#endif
+}
+
 // `commit` (one token): the history then keeps it - [hist1, hist2, x_0], each thread its channel's, after reading them
+template <bool OPT = false>
 __device__ __forceinline__ void gdn_conv_l2_body(const int bx, const int by, float* hist, const float* __restrict__ qkv,
                                                               const float* __restrict__ w, float* __restrict__ h,
                                                               int C, int qk_heads, float eps, int t_begin, bool commit) {
@@ -99,17 +127,18 @@ __device__ __forceinline__ void gdn_conv_l2_body(const int bx, const int by, flo
         float sq = y * y;
         for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
         if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = sq;
-        __syncthreads();
+        vk_sync_lds<OPT>();
         const float ss = part[0] + part[1] + part[2] + part[3];
         y *= rsqrtf(ss + eps);
     }
     h[(size_t) t * C + c] = y;
 }
 
+template <bool OPT>
 __global__ void __launch_bounds__(S) gdn_conv_l2_multi_kernel(float* hist, const float* __restrict__ qkv,
                                                               const float* __restrict__ w, float* __restrict__ h,
                                                               int C, int qk_heads, float eps, int t_begin, bool commit) {
-    gdn_conv_l2_body(blockIdx.x, blockIdx.y, hist, qkv, w, h, C, qk_heads, eps, t_begin, commit);
+    gdn_conv_l2_body<OPT>(blockIdx.x, blockIdx.y, hist, qkv, w, h, C, qk_heads, eps, t_begin, commit);
 }
 
 __global__ void gdn_conv_commit_kernel(float* __restrict__ hist, const float* __restrict__ qkv, int C,
@@ -219,7 +248,7 @@ __global__ void __launch_bounds__(64) gdn_ab_multi_kernel(const float* __restric
 // 143-amdk (STRATA_FUSE_CONVAB): the conv + L2 norm and the a/b projections in ONE launch.  They read different inputs (the qkv
 // projection and the layer input) and write different outputs, so they only share a node: blocks [0, conv) run the conv body,
 // the following blocks (token row 0 only) the a/b body, each exactly as its own kernel.
-template <int MAX_T, bool EXACT_T>
+template <int MAX_T, bool EXACT_T, bool OPT>
 __global__ void __launch_bounds__(S) gdn_conv_ab_kernel(int conv_blocks, float* hist, const float* __restrict__ qkv,
                                                         const float* __restrict__ w, float* __restrict__ h, int C, int qk_heads,
                                                         float eps, int t_begin, bool commit, const float* __restrict__ x,
@@ -228,7 +257,7 @@ __global__ void __launch_bounds__(S) gdn_conv_ab_kernel(int conv_blocks, float* 
                                                         float* __restrict__ gate, float* __restrict__ beta, int n, int h_v, int T) {
     const int ab_blocks = (2 * h_v + 1) / 2;   // the a/b blocks first: their dot chain is the longer one, so it starts with the first wave
     if ((int) blockIdx.x >= ab_blocks) {
-        gdn_conv_l2_body((int) blockIdx.x - ab_blocks, (int) blockIdx.y, hist, qkv, w, h, C, qk_heads, eps, t_begin, commit);
+        gdn_conv_l2_body<OPT>((int) blockIdx.x - ab_blocks, (int) blockIdx.y, hist, qkv, w, h, C, qk_heads, eps, t_begin, commit);
     } else if (blockIdx.y == 0 && threadIdx.x < 64) {
         gdn_ab_body<MAX_T, EXACT_T>((int) blockIdx.x, x, wa, wb, dt, ssm_a, gate, beta, n, h_v, T);
     }
@@ -238,11 +267,12 @@ __global__ void __launch_bounds__(S) gdn_conv_ab_kernel(int conv_blocks, float* 
 // (48 * 4 = 192 blocks of 128 threads across all SMs, vs 48 blocks of 512 threads), with no sq/o/norm/z/y work.
 // DBG (STRATA_DBG_GDN=1, #937): a window count the launch never allowed (n_keep is read from device memory; n_max is the
 // rows the window holds) is reported and the commit skipped, where the fault would be a memory-aperture violation
+template <bool OPT>
 __device__ __forceinline__ void gdn_step_commit_body(float* __restrict__ state, const float* __restrict__ hbuf, int C,
                                                      const float* __restrict__ gate, const float* __restrict__ beta,
                                                      int h_k, int h_v, int n);
 
-template <bool DBG>
+template <bool DBG, bool OPT>
 __global__ void __launch_bounds__(32 * RG) gdn_step_commit_kernel(float* __restrict__ state,
                                                                   const float* __restrict__ hbuf, int C,
                                                                   const float* __restrict__ gate,
@@ -256,11 +286,12 @@ __global__ void __launch_bounds__(32 * RG) gdn_step_commit_kernel(float* __restr
             printf("strata DBG: gdn_step_commit: n_keep %d is past the window's %d rows: commit skipped (#937)\n", n, n_max);
         return;
     }
-    gdn_step_commit_body(state, hbuf, C, gate, beta, h_k, h_v, n);
+    gdn_step_commit_body<OPT>(state, hbuf, C, gate, beta, h_k, h_v, n);
 }
 
 // engine-latency: gdn_step_commit_kernel for every GDN layer of the commit in one launch (blockIdx.z = the layer); each
 // layer's blocks run gdn_step_commit_body on that layer's state and rows, exactly as its own launch did
+template <bool OPT>
 __global__ void __launch_bounds__(32 * RG) gdn_step_commit_layers_kernel(float* __restrict__ state, long long state_stride,
                                                                          const float* __restrict__ hbuf, long long h_stride,
                                                                          int C, const float* __restrict__ gate,
@@ -269,8 +300,8 @@ __global__ void __launch_bounds__(32 * RG) gdn_step_commit_layers_kernel(float* 
     const int n = *n_keep;
     if (n <= 0) return;
     const long long z = blockIdx.z;
-    gdn_step_commit_body(state + z * state_stride, hbuf + z * h_stride, C, gate + z * gb_stride, beta + z * gb_stride, h_k,
-                         h_v, n);
+    gdn_step_commit_body<OPT>(state + z * state_stride, hbuf + z * h_stride, C, gate + z * gb_stride, beta + z * gb_stride, h_k,
+                              h_v, n);
 }
 
 // engine-latency: gdn_conv_commit_kernel for every GDN layer in one launch (blockIdx.y = the layer)
@@ -293,6 +324,7 @@ __global__ void gdn_conv_commit_layers_kernel(float* __restrict__ hist0, long lo
     hist[c * 3 + 2] = seq[2];
 }
 
+template <bool OPT>
 __device__ __forceinline__ void gdn_step_commit_body(float* __restrict__ state, const float* __restrict__ hbuf, int C,
                                                      const float* __restrict__ gate, const float* __restrict__ beta,
                                                      int h_k, int h_v, int n) {
@@ -312,15 +344,15 @@ __device__ __forceinline__ void gdn_step_commit_body(float* __restrict__ state, 
     for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
     for (int t = 0; t < n; ++t) {
         const float* ht = hbuf + (size_t) t * C;
-        __syncthreads();
+        vk_sync_lds<OPT>();
         sk[tid] = ht[qk + qh * S + tid];
-        __syncthreads();
+        vk_sync_lds<OPT>();
         const float g = __expf(gate[(size_t) t * h_v + head]);
         float kv = 0.0f;
 #pragma unroll
         for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[rg * RPG + r], kv);
         red[rg][col_local] = kv;
-        __syncthreads();
+        vk_sync_lds<OPT>();
         const float kv_col = red[0][col_local] + red[1][col_local] + red[2][col_local] + red[3][col_local];
         const float delta = (ht[2 * qk + head * S + col] - g * kv_col) * beta[(size_t) t * h_v + head];
 #pragma unroll
@@ -348,7 +380,7 @@ __device__ __forceinline__ void gdn_q8_1_store(GdnQ81* __restrict__ xq, size_t i
     if (idx % 32 == 0) xq[idx / 32].ds = q8_1_ds(d, sum);   // #606: clamped (the QFUSE path bypassed the finite helper)
 }
 
-template <bool ALL_OUT, bool Q>
+template <bool ALL_OUT, bool Q, bool OPT>
 __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __restrict__ state,
                                                                      const float* __restrict__ hbuf, int C,
                                                                      const float* __restrict__ gate,
@@ -380,22 +412,37 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
     const int qk = S * h_k;             // q at [0, qk), k at [qk, 2qk), v at [2qk, ...)
     const int value_dim = S * h_v;
     const int n = ALL_OUT ? T : (n_keep ? *n_keep : T);
-    if (n > 0) {
-        if (rg == 0) sk[0][col] = hbuf[qk + qh * S + col];
-        else if (rg == 1 && (ALL_OUT || 0 >= t_out_begin)) sq[0][col] = hbuf[qh * S + col];
+    if constexpr (!OPT) {
+        if (n > 0) {
+            if (rg == 0) sk[0][col] = hbuf[qk + qh * S + col];
+            else if (rg == 1 && (ALL_OUT || 0 >= t_out_begin)) sq[0][col] = hbuf[qh * S + col];
+        }
     }
-    const float gam = (rg == 0) ? gamma[col] : 0.0f;
     float s[RPG];
     float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
     const size_t row_stride = (size_t) h_v * S;
 #pragma unroll
     for (int r = 0; r < RPG; ++r) s[r] = ALL_OUT ? __ldg(&base[r * row_stride]) : base[r * row_stride];
+    const float gam = (rg == 0) ? gamma[col] : 0.0f;
+    if constexpr (OPT) {
+        if (n > 0 && (rg == 0 || (rg == 1 && (ALL_OUT || 0 >= t_out_begin)))) {
+            const float kq0 = hbuf[(rg == 0 ? qk : 0) + qh * S + col];
+            if (rg == 0) sk[0][col] = kq0;
+            else sq[0][col] = kq0;
+        }
+    }
     for (int t = 0; t < n; ++t) {
         const int cur = t & 1, nxt = (t + 1) & 1;
         const float* ht = hbuf + (size_t) t * C;
         const bool need_out = ALL_OUT || (t >= t_out_begin);
-        __syncthreads();
-        if (t + 1 < n) {
+        vk_sync_lds<OPT>();
+        const bool load_kq = t + 1 < n && (rg == 0 || (rg == 1 && (ALL_OUT || t + 1 >= t_out_begin)));
+        float kq_next = 0.0f, vt = 0.0f, bt = 0.0f;
+        if constexpr (OPT) {
+            if (load_kq) kq_next = ht[C + (rg == 0 ? qk : 0) + qh * S + col];
+            vt = ht[2 * qk + head * S + col];
+            bt = beta[(size_t) t * h_v + head];
+        } else if (t + 1 < n) {
             const float* ht_next = ht + C;
             const bool need_next = ALL_OUT || (t + 1 >= t_out_begin);
             if (rg == 0) sk[nxt][col] = ht_next[qk + qh * S + col];
@@ -406,9 +453,16 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
 #pragma unroll
         for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[cur][rg * RPG + r], kv);
         red_kv[rg][col] = kv;
-        __syncthreads();
+        if constexpr (OPT) {
+            if (load_kq) {
+                if (rg == 0) sk[nxt][col] = kq_next;
+                else sq[nxt][col] = kq_next;
+            }
+        }
+        vk_sync_lds<OPT>();
         const float kv_col = red_kv[0][col] + red_kv[1][col] + red_kv[2][col] + red_kv[3][col];
-        const float delta = (ht[2 * qk + head * S + col] - g * kv_col) * beta[(size_t) t * h_v + head];
+        const float delta = OPT ? (vt - g * kv_col) * bt :
+            (ht[2 * qk + head * S + col] - g * kv_col) * beta[(size_t) t * h_v + head];
         if (!need_out) {
 #pragma unroll
             for (int r = 0; r < RPG; ++r) s[r] = fmaf(g, s[r], sk[cur][rg * RPG + r] * delta);
@@ -421,7 +475,7 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
             o = fmaf(s[r], sq[cur][rg * RPG + r], o);
         }
         red_o[rg][col] = o;
-        __syncthreads();
+        vk_sync_lds<OPT>();
         float oc = 0.0f, sq_part = 0.0f;
         if (rg == 0) {
             oc = (red_o[0][col] + red_o[1][col] + red_o[2][col] + red_o[3][col]) * rsqrtf((float) S);
@@ -431,7 +485,7 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
         // gfx1151 gave another rounding for 3% of the outputs (gdn_parity section 5 on Aurora)
         for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += __shfl_xor_sync(0xffffffffu, sq_part, o2);
         if (rg == 0 && (col & 31) == 0) wsum[col >> 5] = sq_part;
-        __syncthreads();
+        vk_sync_lds<OPT>();
         if (rg == 0) {
             const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
             const float scale = rsqrtf(ss / (float) S + eps);
@@ -455,7 +509,7 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
 // first two warps), with gdn_ab_body's lane order, shuffles and epilogue.  It stores them where the three kernels did
 // (the commit graph reads h, gate and beta; the q/k rows only by the head that owns that k-head) and keeps them in
 // shared memory, where the recurrence then reads them instead of from global memory: every output is the same value.
-template <bool Q>
+template <bool Q, bool OPT>
 __global__ void __launch_bounds__(S * RG) gdn_fused_step_kernel(float* __restrict__ state, const float* __restrict__ hist,
                                                                 const float* __restrict__ qkv,
                                                                 const float* __restrict__ conv_w, float* __restrict__ hbuf,
@@ -553,7 +607,7 @@ __global__ void __launch_bounds__(S * RG) gdn_fused_step_kernel(float* __restric
             }
         }
     }
-    __syncthreads();
+    vk_sync_lds<OPT>();
     if (rg < 3) {
         const bool own = rg == 2 || head == qh;   // the q/k rows of a k-head are stored by one of its heads
         const int c = rg == 0 ? qh * S + col : rg == 1 ? qk + qh * S + col : 2 * qk + head * S + col;
@@ -569,7 +623,7 @@ __global__ void __launch_bounds__(S * RG) gdn_fused_step_kernel(float* __restric
             (rg == 0 ? hq : rg == 1 ? hk : hv)[t][col] = yy;
         }
     }
-    __syncthreads();
+    vk_sync_lds<OPT>();
     // ---- gdn_step_norm_multi_kernel<true, Q> with h, gate and beta from shared memory
     const float gam = (rg == 0) ? gamma[col] : 0.0f;
     float s[RPG];
@@ -578,13 +632,13 @@ __global__ void __launch_bounds__(S * RG) gdn_fused_step_kernel(float* __restric
 #pragma unroll
     for (int r = 0; r < RPG; ++r) s[r] = __ldg(&base[r * row_stride]);
     for (int t = 0; t < T; ++t) {
-        __syncthreads();
+        vk_sync_lds<OPT>();
         const float g = __expf(s_g[t]);
         float kv = 0.0f;
 #pragma unroll
         for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], hk[t][rg * RPG + r], kv);
         red_kv[rg][col] = kv;
-        __syncthreads();
+        vk_sync_lds<OPT>();
         const float kv_col = red_kv[0][col] + red_kv[1][col] + red_kv[2][col] + red_kv[3][col];
         const float delta = (hv[t][col] - g * kv_col) * s_b[t];
         float o = 0.0f;
@@ -594,7 +648,7 @@ __global__ void __launch_bounds__(S * RG) gdn_fused_step_kernel(float* __restric
             o = fmaf(s[r], hq[t][rg * RPG + r], o);
         }
         red_o[rg][col] = o;
-        __syncthreads();
+        vk_sync_lds<OPT>();
         float oc = 0.0f, sq_part = 0.0f;
         if (rg == 0) {
             oc = (red_o[0][col] + red_o[1][col] + red_o[2][col] + red_o[3][col]) * rsqrtf((float) S);
@@ -602,7 +656,7 @@ __global__ void __launch_bounds__(S * RG) gdn_fused_step_kernel(float* __restric
         }
         for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += __shfl_xor_sync(0xffffffffu, sq_part, o2);
         if (rg == 0 && (col & 31) == 0) wsum[col >> 5] = sq_part;
-        __syncthreads();
+        vk_sync_lds<OPT>();
         if (rg == 0) {
             const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
             const float scale = rsqrtf(ss / (float) S + eps);
@@ -1321,8 +1375,10 @@ void gdn_conv_l2_multi(const float* history, const float* qkv, const float* conv
         std::fprintf(stderr, "gdn_conv_l2_multi: invalid arguments\n");
         std::exit(1);
     }
-    gdn_conv_l2_multi_kernel<<<dim3((unsigned) (channels / S), (unsigned) n_tok), S, 0, (cudaStream_t) stream>>>(
-        const_cast<float*>(history), qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit);
+    gdn_launch([&](auto opt) {
+        gdn_conv_l2_multi_kernel<decltype(opt)::value><<<dim3((unsigned) (channels / S), (unsigned) n_tok), S, 0, (cudaStream_t) stream>>>(
+            const_cast<float*>(history), qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit);
+    });
     check("gdn_conv_l2_multi");
 }
 
@@ -1339,16 +1395,19 @@ void gdn_conv_ab_multi(const float* history, const float* qkv, const float* conv
     const dim3 grid((unsigned) (conv_blocks + ab_blocks), (unsigned) n_tok);
     cudaStream_t st = (cudaStream_t) stream;
     float* hist = const_cast<float*>(history);
-    switch (n_tok) {
-        case 1: gdn_conv_ab_kernel<1, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
-        case 2: gdn_conv_ab_kernel<2, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
-        case 3: gdn_conv_ab_kernel<3, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
-        case 4: gdn_conv_ab_kernel<4, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
-        case 5: gdn_conv_ab_kernel<5, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
-        case 6: gdn_conv_ab_kernel<6, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
-        case 7: case 8: gdn_conv_ab_kernel<kVerifyNarrowT, false><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
-        default: gdn_conv_ab_kernel<kVerifyMaxT, false><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
-    }
+    gdn_launch([&](auto opt) {
+        constexpr bool OPT = decltype(opt)::value;
+        switch (n_tok) {
+            case 1: gdn_conv_ab_kernel<1, true, OPT><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
+            case 2: gdn_conv_ab_kernel<2, true, OPT><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
+            case 3: gdn_conv_ab_kernel<3, true, OPT><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
+            case 4: gdn_conv_ab_kernel<4, true, OPT><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
+            case 5: gdn_conv_ab_kernel<5, true, OPT><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
+            case 6: gdn_conv_ab_kernel<6, true, OPT><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
+            case 7: case 8: gdn_conv_ab_kernel<kVerifyNarrowT, false, OPT><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
+            default: gdn_conv_ab_kernel<kVerifyMaxT, false, OPT><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
+        }
+    });
     check("gdn_conv_ab_multi");
 }
 
@@ -1375,9 +1434,11 @@ bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, con
     cudaStream_t st = (cudaStream_t) stream;
     gdn_conv_commit_layers_kernel<<<dim3((unsigned) ((conv_channels + 255) / 256), (unsigned) n_layers), 256, 0, st>>>(
         state + conv_off, (long long) state_stride, qkv, (long long) qkv_stride, conv_channels, n_keep);
-    gdn_step_commit_layers_kernel<<<dim3((unsigned) h_v, 4u, (unsigned) n_layers), dim3(32, RG), 0, st>>>(
-        state, (long long) state_stride, h, (long long) h_stride, conv_channels, gate, beta, (long long) gb_stride, h_k, h_v,
-        n_keep);
+    gdn_launch([&](auto opt) {
+        gdn_step_commit_layers_kernel<decltype(opt)::value><<<dim3((unsigned) h_v, 4u, (unsigned) n_layers), dim3(32, RG), 0, st>>>(
+            state, (long long) state_stride, h, (long long) h_stride, conv_channels, gate, beta, (long long) gb_stride, h_k, h_v,
+            n_keep);
+    });
     check("gdn_commit_layers");
     return true;
 }
@@ -1438,12 +1499,15 @@ void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_chan
     const dim3 g1((unsigned) h_v, (unsigned) groups.n), b1(S, RG);
     // the kernel gdn_step_norm_multi picks for these calls: a window's rows (all outputs, no keep) or a commit of
     // one-row groups (keep, t_out_begin 0)
-    if (commit)
-        gdn_step_norm_multi_kernel<false, false><<<g1, b1, 0, (cudaStream_t) stream>>>(
-            nullptr, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, 0, nullptr, 0, nullptr, groups);
-    else
-        gdn_step_norm_multi_kernel<true, false><<<g1, b1, 0, (cudaStream_t) stream>>>(
-            nullptr, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, 0, nullptr, 0, nullptr, groups);
+    gdn_launch([&](auto opt) {
+        constexpr bool OPT = decltype(opt)::value;
+        if (commit)
+            gdn_step_norm_multi_kernel<false, false, OPT><<<g1, b1, 0, (cudaStream_t) stream>>>(
+                nullptr, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, 0, nullptr, 0, nullptr, groups);
+        else
+            gdn_step_norm_multi_kernel<true, false, OPT><<<g1, b1, 0, (cudaStream_t) stream>>>(
+                nullptr, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, 0, nullptr, 0, nullptr, groups);
+    });
     check("gdn_step_norm_groups");
 }
 
@@ -1484,29 +1548,32 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
         const char* e = std::getenv("STRATA_GDN_COMMIT_SPLIT");
         return !e || e[0] != '0';
     }();
-    if (commit_split && n_keep != nullptr && t_out_begin >= n_tok) {
-        static const bool dbg = [] { const char* e = std::getenv("STRATA_DBG_GDN"); return e && e[0] == '1'; }();
-        if (dbg) gdn_step_commit_kernel<true><<<dim3((unsigned) h_v, 4u), dim3(32, RG), 0, (cudaStream_t) stream>>>(
-            state, h, conv_channels, gate, beta, h_k, h_v, n_keep, n_tok);
-        else gdn_step_commit_kernel<false><<<dim3((unsigned) h_v, 4u), dim3(32, RG), 0, (cudaStream_t) stream>>>(
-            state, h, conv_channels, gate, beta, h_k, h_v, n_keep, n_tok);
-        check("gdn_step_commit");
-        return;
-    }
-    const dim3 g1((unsigned) h_v), b1(S, RG);
-    const bool all_out = n_keep == nullptr && t_out_begin <= 0;
-    if (xq && t_out_begin < n_tok) {
-        if (all_out) gdn_step_norm_multi_kernel<true, true><<<g1, b1, 0, (cudaStream_t) stream>>>(
-            state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, nullptr, 0, xq);
-        else gdn_step_norm_multi_kernel<false, true><<<g1, b1, 0, (cudaStream_t) stream>>>(
-            state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep, t_out_begin, xq);
-    } else if (all_out) {
-        gdn_step_norm_multi_kernel<true, false><<<g1, b1, 0, (cudaStream_t) stream>>>(
-            state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, nullptr, 0, nullptr);
-    } else {
-        gdn_step_norm_multi_kernel<false, false><<<g1, b1, 0, (cudaStream_t) stream>>>(
-            state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep, t_out_begin, nullptr);
-    }
+    gdn_launch([&](auto opt) {
+        constexpr bool OPT = decltype(opt)::value;
+        if (commit_split && n_keep != nullptr && t_out_begin >= n_tok) {
+            static const bool dbg = [] { const char* e = std::getenv("STRATA_DBG_GDN"); return e && e[0] == '1'; }();
+            if (dbg) gdn_step_commit_kernel<true, OPT><<<dim3((unsigned) h_v, 4u), dim3(32, RG), 0, (cudaStream_t) stream>>>(
+                state, h, conv_channels, gate, beta, h_k, h_v, n_keep, n_tok);
+            else gdn_step_commit_kernel<false, OPT><<<dim3((unsigned) h_v, 4u), dim3(32, RG), 0, (cudaStream_t) stream>>>(
+                state, h, conv_channels, gate, beta, h_k, h_v, n_keep, n_tok);
+            check("gdn_step_commit");
+            return;
+        }
+        const dim3 g1((unsigned) h_v), b1(S, RG);
+        const bool all_out = n_keep == nullptr && t_out_begin <= 0;
+        if (xq && t_out_begin < n_tok) {
+            if (all_out) gdn_step_norm_multi_kernel<true, true, OPT><<<g1, b1, 0, (cudaStream_t) stream>>>(
+                state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, nullptr, 0, xq);
+            else gdn_step_norm_multi_kernel<false, true, OPT><<<g1, b1, 0, (cudaStream_t) stream>>>(
+                state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep, t_out_begin, xq);
+        } else if (all_out) {
+            gdn_step_norm_multi_kernel<true, false, OPT><<<g1, b1, 0, (cudaStream_t) stream>>>(
+                state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, nullptr, 0, nullptr);
+        } else {
+            gdn_step_norm_multi_kernel<false, false, OPT><<<g1, b1, 0, (cudaStream_t) stream>>>(
+                state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep, t_out_begin, nullptr);
+        }
+    });
     check("gdn_step_norm_multi");
 }
 
@@ -1522,12 +1589,15 @@ bool gdn_fused_step(float* state, const float* history, const float* qkv, const 
         return false;
     GdnQ81* const xq = static_cast<GdnQ81*>(xq_out);
     const dim3 g1((unsigned) h_v), b1(S, RG);
-    if (xq) gdn_fused_step_kernel<true><<<g1, b1, 0, (cudaStream_t) stream>>>(
-        state, history, qkv, conv_w, h, conv_channels, eps_l2, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, z, gamma,
-        eps, y, h_k, h_v, n_tok, xq);
-    else gdn_fused_step_kernel<false><<<g1, b1, 0, (cudaStream_t) stream>>>(
-        state, history, qkv, conv_w, h, conv_channels, eps_l2, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, z, gamma,
-        eps, y, h_k, h_v, n_tok, nullptr);
+    gdn_launch([&](auto opt) {
+        constexpr bool OPT = decltype(opt)::value;
+        if (xq) gdn_fused_step_kernel<true, OPT><<<g1, b1, 0, (cudaStream_t) stream>>>(
+            state, history, qkv, conv_w, h, conv_channels, eps_l2, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, z, gamma,
+            eps, y, h_k, h_v, n_tok, xq);
+        else gdn_fused_step_kernel<false, OPT><<<g1, b1, 0, (cudaStream_t) stream>>>(
+            state, history, qkv, conv_w, h, conv_channels, eps_l2, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, z, gamma,
+            eps, y, h_k, h_v, n_tok, nullptr);
+    });
     check("gdn_fused_step");
     return true;
 }
