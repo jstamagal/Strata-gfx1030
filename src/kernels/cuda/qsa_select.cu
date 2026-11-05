@@ -2262,7 +2262,8 @@ bool qsa_block_scores_two_pass(const float* pooled, const float* dead, const flo
     const uint64_t need = qsa_two_pass_scratch_bytes(nq, max_blocks);
     static const int64_t min_blocks = [] { const char* e = std::getenv("STRATA_SELECT_TWO_PASS_MIN"); return e ? std::max<int64_t>(1, std::atoll(e)) : (int64_t) 4096; }();
     const char* simt = std::getenv("STRATA_SELECT_SIMT");
-    if (!need || !scratch || scratch_bytes < need || !sel_gfx103_device() ||
+    static const int64_t alt_min = [] { const char* e = std::getenv("STRATA_SELECT_ALT_MIN_TOKENS"); return e ? std::max<int64_t>(0, std::atoll(e)) : (int64_t) 0; }();
+    if (!need || !scratch || scratch_bytes < need || !sel_gfx103_device() || active_blocks*R < alt_min ||
         !simt || (simt[0] != '1' && simt[0] != '2') ||
         std::getenv("STRATA_SELECT_OLD") || s.idx_dim != 128 || s.idx_n_head != 4 || s.idx_block != 4 ||
         active_blocks < min_blocks || active_blocks > max_blocks) return false;
