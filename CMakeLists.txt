@@ -2790,8 +2790,11 @@ if(STRATA_NATIVE_EXPERTS)
       src/prefill/moe_fused_iq.cu
       src/prefill/moe_q4.cu
       src/prefill/moe_f16_kq.cu
+      src/prefill/mmq_reg_stage.cu
       src/prefill/ggml_cuda_host.cu
       "${_strata_quantize_cu}")
+    include(cmake/strata_mmq_reg_stage.cmake)
+    strata_mmq_reg_stage("${_strata_mmq}" "${CMAKE_BINARY_DIR}/prport3-mmq")
     if(STRATA_MMQ_KQUANTS)
       # the same K-quant instances as the CUDA branch: on HIP they serve the dense GGUF projections
       # of Gemm::native (STRATA_DENSE_MMQ=1), the mixed-quant packs' attention/PLE tensors
@@ -2830,6 +2833,7 @@ if(STRATA_NATIVE_EXPERTS)
     set_source_files_properties(src/prefill/moe_fused.cu src/prefill/moe_fused_iq.cu src/prefill/moe_q4.cu src/prefill/moe_f16_kq.cu
                                 PROPERTIES INCLUDE_DIRECTORIES "${STRATA_HIP_COMPAT_INCLUDE_DIR}")
     add_library(strata_mmq STATIC ${_strata_mmq_sources})
+    target_include_directories(strata_mmq PRIVATE "${CMAKE_BINARY_DIR}")
     target_include_directories(strata_mmq
       PRIVATE "${_strata_gg}/include" "${_strata_gg}/src" "${_strata_mmq}"
       PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -2880,6 +2884,11 @@ if(STRATA_NATIVE_EXPERTS)
     add_executable(hip_prefill_expert_bench tests/hip/prefill_expert_bench.cpp)
     target_include_directories(hip_prefill_expert_bench PRIVATE "${_strata_gg}/include")
     target_link_libraries(hip_prefill_expert_bench PRIVATE strata_mmq ggml-base strata_hip_runtime)
+    add_executable(prport3_bound_test tests/prefill/qsa_int8_bound_test.cpp)
+    add_executable(prport3_tile_test tests/prefill/prompt_tile_test.cpp)
+    target_include_directories(prport3_tile_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/prefill")
+    add_executable(prport3_qsa_bench tests/hip/prefill_two_pass_bench.cpp)
+    target_link_libraries(prport3_qsa_bench PRIVATE strata_kernels strata_hip_runtime)
     # Fresh MMQ outputs, then an all-output comparison on the same q8_1 inputs.
     # Fixtures order the processes: each environment switch is cached.
     foreach(_iq_type IN ITEMS 22 18 21)

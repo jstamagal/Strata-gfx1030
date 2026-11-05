@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include "strata/kernels/qsa_select.hpp"
+#include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/amd_community.hpp"
 
@@ -597,6 +598,8 @@ static bool block_scores_simt(const float* pooled, const float* dead, const floa
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores (simt): %s\n", cudaGetErrorString(e)); std::exit(1); }
     return true;
 }
+
+#include "qsa_select_two_pass.cuh"
 
 // block_scores_simt_kernel with larger tiles (QT queries x NB blocks, RI x CJ products per thread) and the next K
 // chunk's loads in registers while the current one is used.  Every (row, block) dot is the same fmaf chain over
@@ -2238,6 +2241,73 @@ void qsa_block_scores_rows(const QsaScoreRows& rows, const float* q_idx, const i
                                                                                  max_blocks, scores, early, rows);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_rows: %s\n", cudaGetErrorString(e)); std::exit(1); }
+}
+
+uint64_t qsa_two_pass_scratch_bytes(int64_t nq, int64_t max_blocks) {
+#if defined(__HIPCC__)
+    static const bool on = [] { const char* v = std::getenv("STRATA_SELECT_TWO_PASS"); return v && v[0] == '1'; }();
+    if (on && nq > 0 && nq <= 256 && max_blocks > 0)
+        return (uint64_t) (max_blocks + 4*nq)*sizeof(TpVec) + ((uint64_t) nq*max_blocks+3)/4*16 + (uint64_t) nq*sizeof(float2);
+#else
+    (void) nq; (void) max_blocks;
+#endif
+    return 0;
+}
+
+bool qsa_block_scores_two_pass(const float* pooled, const float* dead, const float* q_idx,
+                               const int32_t* steps, int64_t nq, int64_t max_blocks,
+                               const QsaShapes& s, float* scores, void* scratch,
+                               uint64_t scratch_bytes, void* stream, int64_t active_blocks, float* kernel_ms) {
+#if defined(__HIPCC__)
+    const uint64_t need = qsa_two_pass_scratch_bytes(nq, max_blocks);
+    static const int64_t min_blocks = [] { const char* e = std::getenv("STRATA_SELECT_TWO_PASS_MIN"); return e ? std::max<int64_t>(1, std::atoll(e)) : (int64_t) 4096; }();
+    const char* simt = std::getenv("STRATA_SELECT_SIMT");
+    if (!need || !scratch || scratch_bytes < need || !sel_gfx103_device() ||
+        !simt || (simt[0] != '1' && simt[0] != '2') ||
+        std::getenv("STRATA_SELECT_OLD") || s.idx_dim != 128 || s.idx_n_head != 4 || s.idx_block != 4 ||
+        active_blocks < min_blocks || active_blocks > max_blocks) return false;
+    static std::atomic<bool> said{false};
+    if (!said.exchange(true)) std::fprintf(stderr, "qsa select: two-pass dot4 screen + exact FP32 boundary refinement (STRATA_SELECT_TWO_PASS=1)\n");
+    auto* keys = (TpVec*) scratch;
+    auto* queries = keys + max_blocks;
+    auto* eps = (float*) (queries+4*nq);
+    auto* cuts = (float2*) (eps+((nq*max_blocks+3)/4)*4);
+    const cudaStream_t st = (cudaStream_t) stream;
+    cudaEvent_t events[7]{};
+    auto mark = [&](int i) {
+        if (kernel_ms && (cudaEventCreate(&events[i]) != cudaSuccess || cudaEventRecord(events[i], st) != cudaSuccess)) {
+            std::fprintf(stderr, "qsa two-pass diagnostic event failed\n"); std::exit(1);
+        }
+    };
+    mark(0);
+    tp_quant<<<(unsigned) ((active_blocks+7)/8), 256, 0, st>>>(pooled, active_blocks, keys);
+    mark(1);
+    tp_quant<<<(unsigned) ((4*nq+7)/8), 256, 0, st>>>(q_idx, 4*nq, queries);
+    mark(2);
+    const dim3 grid((unsigned) ((active_blocks+255)/256), (unsigned) nq);
+    tp_scores<<<grid, 256, 0, st>>>(keys, queries, steps, max_blocks, scores, eps);
+    mark(3);
+    block_scores_tail_kernel<<<(unsigned) nq, 32, 0, st>>>(dead, q_idx, steps, max_blocks, scores);
+    mark(4);
+    tp_cutoff<<<(unsigned) nq, 256, 0, st>>>(scores, eps, steps, max_blocks, cuts);
+    mark(5);
+    tp_refine<<<grid, 256, 0, st>>>(pooled, q_idx, steps, max_blocks, scores, eps, cuts);
+    mark(6);
+    if (kernel_ms) {
+        if (cudaEventSynchronize(events[6]) != cudaSuccess) { std::fprintf(stderr, "qsa two-pass diagnostic sync failed\n"); std::exit(1); }
+        for (int i = 0; i < 6; ++i) {
+            if (cudaEventElapsedTime(kernel_ms+i, events[i], events[i+1]) != cudaSuccess) { std::fprintf(stderr, "qsa two-pass diagnostic timer failed\n"); std::exit(1); }
+        }
+        for (auto ev : events) cudaEventDestroy(ev);
+    }
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { std::fprintf(stderr, "qsa two-pass: %s\n", cudaGetErrorString(e)); std::exit(1); }
+    return true;
+#else
+    (void) pooled; (void) dead; (void) q_idx; (void) steps; (void) nq; (void) max_blocks;
+    (void) s; (void) scores; (void) scratch; (void) scratch_bytes; (void) stream; (void) active_blocks; (void) kernel_ms;
+    return false;
+#endif
 }
 
 bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,

@@ -2,6 +2,7 @@
 // from the pinned llama.cpp checkout the build already takes ggml from; src/prefill/ggml_cuda_host.cu supplies the
 // few host symbols of ggml-cuda.cu it references.
 #include "strata/prefill/moe_mmq.hpp"
+#include "prompt_tile.hpp"
 #if defined(__HIPCC__)
 #include "strata/prefill/moe_q4.hpp"   // Q4_0 / Q4_1 experts: Strata's own RDNA2 kernel, reached through this contract
 #endif
@@ -277,6 +278,7 @@ struct ArgsQ51 {
     float* dst;
     int64_t ld_dst, ncols_y;
     int w_rows, w_cols;
+    PromptTiles tiles;
 };
 
 __device__ __forceinline__ int q51_ld32(const void* p) {
@@ -406,11 +408,12 @@ __device__ __forceinline__ int iq_grid_sign(unsigned grid, unsigned signs) {
 // activation address is uniform across the workgroup, allowing scalar loads.
 // TJ: activation rows (tokens) a block takes; each row's sum runs over c and b in the same order whatever TJ is, so
 // every TJ gives the same bits (STRATA_PF_IQ_TJ picks it; 16 is the default)
-template <int TJ, bool Q8K = false>
+template <int TJ, bool Q8K = false, bool STAGE = false>
 __global__ void __launch_bounds__(256) iq2s_sload_kernel(ArgsQ51 a) {
     constexpr int NT = 256, CW = sizeof(block_q8_1_mmq) / sizeof(int);
-    const int e = blockIdx.z;
-    const int j0 = a.bounds[e] + (int) blockIdx.y * TJ;
+    int e = blockIdx.z, tile = blockIdx.y;
+    prompt_tile_coords(a.tiles, e, tile);
+    const int j0 = a.bounds[e] + tile * TJ;
     const int nj = min(TJ, a.bounds[e + 1] - j0);
     if (nj <= 0) return;
     const int i = (int) blockIdx.x * NT + threadIdx.x;
@@ -422,11 +425,25 @@ __global__ void __launch_bounds__(256) iq2s_sload_kernel(ArgsQ51 a) {
         int w[32];
         float d[8];
         int sc[8];
+        // #21698's two-phase load/use on the native path: each wave32 lane owns
+        // one complete weight row. No 48/64-lane mapping, and no LDS round trip.
+        int rh[4], rs[4], rq[16], rn[16];
+        if constexpr (STAGE) {
+#pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                rh[b] = bx->qh[off+b]; rs[b] = bx->scales[off+b];
+#pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    const int idx = 4*(off+b)+l;
+                    rq[4*b+l] = bx->qs[idx]; rn[4*b+l] = bx->qs[32+idx];
+                }
+            }
+        }
 #pragma unroll
         for (int b = 0; b < 4; ++b) {
-            const int qh = bx->qh[off + b];
+            const int qh = STAGE ? rh[b] : bx->qh[off + b];
             const float db = bx->d;
-            const int ls = bx->scales[off + b];
+            const int ls = STAGE ? rs[b] : bx->scales[off + b];
             if constexpr (Q8K) {
                 sc[2*b] = 2*(ls & 15)+1;
                 sc[2*b+1] = 2*(ls >> 4)+1;
@@ -437,8 +454,9 @@ __global__ void __launch_bounds__(256) iq2s_sload_kernel(ArgsQ51 a) {
 #pragma unroll
             for (int l = 0; l < 4; ++l) {
                 const int idx = 4*(off+b) + l;
-                const int* grid = (const int*) (iq2s_grid + (bx->qs[idx] | ((qh << (8-2*l)) & 0x300)));
-                const int signs = bx->qs[32+idx];
+                const int code = STAGE ? rq[4*b+l] : bx->qs[idx];
+                const int* grid = (const int*) (iq2s_grid + (code | ((qh << (8-2*l)) & 0x300)));
+                const int signs = STAGE ? rn[4*b+l] : bx->qs[32+idx];
                 w[8*b+2*l] = iq_grid_sign(grid[0], signs);
                 w[8*b+2*l+1] = iq_grid_sign(grid[1], signs >> 4);
             }
@@ -478,11 +496,12 @@ __global__ void __launch_bounds__(256) iq2s_sload_kernel(ArgsQ51 a) {
 
 // IQ3 uses one weight scale per 32 values. Keep MMQ's integer dots and
 // floating expression, with the same positive-grid packed sign operation.
-template<bool XXS, int TJ, bool Q8K = false>
+template<bool XXS, int TJ, bool Q8K = false, bool STAGE = false>
 __global__ void __launch_bounds__(256) iq3_sload_kernel(ArgsQ51 a) {
     constexpr int CW = sizeof(block_q8_1_mmq) / sizeof(int);
-    const int e = blockIdx.z;
-    const int j0 = a.bounds[e] + (int) blockIdx.y * TJ;
+    int e = blockIdx.z, tile = blockIdx.y;
+    prompt_tile_coords(a.tiles, e, tile);
+    const int j0 = a.bounds[e] + tile * TJ;
     const int nj = min(TJ, a.bounds[e+1] - j0);
     if (nj <= 0) return;
     const int i = (int) blockIdx.x*256 + threadIdx.x;
@@ -494,30 +513,46 @@ __global__ void __launch_bounds__(256) iq3_sload_kernel(ArgsQ51 a) {
         int w[32];
         float d[4];
         int sc[4];
+        unsigned ra[4]; int rh[4], rs[4], rq[32], rn[16];
+        if constexpr (STAGE) {
+#pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                const int k = (c%2)*4+b;
+                if constexpr (XXS) ra[b] = (unsigned) q51_ld32(bx->qs+64+4*k);
+                else {
+                    rh[b] = bx->qh[k]; rs[b] = bx->scales[k/2];
+#pragma unroll
+                    for (int l = 0; l < 4; ++l) rn[4*b+l] = bx->signs[4*k+l];
+                }
+#pragma unroll
+                for (int l = 0; l < 8; ++l) rq[8*b+l] = bx->qs[8*k+l];
+            }
+        }
 #pragma unroll
         for (int b = 0; b < 4; ++b) {
             const int k = (c%2)*4+b;
             const float db = bx->d;
             if constexpr (XXS) {
-                const unsigned aux = (unsigned) q51_ld32(bx->qs+64+4*k);
+                const unsigned aux = STAGE ? ra[b] : (unsigned) q51_ld32(bx->qs+64+4*k);
                 if constexpr (Q8K) sc[b] = 2*(aux>>28)+1;
                 else d[b] = ((aux>>28)*db+db/2)/2;
 #pragma unroll
                 for (int l = 0; l < 4; ++l) {
                     const unsigned seven = (aux>>(7*l))&127;
                     const unsigned signs = seven | ((__popc(seven)&1)<<7);
-                    w[8*b+2*l] = iq_grid_sign(iq3xxs_grid[bx->qs[8*k+2*l]], signs);
-                    w[8*b+2*l+1] = iq_grid_sign(iq3xxs_grid[bx->qs[8*k+2*l+1]], signs>>4);
+                    w[8*b+2*l] = iq_grid_sign(iq3xxs_grid[STAGE ? rq[8*b+2*l] : bx->qs[8*k+2*l]], signs);
+                    w[8*b+2*l+1] = iq_grid_sign(iq3xxs_grid[STAGE ? rq[8*b+2*l+1] : bx->qs[8*k+2*l+1]], signs>>4);
                 }
             } else {
-                const int qh = bx->qh[k];
-                if constexpr (Q8K) sc[b] = 1+2*((bx->scales[k/2]>>((k%2)*4))&15);
-                else d[b] = (1+2*((bx->scales[k/2]>>((k%2)*4))&15))*db;
+                const int qh = STAGE ? rh[b] : bx->qh[k];
+                const int scales = STAGE ? rs[b] : bx->scales[k/2];
+                if constexpr (Q8K) sc[b] = 1+2*((scales>>((k%2)*4))&15);
+                else d[b] = (1+2*((scales>>((k%2)*4))&15))*db;
 #pragma unroll
                 for (int l = 0; l < 4; ++l) {
-                    const int signs = bx->signs[4*k+l];
-                    const int g0 = bx->qs[8*k+2*l] | ((qh<<(8-2*l))&256);
-                    const int g1 = bx->qs[8*k+2*l+1] | ((qh<<(7-2*l))&256);
+                    const int signs = STAGE ? rn[4*b+l] : bx->signs[4*k+l];
+                    const int g0 = (STAGE ? rq[8*b+2*l] : bx->qs[8*k+2*l]) | ((qh<<(8-2*l))&256);
+                    const int g1 = (STAGE ? rq[8*b+2*l+1] : bx->qs[8*k+2*l+1]) | ((qh<<(7-2*l))&256);
                     w[8*b+2*l] = iq_grid_sign(iq3s_grid[g0], signs);
                     w[8*b+2*l+1] = iq_grid_sign(iq3s_grid[g1], signs>>4);
                 }
@@ -556,12 +591,18 @@ __global__ void __launch_bounds__(256) iq3_sload_kernel(ArgsQ51 a) {
         if (i < a.w_rows && jj < nj) a.dst[(int64_t) a.ids[j0+jj]*a.ld_dst+i] = acc[jj];
 }
 
+template <int TJ, bool Q8K, bool STAGE>
+void iq_tile_launch_impl(ArgsQ51 a, const Product& p, cudaStream_t s) {
+    const int compact = prompt_tile_prefix(a.tiles, p.host_bounds, p.n, TJ);
+    const dim3 g((p.w_rows+255)/256, compact ? compact : (p.max_rows+TJ-1)/TJ, compact ? 1 : p.n);
+    if (p.type == GGML_TYPE_IQ2_S) iq2s_sload_kernel<TJ, Q8K, STAGE><<<g, 256, 0, s>>>(a);
+    else if (p.type == GGML_TYPE_IQ3_XXS) iq3_sload_kernel<true, TJ, Q8K, STAGE><<<g, 256, 0, s>>>(a);
+    else iq3_sload_kernel<false, TJ, Q8K, STAGE><<<g, 256, 0, s>>>(a);
+}
 template <int TJ, bool Q8K>
 void iq_tile_launch(const ArgsQ51& a, const Product& p, cudaStream_t s) {
-    const dim3 g((p.w_rows+255)/256, (p.max_rows+TJ-1)/TJ, p.n);
-    if (p.type == GGML_TYPE_IQ2_S) iq2s_sload_kernel<TJ, Q8K><<<g, 256, 0, s>>>(a);
-    else if (p.type == GGML_TYPE_IQ3_XXS) iq3_sload_kernel<true, TJ, Q8K><<<g, 256, 0, s>>>(a);
-    else iq3_sload_kernel<false, TJ, Q8K><<<g, 256, 0, s>>>(a);
+    if (prompt_reg_stage()) iq_tile_launch_impl<TJ, Q8K, true>(a, p, s);
+    else iq_tile_launch_impl<TJ, Q8K, false>(a, p, s);
 }
 template <int TJ>
 void iq_tile_dispatch(const ArgsQ51& a, const Product& p, cudaStream_t s) {
@@ -606,11 +647,12 @@ void iq_tile_run(const Product& p, cudaStream_t s) {
     a.w_rows = (int) p.w_rows; a.w_cols = (int) p.w_cols;
     // STRATA_PF_IQ_TJ=24 or 32 (opt-in, the same bits): more tokens a block, so each weight row's IQ decode (grid
     // lookups, signs, scales) serves more of them; at 2,048-token chunks an expert has ~40 rows, three 16-row tiles
-    static const int tj = [] {
+    static const int configured_tj = [] {
         const char* v = std::getenv("STRATA_PF_IQ_TJ");
         const int t = v ? std::atoi(v) : 16;
         return t == 8 || t == 12 || t == 20 || t == 24 || t == 32 || t == 40 || t == 48 || t == 64 ? t : 16;
     }();
+    const int tj = prompt_group_tile(prompt_arch_tile(p.type, configured_tj), p.group_rows, p.n);
 #define STRATA_IQ_TILE_GO(TJ_) { iq_tile_dispatch<TJ_>(a, p, s); }
     if (tj == 64) STRATA_IQ_TILE_GO(64)
     else if (tj == 48) STRATA_IQ_TILE_GO(48)
@@ -731,6 +773,10 @@ bool w4a4_available();
 void run_nvfp4_w4a4(ggml_backend_cuda_context& ctx, const mmq_args& a, cudaStream_t s);
 void quantize_nvfp4_w4a4(const float* x, const int32_t* ids, void* xq, float* yscale, bool aligned, int64_t cols,
                          int64_t ld, int64_t rows, int64_t padded, cudaStream_t s);
+
+#if defined(__HIPCC__)
+void run_q8_reg_stage(ggml_backend_cuda_context& ctx, const mmq_args& a, cudaStream_t s);
+#endif
 
 bool built() { return true; }
 
@@ -1053,7 +1099,11 @@ void Context::run(const Product& p, void* stream) {
         case GGML_TYPE_IQ3_S: mul_mat_q_case<GGML_TYPE_IQ3_S>(ctx, a, s); break;
         case GGML_TYPE_IQ4_NL: mul_mat_q_case<GGML_TYPE_IQ4_NL>(ctx, a, s); break;
         case GGML_TYPE_IQ4_XS: mul_mat_q_case<GGML_TYPE_IQ4_XS>(ctx, a, s); break;
-        case GGML_TYPE_Q8_0: mul_mat_q_case<GGML_TYPE_Q8_0>(ctx, a, s); break;
+        case GGML_TYPE_Q8_0:
+#if defined(__HIPCC__)
+            if (prompt_reg_stage() && q4::gfx103x()) { run_q8_reg_stage(ctx, a, s); break; }
+#endif
+            mul_mat_q_case<GGML_TYPE_Q8_0>(ctx, a, s); break;
 #ifdef STRATA_MMQ_Q3K_IQ1S
         case GGML_TYPE_Q3_K: mul_mat_q_case<GGML_TYPE_Q3_K>(ctx, a, s); break;
         case GGML_TYPE_IQ1_S: mul_mat_q_case<GGML_TYPE_IQ1_S>(ctx, a, s); break;

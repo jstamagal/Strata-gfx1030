@@ -59,6 +59,18 @@ bool qsa_block_scores_rows(const float* pooled, const float* dead, const float* 
 bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                          int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks);
 
+/// gfx103x opt-in STRATA_SELECT_TWO_PASS=1: int8 dot4 screening, then the
+/// baseline SIMT FP32 chain for every score whose certified interval reaches
+/// the weighted top-k cutoff. Returned scores are ONLY for qsa_block_topk:
+/// selected ids/ties are exact; non-boundary scores can remain approximate.
+/// False launches nothing. Caller-owned scratch, no hidden allocation/sync.
+uint64_t qsa_two_pass_scratch_bytes(int64_t nq, int64_t max_blocks);
+bool qsa_block_scores_two_pass(const float* pooled, const float* dead, const float* q_idx,
+                               const int32_t* steps, int64_t nq, int64_t max_blocks,
+                               const QsaShapes& s, float* scores, void* scratch,
+                               uint64_t scratch_bytes, void* stream, int64_t active_blocks,
+                               float* kernel_ms = nullptr); // diagnostic only: six per-kernel event times, synchronizes
+
 /// ids [nq, cap] (cells, ascending); `cap` >= the largest selection width.
 void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                     const QsaShapes& s, int32_t* ids, void* stream,

@@ -22,6 +22,7 @@
 //   - 8 float accumulators a thread, no shared-memory writes in the hot loop, no atomics, one store per output.
 // LDS is 5.1 KB a workgroup, so the tile does not bound how many workgroups a CU keeps resident.
 #include "strata/prefill/moe_q4.hpp"
+#include "prompt_tile.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 
 #include <cuda_fp16.h>
@@ -505,6 +506,7 @@ struct ArgsN {
     int64_t ld_dst;
     int64_t ncols_y;         // activation rows in y (the block index's stride)
     int w_rows, w_cols, split;
+    PromptTiles tiles;
 };
 
 // STRATA_PF_NL_PERM=1 (opt-in): the 16 IQ4_NL values held in four registers and picked with v_perm_b32 (llama.cpp's
@@ -518,13 +520,14 @@ __device__ __forceinline__ void nl_perm_decode(uint32_t x, uint32_t& lo, uint32_
     lo = __builtin_amdgcn_perm(eh, el, 0x03020100u | ((qe & 0x08080808u) >> 1));
     hi = __builtin_amdgcn_perm(oh, ol, 0x03020100u | ((qo & 0x08080808u) >> 1));
 }
-template <int TJ, bool PERM = false>
+template <int TJ, bool PERM = false, bool STAGE = false>
 __global__ void __launch_bounds__(WI) nl_sload_kernel(ArgsN a) {
     constexpr int BLOCK_BYTES = 18;
     const int t = threadIdx.x;
-    const int e = blockIdx.z;
+    int e = blockIdx.z, tile = blockIdx.y;
+    prompt_tile_coords(a.tiles, e, tile);
     const int r0 = a.bounds[e], r1 = a.bounds[e + 1];
-    const int j0 = r0 + (int) blockIdx.y * TJ;
+    const int j0 = r0 + tile * TJ;
     if (j0 >= r1) return;
     const int nj = min(TJ, r1 - j0);
     const int i = (int) blockIdx.x * WI + t;
@@ -538,13 +541,23 @@ __global__ void __launch_bounds__(WI) nl_sload_kernel(ArgsN a) {
     for (int c = 0; c < chunks; ++c) {
         uint32_t w[32];
         float dw[4];
+        uint32_t raw[16];
+        if constexpr (STAGE) {
+#pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                const uint8_t* blk = wr + (size_t) (c * 4 + b) * BLOCK_BYTES;
+                dw[b] = load_f16(blk);
+#pragma unroll
+                for (int k = 0; k < 4; ++k) raw[4*b+k] = load32(blk + 2 + 4*k);
+            }
+        }
 #pragma unroll
         for (int b = 0; b < 4; ++b) {
             const uint8_t* blk = wr + (size_t) (c * 4 + b) * BLOCK_BYTES;
-            dw[b] = load_f16(blk);
+            if constexpr (!STAGE) dw[b] = load_f16(blk);
 #pragma unroll
             for (int k = 0; k < 4; ++k) {
-                const uint32_t x = load32(blk + 2 + 4 * k);
+                const uint32_t x = STAGE ? raw[4*b+k] : load32(blk + 2 + 4 * k);
                 if constexpr (PERM) {
                     nl_perm_decode(x, w[b * 8 + k], w[b * 8 + 4 + k]);
                 } else {
@@ -731,14 +744,20 @@ void nl_run(const mmq::Product& p, void* stream) {
         const int t = v ? std::atoi(v) : 0;
         return t == 16 || t == 20 || t == 24 || t == 40 ? t : 0;
     }();
-    const int tj = g_nl_tj > 0 ? g_nl_tj : env_tj > 0 ? env_tj : 32;
-    const dim3 g((unsigned) ((p.w_rows + WI - 1) / WI), (unsigned) ((p.max_rows + tj - 1) / tj), (unsigned) p.n);
+    const int tj = prompt_group_tile(prompt_arch_tile(p.type, g_nl_tj > 0 ? g_nl_tj : env_tj > 0 ? env_tj : 32), p.group_rows, p.n);
+    const int compact = prompt_tile_prefix(a.tiles, p.host_bounds, p.n, tj);
+    const dim3 g((unsigned) ((p.w_rows + WI - 1) / WI), (unsigned) (compact ? compact : (p.max_rows + tj - 1) / tj), (unsigned) (compact ? 1 : p.n));
     static const bool perm = [] { const char* v = std::getenv("STRATA_PF_NL_PERM"); return v != nullptr && v[0] == '1'; }();
     // The live IQ3_S config uses TJ=20 and PERM=1. Previously the v_perm
     // decoder was only selected at TJ=32, silently ignoring that switch at 20.
 #define STRATA_NL_GO(J) do { \
-        if (perm) nl_sload_kernel<J, true><<<g, WI, 0, s>>>(a); \
-        else nl_sload_kernel<J><<<g, WI, 0, s>>>(a); \
+        if (prompt_reg_stage()) { \
+            if (perm) nl_sload_kernel<J, true, true><<<g, WI, 0, s>>>(a); \
+            else nl_sload_kernel<J, false, true><<<g, WI, 0, s>>>(a); \
+        } else { \
+            if (perm) nl_sload_kernel<J, true><<<g, WI, 0, s>>>(a); \
+            else nl_sload_kernel<J><<<g, WI, 0, s>>>(a); \
+        } \
     } while (0)
     if (tj == 64) STRATA_NL_GO(64);
     else if (tj == 48) STRATA_NL_GO(48);
@@ -746,6 +765,8 @@ void nl_run(const mmq::Product& p, void* stream) {
     else if (tj == 24) STRATA_NL_GO(24);
     else if (tj == 20) STRATA_NL_GO(20);
     else if (tj == 16) STRATA_NL_GO(16);
+    else if (tj == 12) STRATA_NL_GO(12);
+    else if (tj == 8) STRATA_NL_GO(8);
     else STRATA_NL_GO(32);
 #undef STRATA_NL_GO
     ck(cudaGetLastError(), "product (iq4_nl)");

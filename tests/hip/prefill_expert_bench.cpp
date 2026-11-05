@@ -32,6 +32,7 @@ namespace {
 std::string reference_prefix;
 bool write_reference = false;
 int reference_case = 0;
+bool sorted_counts = false;
 using namespace strata::prefill;
 
 void ok(hipError_t e, const char* what) {
@@ -88,10 +89,12 @@ uint64_t fnv(const void* p, size_t n) {
 // reads each where it lies (Product::each, STRATA_PF_DIRECT=1) - the output must be the gathered one's, bit for bit
 Result run_case(const Case& c, bool check, unsigned seed, int reps, bool each = false) {
     std::mt19937 rng(seed);
-    const int n = (int) c.counts.size();
+    auto counts = c.counts;
+    if (sorted_counts) std::sort(counts.begin(), counts.end());
+    const int n = (int) counts.size();
     int total = 0, max_rows = 0;
     std::vector<int32_t> bounds(1, 0);
-    for (int k : c.counts) { total += k; max_rows = std::max(max_rows, k); bounds.push_back(total); }
+    for (int k : counts) { total += k; max_rows = std::max(max_rows, k); bounds.push_back(total); }
     const int64_t ld = c.w_rows + (c.w_rows == 259 ? 7 : 0);
     const size_t eb = mmq::matrix_bytes(c.type, c.w_rows, c.cols);
     const size_t tail = 4096;   // MMQ reads past the last row of a 640-column matrix (see MMQ_TAIL in prefill.cpp)
@@ -134,7 +137,15 @@ Result run_case(const Case& c, bool check, unsigned seed, int reps, bool each = 
     mmq::Product p;
     p.w = dw.p; p.type = c.type; p.w_rows = c.w_rows; p.w_cols = c.cols; p.expert_bytes = eb; p.n = n;
     p.xq = dq.p; p.bounds = (const int32_t*) db.p; p.ids = (const int32_t*) di.p;
-    p.total_rows = total; p.max_rows = max_rows; p.dst = (float*) dd.p; p.ld_dst = ld;
+    p.total_rows = total; p.group_rows = total; p.host_bounds = bounds.data();
+    p.max_rows = max_rows; p.dst = (float*) dd.p; p.ld_dst = ld;
+    if (std::getenv("STRATA_BENCH_TILE_WASTE")) {
+        int actual = 0; for (int count : counts) actual += (count+19)/20;
+        const int rectangle = n*((max_rows+19)/20);
+        std::printf("TJ20 tile waste: rectangular=%d compact=%d empty=%d (%.3f%%), sorted=%d\n",
+                    rectangle, actual, rectangle-actual, rectangle ? 100.0*(rectangle-actual)/rectangle : 0.0,
+                    std::is_sorted(counts.begin(), counts.end()));
+    }
     if (each) {
         if (n > mmq::kGatherGroupMax) throw std::runtime_error("too many experts for a product over their own blobs");
         p.each = true;
@@ -188,6 +199,8 @@ Result run_case(const Case& c, bool check, unsigned seed, int reps, bool each = 
                 different += std::memcmp(&y[k], &ref[k], sizeof(float)) != 0;
                 if (std::abs(d) > 2e-4 + 2e-5*std::abs(ref[k])) throw std::runtime_error("MMQ element parity failed");
             }
+            if (std::getenv("STRATA_BENCH_BITWISE") && different)
+                throw std::runtime_error("bitwise native prompt parity failed");
             std::printf("MMQ parity %zu outputs: %zu different bits, rel L2 %.3e, max abs %.3e\n",
                         y.size(), different, std::sqrt(err2/std::max(ref2, 1e-30)), max_abs);
         }
@@ -228,7 +241,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "skip: no HIP device\n");
             return 77;
         }
-        bool only_time = false;
+        bool only_time = false, live_only = false, mtp_q8 = false;
         std::vector<ggml_type> types = {GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ2_S,
                                         GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_NL, GGML_TYPE_Q2_0,
                                         GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0};
@@ -237,6 +250,9 @@ int main(int argc, char** argv) {
         int uni_rows = 320;
         for (int i = 1; i < argc; ++i) {
             if (std::strcmp(argv[i], "--time-only") == 0) only_time = true;
+            else if (std::strcmp(argv[i], "--live-only") == 0) live_only = true;
+            else if (std::strcmp(argv[i], "--sorted-counts") == 0) sorted_counts = true;
+            else if (std::strcmp(argv[i], "--mtp-q8") == 0) mtp_q8 = true;
             else if (std::strcmp(argv[i], "--write-reference") == 0 && i + 1 < argc) {
                 write_reference = true; reference_prefix = argv[++i];
             } else if (std::strcmp(argv[i], "--check-reference") == 0 && i + 1 < argc) reference_prefix = argv[++i];
@@ -244,6 +260,16 @@ int main(int argc, char** argv) {
             else if (std::strcmp(argv[i], "--rows") == 0 && i + 1 < argc) uni_rows = std::atoi(argv[++i]);
             else if (std::strcmp(argv[i], "--nl-tile") == 0 && i + 1 < argc) q4::set_nl_tile(std::atoi(argv[++i]));
             else if (std::strcmp(argv[i], "--q4-variant") == 0 && i + 1 < argc) q4::set_variant(std::atoi(argv[++i]));
+        }
+        if (mtp_q8) {
+            bool pass = true;
+            for (int out : {2560, 512}) {
+                const auto r = run_case({GGML_TYPE_Q8_0, out, 2560, {uni_rows}}, !only_time, 19, 6);
+                pass &= r.finite && r.rel < 0.03;
+                std::printf("%s MTP Q8_0 W[%d x 2560] %d rows product %.6f ms hash %016llx relL2 %.3g\n",
+                    pass ? "PASS" : "FAIL", out, uni_rows, r.ms_p, (unsigned long long) r.hash, r.rel);
+            }
+            return pass ? 0 : 1;
         }
         // the skewed set: 16 experts of a 16K chunk as the router fills them (a few busy, most near the mean, some idle)
         const std::vector<int> skew = {1210, 12, 640, 333, 87, 301, 0, 455, 290, 1, 160, 702, 318, 64, 329, 218};
@@ -258,6 +284,7 @@ int main(int argc, char** argv) {
                             pass ? "PASS" : "FAIL", ggml_type_name(t), edge.rel);
             }
             for (int shape = 0; shape < 2; ++shape) {
+                if (live_only && ((iq_tile && shape == 1) || (t == GGML_TYPE_IQ4_NL && shape == 0))) continue;
                 const int64_t w_rows = shape == 0 ? 1280 : 2560, cols = shape == 0 ? 2560 : (iq_tile ? 768 : 640);
                 if (cols % ggml_blck_size(t) != 0) continue;   // no pack has it (a 256-value block in 640 columns)
                 if (!mmq::fits(t, w_rows)) {
