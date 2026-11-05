@@ -535,7 +535,7 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
                 const cudaError_t upload = pad
                     ? hc_upload_rows(dst_base + r.dst_off + (out_at / row_b) * (row_b + pad), row_b + pad,
                                      host_src, row_b, out_bytes / row_b)
-                    : cudaMemcpy(dst_base + r.dst_off + out_at, host_src, out_bytes, cudaMemcpyHostToDevice);
+                    : hc_host_upload(dst_base + r.dst_off + out_at, host_src, out_bytes);
                 if (upload != cudaSuccess) {
                     err = "cudaMemcpy failed for " + r.name;
                     cudaFreeHost(stage_in); cudaFreeHost(stage_out);
@@ -674,7 +674,7 @@ bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::
         float* scales = (float*) (dev + at);
         at += al(sc.size() * 4);
         if (hc_upload_rows(codes, pitch, q.data(), w->ne0, w->ne1) != cudaSuccess ||
-            cudaMemcpy(scales, sc.data(), sc.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+            hc_host_upload(scales, sc.data(), sc.size() * 4) != cudaSuccess) {
             err = "STRATA_HC_REQ8: upload failed";
             return false;
         }
@@ -755,7 +755,7 @@ bool WeightTable::make_hc_i8_copies(int64_t lb, int64_t le, uint64_t& bytes, int
         float* scales = (float*) (dev + at);
         at += al(sbytes);
         if (hc_upload_rows(codes, pitch, q.data(), w->ne0, w->ne1) != cudaSuccess ||
-            cudaMemcpy(scales, shost, sbytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+            hc_host_upload(scales, shost, sbytes) != cudaSuccess) {
             err = "STRATA_HC_REQ8 (layer split): upload failed";
             return false;
         }

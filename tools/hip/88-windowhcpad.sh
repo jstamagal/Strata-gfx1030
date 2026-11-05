@@ -57,7 +57,7 @@ PY
     ARMS=(m b p i j)
     declare -A EXE=([m]="$E" [b]="$T" [p]="$T" [i]="$T" [j]="$T")
     # Every arm explicitly clears other HC storage flags and sets the pad / precision / int8 tuning.
-    common='STRATA_HC_Q8=0 STRATA_HC_I8_ROWS=4,2,2,2,2,2,2,2 STRATA_HC_I8_UPR=2,2,2,1,1,1,1,1'
+    common='HSA_USE_SVM=0 STRATA_HC_PIN_CHECK=1 STRATA_HC_Q8=0 STRATA_HC_I8_ROWS=4,2,2,2,2,2,2,2 STRATA_HC_I8_UPR=2,2,2,1,1,1,1,1'
     declare -A KV=([m]="STRATA_HC_PAD=0 STRATA_HC_REQ8=0" [b]="STRATA_HC_PAD=0 STRATA_HC_REQ8=0"
                   [p]="STRATA_HC_PAD=$BF STRATA_HC_REQ8=0" [i]="STRATA_HC_PAD=0 STRATA_HC_REQ8=1"
                   [j]="STRATA_HC_PAD=$I8 STRATA_HC_REQ8=1")

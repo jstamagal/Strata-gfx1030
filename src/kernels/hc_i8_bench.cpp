@@ -42,6 +42,8 @@
 #include <vector>
 
 namespace K = strata::kernels;
+using strata::core::hc_host_upload;
+using strata::core::hc_host_download;
 
 namespace {
 constexpr int N = 2560, HC = 4, D = N * HC, LR = 320, TM = 8;
@@ -64,7 +66,7 @@ float f32(uint16_t b) {
 template <class T> T* dev_copy(const std::vector<T>& v) {
     T* p = nullptr;
     CK(cudaMalloc((void**) &p, v.size() * sizeof(T)));
-    CK(cudaMemcpy(p, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice));
+    CK(hc_host_upload(p, v.data(), v.size() * sizeof(T)));
     return p;
 }
 
@@ -206,7 +208,7 @@ struct Out {   // one read's outputs: R, lo, rs, inject, mixed (floats), then th
 };
 Out collect(int T, const Bufs& b);   // the outputs of the read just run
 Out run_once(const K::FusedGrArgs* a, int T, const Bufs& b, const std::vector<float>& R0, cudaStream_t s) {
-    CK(cudaMemcpy(b.R, R0.data(), R0.size() * 4, cudaMemcpyHostToDevice));
+    CK(hc_host_upload(b.R, R0.data(), R0.size() * 4, s));
     CK(cudaMemset(b.lo, 0xff, (size_t) TM * LR * 4));
     CK(cudaMemset(b.rs, 0xff, (size_t) TM * HC * 4));
     CK(cudaMemset(b.io, 0xff, (size_t) TM * HC * 4));
@@ -219,7 +221,7 @@ Out run_once(const K::FusedGrArgs* a, int T, const Bufs& b, const std::vector<fl
 }
 // the single-token read (fused_gr_read: gr_down_kernel + gr_up_kernel), one token, its outputs as run_once's (no q8_1 image)
 Out run_single(const K::FusedGrArgs& a, const Bufs& b, const std::vector<float>& R0, cudaStream_t s) {
-    CK(cudaMemcpy(b.R, R0.data(), R0.size() * 4, cudaMemcpyHostToDevice));
+    CK(hc_host_upload(b.R, R0.data(), R0.size() * 4, s));
     CK(cudaMemset(b.lo, 0xff, (size_t) TM * LR * 4));
     CK(cudaMemset(b.rs, 0xff, (size_t) TM * HC * 4));
     CK(cudaMemset(b.io, 0xff, (size_t) TM * HC * 4));
@@ -234,13 +236,13 @@ Out collect(int T, const Bufs& b) {
     Out o;
     o.o_lo = (size_t) T * D; o.o_rs = o.o_lo + (size_t) T * LR; o.o_io = o.o_rs + (size_t) T * HC; o.o_mix = o.o_io + (size_t) T * HC;
     o.f.resize(o.o_mix + (size_t) T * N);
-    CK(cudaMemcpy(o.f.data(), b.R, (size_t) T * D * 4, cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(o.f.data() + o.o_lo, b.lo, (size_t) T * LR * 4, cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(o.f.data() + o.o_rs, b.rs, (size_t) T * HC * 4, cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(o.f.data() + o.o_io, b.io, (size_t) T * HC * 4, cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(o.f.data() + o.o_mix, b.mix, (size_t) T * N * 4, cudaMemcpyDeviceToHost));
+    CK(hc_host_download(o.f.data(), b.R, (size_t) T * D * 4));
+    CK(hc_host_download(o.f.data() + o.o_lo, b.lo, (size_t) T * LR * 4));
+    CK(hc_host_download(o.f.data() + o.o_rs, b.rs, (size_t) T * HC * 4));
+    CK(hc_host_download(o.f.data() + o.o_io, b.io, (size_t) T * HC * 4));
+    CK(hc_host_download(o.f.data() + o.o_mix, b.mix, (size_t) T * N * 4));
     o.q.resize((size_t) T * Q8ROW);
-    CK(cudaMemcpy(o.q.data(), b.q8, o.q.size(), cudaMemcpyDeviceToHost));
+    CK(hc_host_download(o.q.data(), b.q8, o.q.size()));
     return o;
 }
 struct Err { double rel_rms, mean_rel, max_rel, max_abs; };
@@ -306,7 +308,7 @@ int check_upload(const std::string& pack, int layer, int pad, cudaStream_t s) {
                 for (int cls = 0; cls < 2; ++cls) {
                     const uint16_t* p = w.packed_bf16(s, slot, cls);
                     if (!p) { ++bad; continue; }
-                    CK(cudaMemcpyAsync(got.data(), p, got.size() * 2, cudaMemcpyDeviceToHost, s));
+                    CK(hc_host_download(got.data(), p, got.size() * 2, s));
                     w.packed_bf16_release(s, slot, cls);
                     CK(cudaStreamSynchronize(s));
                     if (got != host) { std::printf("PAD_UPLOAD DIFF packed %s class %d\n", n.c_str(), cls); ++bad; }
@@ -323,7 +325,7 @@ int check_upload(const std::string& pack, int layer, int pad, cudaStream_t s) {
             CK(strata::core::hc_download_rows(qgot.data(), w.dec_i8, w.ne0, w.ne1,
                                                w.dec_i8_row_bytes ? w.dec_i8_row_bytes : w.ne0));
             void* dst = req == 2 ? (void*) shgot.data() : (void*) sgot.data();
-            CK(cudaMemcpy(dst, w.dec_i8_scale, sc.size() * 4, cudaMemcpyDeviceToHost));
+            CK(hc_host_download(dst, w.dec_i8_scale, sc.size() * 4));
             const bool scales_same = req == 2 ? sh == shgot : std::memcmp(sc.data(), sgot.data(), sc.size() * 4) == 0;
             if (q != qgot || !scales_same) { std::printf("PAD_UPLOAD DIFF int8 %s req8 %d\n", n.c_str(), req); ++bad; }
             ++matrices;
@@ -384,7 +386,7 @@ int pad_sweep(const Host& h, const Dev& w0, const Bufs& b, const std::vector<flo
             // Match the live BF16 set and the requested int8 tuning; no variant changes between pads.
             configure(1, 1, T == 1 ? 4 : 2, T <= 3 ? 2 : 1);
             for (int c = 0; c < sets; ++c) make_args(&as[(size_t) c * TM], T, b, cold[c], lay, true, true, true);
-            CK(cudaMemcpy(b.R, R.data(), R.size() * 4, cudaMemcpyHostToDevice));
+            CK(hc_host_upload(b.R, R.data(), R.size() * 4, s));
             for (int rep = 0; rep < 2; ++rep) {
                 for (int i = 0; i < iters; ++i) {
                     K::gpu_stamp(dst, i * 4, s);
@@ -393,7 +395,7 @@ int pad_sweep(const Host& h, const Dev& w0, const Bufs& b, const std::vector<flo
                 }
                 CK(cudaStreamSynchronize(s));
             }
-            CK(cudaMemcpy(stamps.data(), dst, stamps.size() * 8, cudaMemcpyDeviceToHost));
+            CK(hc_host_download(stamps.data(), dst, stamps.size() * 8, s));
             CK(cudaEventRecord(e0, s));
             for (int i = 0; i < iters; ++i) K::fused_gr_read_multi(&as[(size_t) (i % sets) * TM], T, b.xn, s);
             CK(cudaEventRecord(e1, s)); CK(cudaEventSynchronize(e1)); CK(cudaGetLastError());
@@ -605,7 +607,7 @@ int main(int argc, char** argv) {
             if (!arm.lay && arm.down2 && T < 5) continue;   // (DOWN2 runs from 5 tokens; the int8 arms ignore it: it is the bf16 read's)
             configure(arm.wide, arm.down2, arm.rows, arm.upr);
             for (int c = 0; c < sets; ++c) make_args(&as[(size_t) c * TM], T, b, cold[(size_t) c], arm.lay, true, true, true);
-            CK(cudaMemcpy(b.R, R.data(), R.size() * 4, cudaMemcpyHostToDevice));
+            CK(hc_host_upload(b.R, R.data(), R.size() * 4, s));
             for (int rep = 0; rep < 2; ++rep) {
                 for (int i = 0; i < iters; ++i) {
                     K::gpu_stamp(dst, i * 4, s);
@@ -614,7 +616,7 @@ int main(int argc, char** argv) {
                 }
                 CK(cudaStreamSynchronize(s));
             }
-            CK(cudaMemcpy(hst.data(), dst, hst.size() * 8, cudaMemcpyDeviceToHost));
+            CK(hc_host_download(hst.data(), dst, hst.size() * 8, s));
             CK(cudaEventRecord(e0, s));
             for (int i = 0; i < iters; ++i) K::fused_gr_read_multi(&as[(size_t) (i % sets) * TM], T, b.xn, s);
             CK(cudaEventRecord(e1, s));

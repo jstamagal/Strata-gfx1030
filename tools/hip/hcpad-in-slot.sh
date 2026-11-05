@@ -93,11 +93,16 @@ bench() {
     local args=()
     [ "$pass" -eq 2 ] && args+=(--reverse)
     [ "$kind" = parity ] && args+=(--parity-only)
-    echo "BENCH hcpad card=$card layer=$layer pass=$pass kind=$kind $(date -Is)"
-    env "${live_env[@]}" HIP_VISIBLE_DEVICES="$card" STRATA_HC_Q8=0 STRATA_HC_REQ8=0 STRATA_HC_PAD=0 \
+    if [ ! -f "$H/buildslot.open" ] || ! grep -qx hcpad "$H/buildslot.expect"; then
+        echo 'GATE FAIL: hcpad no longer owns the GPU slot'; exit 95
+    fi
+    echo "BENCH hcpad card=$card layer=$layer pass=$pass kind=$kind HSA_USE_SVM=0 STRATA_HC_PIN_CHECK=1 $(date -Is)"
+    env "${live_env[@]}" HSA_USE_SVM=0 STRATA_HC_PIN_CHECK=1 HIP_VISIBLE_DEVICES="$card" STRATA_HC_Q8=0 STRATA_HC_REQ8=0 STRATA_HC_PAD=0 \
         STRATA_HC_I8_ROWS=4,2,2,2,2,2,2,2 STRATA_HC_I8_UPR=2,2,2,1,1,1,1,1 \
         timeout 1200 "$B/hc_i8_bench" 300 32 1,2,3,4,5,6,7,8 --pad-sweep --pack "$PACK" --layer "$layer" "${args[@]}" > "$out" 2>&1
-    grep -E '^PAD_(UPLOAD|PARITY|BEST)' "$out"
+    grep -E '^(HC_PINNED_TRANSFERS|PAD_(UPLOAD|PARITY|BEST))' "$out"
+    grep -Eq '^HC_PINNED_TRANSFERS .*max_copy_bytes=1048576 check=1 ' "$out" || { echo 'GATE FAIL: pinned transfer assertion mode not confirmed'; exit 96; }
+    if grep -q '^HC_PIN_CHECK FAIL ' "$out"; then echo 'GATE FAIL: a pinned transfer assertion failed'; exit 97; fi
 }
 # Range endpoints, including the split boundary. The timed representative is layer 0 / 40.
 bench 0 24 1 parity

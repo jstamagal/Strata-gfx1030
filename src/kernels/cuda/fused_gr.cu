@@ -1,5 +1,6 @@
 // src/kernels/cuda/fused_gr.cu - see include/strata/kernels/fused_gr.hpp.
 #include "strata/core/emulate.hpp"
+#include "strata/core/hc_rows.hpp"
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/dispatch_stats.hpp"
@@ -29,6 +30,8 @@
 #include <vector>
 
 namespace strata::kernels {
+using strata::core::hc_host_upload;
+using strata::core::hc_host_download;
 namespace {
 
 constexpr int N = 2560;         // n_embd
@@ -4105,21 +4108,21 @@ bool fused_gr_selftest(bool ok_variant[4], std::string why[4]) {
     }
     cudaStream_t st = nullptr;
     bool ok = off <= bytes && cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess &&
-              cudaMemcpyAsync(d_down, h_down.data(), h_down.size() * 2, cudaMemcpyHostToDevice, st) == cudaSuccess &&
-              cudaMemcpyAsync(d_up, h_up.data(), h_up.size() * 2, cudaMemcpyHostToDevice, st) == cudaSuccess &&
-              cudaMemcpyAsync(d_inj, h_inj.data(), h_inj.size() * 2, cudaMemcpyHostToDevice, st) == cudaSuccess &&
-              cudaMemcpyAsync(d_norm, h_norm.data(), h_norm.size() * 4, cudaMemcpyHostToDevice, st) == cudaSuccess &&
-              cudaMemcpyAsync(d_R, h_R.data(), h_R.size() * 4, cudaMemcpyHostToDevice, st) == cudaSuccess &&
-              cudaMemcpyAsync(d_bo, h_bo.data(), h_bo.size() * 4, cudaMemcpyHostToDevice, st) == cudaSuccess &&
-              cudaMemcpyAsync(d_ip, h_ip.data(), h_ip.size() * 4, cudaMemcpyHostToDevice, st) == cudaSuccess;
+              hc_host_upload(d_down, h_down.data(), h_down.size() * 2, st) == cudaSuccess &&
+              hc_host_upload(d_up, h_up.data(), h_up.size() * 2, st) == cudaSuccess &&
+              hc_host_upload(d_inj, h_inj.data(), h_inj.size() * 2, st) == cudaSuccess &&
+              hc_host_upload(d_norm, h_norm.data(), h_norm.size() * 4, st) == cudaSuccess &&
+              hc_host_upload(d_R, h_R.data(), h_R.size() * 4, st) == cudaSuccess &&
+              hc_host_upload(d_bo, h_bo.data(), h_bo.size() * 4, st) == cudaSuccess &&
+              hc_host_upload(d_ip, h_ip.data(), h_ip.size() * 4, st) == cudaSuccess;
     if (!ok) why[0] = "setting up the check failed";
     std::vector<float> h1, h2;
     // true when equal; false with the first difference in `w` (or a read-back failure in `ok`)
     auto same = [&](const float* d1, const float* d2, size_t n, const char* what, int T, int apply, std::string& w) {
         h1.resize(n);
         h2.resize(n);
-        if (cudaMemcpyAsync(h1.data(), d1, n * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-            cudaMemcpyAsync(h2.data(), d2, n * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+        if (hc_host_download(h1.data(), d1, n * 4, st) != cudaSuccess ||
+            hc_host_download(h2.data(), d2, n * 4, st) != cudaSuccess ||
             cudaStreamSynchronize(st) != cudaSuccess) {
             why[0] = "reading back the check failed";
             ok = false;
@@ -4651,12 +4654,12 @@ void fused_gr_persist_init() {
     cudaMalloc((void**) &drs, (size_t) TM * HC * 4); cudaMalloc((void**) &dio, (size_t) TM * HC * 4);
     cudaMalloc((void**) &dmix, (size_t) TM * N * 4);
     cudaMalloc((void**) &dwd, wd.size() * 2); cudaMalloc((void**) &dwu, wu.size() * 2); cudaMalloc((void**) &dwi, wi.size() * 2);
-    cudaMemcpy(dbo, bo.data(), bo.size() * 4, cudaMemcpyHostToDevice);
-    cudaMemcpy(dinj, inj.data(), inj.size() * 4, cudaMemcpyHostToDevice);
-    cudaMemcpy(dwn, wn.data(), wn.size() * 4, cudaMemcpyHostToDevice);
-    cudaMemcpy(dwd, wd.data(), wd.size() * 2, cudaMemcpyHostToDevice);
-    cudaMemcpy(dwu, wu.data(), wu.size() * 2, cudaMemcpyHostToDevice);
-    cudaMemcpy(dwi, wi.data(), wi.size() * 2, cudaMemcpyHostToDevice);
+    ok = ok && hc_host_upload(dbo, bo.data(), bo.size() * 4) == cudaSuccess &&
+               hc_host_upload(dinj, inj.data(), inj.size() * 4) == cudaSuccess &&
+               hc_host_upload(dwn, wn.data(), wn.size() * 4) == cudaSuccess &&
+               hc_host_upload(dwd, wd.data(), wd.size() * 2) == cudaSuccess &&
+               hc_host_upload(dwu, wu.data(), wu.size() * 2) == cudaSuccess &&
+               hc_host_upload(dwi, wi.data(), wi.size() * 2) == cudaSuccess;
     double worst = 0.0;
     int bad_t = 0, timeouts = 0;
     // 0: the read agrees with the default read; 1: a barrier timed out (not resident); 2: wrong or a device error
@@ -4672,7 +4675,7 @@ void fused_gr_persist_init() {
         }
         std::vector<float> out[2];
         for (int which = 0; which < 2; ++which) {
-            cudaMemcpy(dR, R.data(), R.size() * 4, cudaMemcpyHostToDevice);
+            if (hc_host_upload(dR, R.data(), R.size() * 4) != cudaSuccess) return 2;
             cudaMemset(dmix, 0xff, (size_t) TM * N * 4);
             cudaMemset(dio, 0xff, (size_t) TM * HC * 4);
             cudaDeviceSynchronize();
@@ -4681,7 +4684,7 @@ void fused_gr_persist_init() {
             if (cudaDeviceSynchronize() != cudaSuccess) { cudaGetLastError(); return 2; }
             if (which == 1) {
                 unsigned abort_word = 0;
-                cudaMemcpy(&abort_word, st.bar + 48, sizeof abort_word, cudaMemcpyDeviceToHost);
+                if (hc_host_download(&abort_word, st.bar + 48, sizeof abort_word) != cudaSuccess) return 2;
                 if (abort_word != 0u) {
                     cudaMemset(st.bar, 0, 64 * sizeof(unsigned));
                     cudaDeviceSynchronize();
@@ -4689,9 +4692,9 @@ void fused_gr_persist_init() {
                 }
             }
             out[which].resize((size_t) T * (N + HC + D));
-            cudaMemcpy(out[which].data(), dmix, (size_t) T * N * 4, cudaMemcpyDeviceToHost);
-            cudaMemcpy(out[which].data() + (size_t) T * N, dio, (size_t) T * HC * 4, cudaMemcpyDeviceToHost);
-            cudaMemcpy(out[which].data() + (size_t) T * (N + HC), dR, (size_t) T * D * 4, cudaMemcpyDeviceToHost);
+            if (hc_host_download(out[which].data(), dmix, (size_t) T * N * 4) != cudaSuccess ||
+                hc_host_download(out[which].data() + (size_t) T * N, dio, (size_t) T * HC * 4) != cudaSuccess ||
+                hc_host_download(out[which].data() + (size_t) T * (N + HC), dR, (size_t) T * D * 4) != cudaSuccess) return 2;
         }
         double mref = 0.0, md = 0.0;
         bool finite = true;
