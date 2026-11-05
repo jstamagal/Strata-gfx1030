@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Owner build variants and GPU validation. GPU calls require the coordinator's owner slot."""
-import argparse, array, hashlib, json, math, os, re, shutil, subprocess, sys
+import argparse, array, hashlib, json, math, os, re, shutil, subprocess, sys, time
 from pathlib import Path
 W = Path(__file__).resolve().parents[2]
 R = Path('/home/ronald_rump/Strata_donttouch')
@@ -72,7 +72,7 @@ def configure(v):
     expected['STRATA_GGML_DIR']=('PATH',str(vendor()))
     for k,val in VARIANTS[v].items(): expected[k]=('STRING' if k.endswith('_MODE') else 'BOOL',val)
     args=[f'-D{k}:{t}={val}' for k,(t,val) in expected.items()]
-    command(['nice','-n','19','cmake','-S',W,'-B',b,'-G','Ninja',*args])
+    command(['nice','-n','19','ionice','-c3','cmake','-S',W,'-B',b,'-G','Ninja',*args])
     actual=options(b/'CMakeCache.txt')
     diffs=[f'{k}: expected {expected.get(k)}, actual {actual.get(k)}' for k in expected.keys()|actual.keys()
            if expected.get(k)!=actual.get(k)]
@@ -82,17 +82,27 @@ def configure(v):
 
 def build(v):
     b=configure(v)
-    command(['nice','-n','19','cmake','--build',b,'-j8','--target','strata','hip_owner_attention','hip_owner_prompt_attention',
-             'owner_checkpoint_test','hip_prefill_expert_bench','hip_prefill_kquant_parity','hip_decode_expert_lab',
+    command(['nice','-n','19','ionice','-c3','cmake','--build',b,'-j4','--target','strata','hip_owner_attention','hip_owner_prompt_attention',
+             'owner_checkpoint_test','owner_expert_fixture_test','hip_prefill_expert_bench','hip_prefill_kquant_parity','hip_decode_expert_lab',
              'hip_head_lab','hip_head_parity','hip_mmvq_row_parity','hip_owner_select_bench','hip_owner_topk_parity'])
 
 def slot():
     if not (H/'buildslot.open').is_file() or 'owner' not in (H/'buildslot.expect').read_text().split():
         raise RuntimeError('GPU work refused outside owner build slot')
 
+def archive_test_output(out, trash):
+    if not out.exists(): return None
+    trash.mkdir(parents=True, exist_ok=True)
+    archive=trash/f'owner-tests-{time.time_ns()}'
+    shutil.move(str(out), str(archive))
+    print('ARCHIVE owner test output',out,'->',archive,flush=True)
+    return archive
+
 def tests():
     slot()
-    out=W/'scratch/owner-tests';out.mkdir(exist_ok=False)
+    out=W/'scratch/owner-tests'
+    archive_test_output(out, Path('/home/ronald_rump/inbox/agents/claude/trash/2026-11-05'))
+    out.mkdir(exist_ok=False)
     live=json.loads((R/'strata-sc117-IQ3_S-qwen-abliterated.json').read_text())
     env=os.environ|{k:str(v) for k,v in live['env'].items()}|{'HIP_VISIBLE_DEVICES':'0','STRATA_QSA_KQ8':'0',
         'STRATA_PF_IQ_Q8K':'0','STRATA_MMQ_Q8K':'0','STRATA_NATIVE_Q8K':'0','STRATA_CKPT_RECYCLE':'0','STRATA_MMQ_RDNA2_TILES':'0'}
@@ -106,6 +116,7 @@ def tests():
         if p.returncode: raise RuntimeError(f'{label} exit {p.returncode}: {out/(label+".out")}')
         return (out/(label+'.out')).read_text()
     base=W/'build-owner-base'
+    run('expert-fixture-cpu',[base/'owner_expert_fixture_test'])
     for v in VARIANTS:
         b=W/f'build-owner-{v}'
         # Compare every prompt output byte against baseline on the live IQ paths

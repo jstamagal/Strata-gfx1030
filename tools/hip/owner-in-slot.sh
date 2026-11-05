@@ -8,7 +8,7 @@ W=/home/ronald_rump/inbox/agents/claude/strata-q38-owner
 export TMPDIR=$W/scratch CCACHE_TEMPDIR=$W/scratch
 export PATH=${PATH//\/home\/ronald_rump\/.venv\/bin:/}
 mkdir -p "$TMPDIR"
-until [ -f "$H/buildslot.open" ] && grep -qx owner "$H/buildslot.expect" 2>/dev/null; do sleep 20; done
+until [ -f "$H/buildslot.open" ] && grep -Eq '(^|[[:space:]])owner([[:space:]]|$)' "$H/buildslot.expect" 2>/dev/null; do sleep 20; done
 exec > "$H/staging/owner-build.log" 2>&1
 trap 'rc=$?; touch "$H/buildslot.done.owner" || rc=$?; echo "build exit $rc"; exit "$rc"' EXIT
 SOURCE_SHA=$(git -C "$W" rev-parse HEAD)
@@ -28,7 +28,7 @@ sha256sum /home/ronald_rump/Strata_donttouch/build-hip/strata \
     "$W"/build-owner-*/hip_prefill_expert_bench "$W"/build-owner-*/hip_prefill_kquant_parity \
     "$W"/build-owner-*/hip_decode_expert_lab "$W"/build-owner-*/hip_head_parity \
     "$W"/build-owner-*/hip_head_lab "$W"/build-owner-*/hip_mmvq_row_parity \
-    "$W"/build-owner-*/owner_checkpoint_test "$W"/build-owner-*/hip_owner_select_bench \
+    "$W"/build-owner-*/owner_checkpoint_test "$W"/build-owner-*/owner_expert_fixture_test "$W"/build-owner-*/hip_owner_select_bench \
     "$W"/build-owner-*/hip_owner_topk_parity \
     > "$H/staging/owner-build.sha256"
 printf '%s\n' "$SOURCE_SHA" > "$H/staging/owner-build.commit"

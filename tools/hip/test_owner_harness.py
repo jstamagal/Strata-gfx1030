@@ -14,6 +14,20 @@ class Harness(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,'refused outside'):fn()
         finally:fn.__globals__['H']=old
 
+    def test_test_output_archive(self):
+        root=Path(tempfile.mkdtemp(prefix='owner-archive-',dir=W/'scratch'))
+        out=root/'owner-tests';out.mkdir()
+        (out/'failed.out').write_bytes(bytes([0,255])+b'failed run evidence')
+        archive=build['archive_test_output'](out,root/'trash')
+        self.assertFalse(out.exists())
+        self.assertEqual((archive/'failed.out').read_bytes(),bytes([0,255])+b'failed run evidence')
+        out.mkdir()
+        (out/'next.out').write_text('another failed run')
+        other=build['archive_test_output'](out,root/'trash')
+        self.assertNotEqual(archive,other)
+        self.assertTrue((archive/'failed.out').is_file())
+        self.assertIsNone(build['archive_test_output'](out,root/'trash'))
+
     def test_cache_parser(self):
         p=Path(tempfile.mkdtemp(prefix='cache-parser-',dir=W/'scratch'))/'CMakeCache.txt'
         p.write_text('STRATA_EXAMPLE:BOOL=ON\nCMAKE_HIP_FLAGS:STRING=-O3 -g\nGPU_TARGETS:STRING=gfx1030;gfx1036\nCMAKE_HOME_DIRECTORY:INTERNAL=not-replayed\n')

@@ -8,11 +8,17 @@
 //
 // A call is a layer's work in a verify window: T tokens x 10 experts, grouped by expert.  The 24 calls of a card's layers
 // run in one graph, every layer with its own experts, so the weights stream from DRAM as they do in the engine.
-#include "strata/kernels/iq_kernels.hpp"
+#include "ggml.h"
+#define GGML_COMMON_DECL_CPP
+#include "ggml-common.h"
 
+#if !defined(STRATA_LAB_FIXTURE_ONLY)
+#include "strata/kernels/iq_kernels.hpp"
 #include <cuda_runtime.h>
+#endif
 
 #include <algorithm>
+#include <cstddef>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -22,7 +28,9 @@
 #include <string>
 #include <vector>
 
+#if !defined(STRATA_LAB_FIXTURE_ONLY)
 namespace k = strata::kernels;
+#endif
 
 // the model's expert geometry: Flash-Next's by default; LAB_EMBD / LAB_FF / LAB_K for another (Qwen3.5-122B-A10B /
 // Ornith 1.5: 3072 / 1024 / 8)
@@ -32,6 +40,7 @@ const int kK = std::getenv("LAB_K") ? std::atoi(std::getenv("LAB_K")) : 10;
 
 namespace {
 
+#if !defined(STRATA_LAB_FIXTURE_ONLY)
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) { std::fprintf(stderr, "error in %s: %s\n", what, cudaGetErrorString(e)); std::exit(2); }
 }
@@ -41,34 +50,86 @@ template<typename T> T* dalloc(size_t n) {
     ck(cudaMemset(p, 0, n * sizeof(T) + 256), "memset");
     return p;
 }
-const char* name_of(int t) {
-    switch (t) {
-        case 11: return "Q3_K"; case 16: return "IQ2_XXS"; case 18: return "IQ3_XXS"; case 19: return "IQ1_S";
-        case 20: return "IQ4_NL"; case 21: return "IQ3_S"; case 22: return "IQ2_S";
-        case 23: return "IQ4_XS"; case 42: return "Q2_0"; case 12: return "Q4_K"; case 13: return "Q5_K";
-        case 7: return "Q5_1"; case 8: return "Q8_0"; case 2: return "Q4_0"; default: return "?";
+#endif
+
+const char* name_of(int t) { return ggml_type_name(static_cast<ggml_type>(t)); }
+int block_values(int t) { return (int) ggml_blck_size(static_cast<ggml_type>(t)); }
+
+// Use ggml's actual block size and member offsets, not a second type-id table.
+// In particular Q4_1 is 20 bytes / 32 values (d at 0, m at 2), not 160 / 256.
+// Q3_K / Q6_K put d at 108 / 208; Q2_K puts d / dmin at 80 / 82.
+struct FloatFields { size_t d, m; bool k_quant; };
+constexpr size_t no_field = (size_t) -1;
+FloatFields float_fields(int t) {
+    switch (static_cast<ggml_type>(t)) {
+        case GGML_TYPE_Q4_0: return {offsetof(block_q4_0, d), no_field, false};
+        case GGML_TYPE_Q4_1: return {offsetof(block_q4_1, data.data.d), offsetof(block_q4_1, data.data.m), false};
+        case GGML_TYPE_Q5_0: return {offsetof(block_q5_0, d), no_field, false};
+        case GGML_TYPE_Q5_1: return {offsetof(block_q5_1, data.data.d), offsetof(block_q5_1, data.data.m), false};
+        case GGML_TYPE_Q8_0: return {offsetof(block_q8_0, d), no_field, false};
+        case GGML_TYPE_Q2_K: return {offsetof(block_q2_K, data.data.d), offsetof(block_q2_K, data.data.dmin), true};
+        case GGML_TYPE_Q3_K: return {offsetof(block_q3_K, d), no_field, true};
+        case GGML_TYPE_Q4_K: return {offsetof(block_q4_K, data.data.d), offsetof(block_q4_K, data.data.dmin), true};
+        case GGML_TYPE_Q5_K: return {offsetof(block_q5_K, data.data.d), offsetof(block_q5_K, data.data.dmin), true};
+        case GGML_TYPE_Q6_K: return {offsetof(block_q6_K, d), no_field, true};
+        case GGML_TYPE_IQ2_XXS: return {offsetof(block_iq2_xxs, d), no_field, false};
+        case GGML_TYPE_IQ2_XS: return {offsetof(block_iq2_xs, d), no_field, false};
+        case GGML_TYPE_IQ3_XXS: return {offsetof(block_iq3_xxs, d), no_field, false};
+        case GGML_TYPE_IQ1_S: return {offsetof(block_iq1_s, d), no_field, false};
+        case GGML_TYPE_IQ4_NL: return {offsetof(block_iq4_nl, d), no_field, false};
+        case GGML_TYPE_IQ3_S: return {offsetof(block_iq3_s, d), no_field, false};
+        case GGML_TYPE_IQ2_S: return {offsetof(block_iq2_s, d), no_field, false};
+        case GGML_TYPE_IQ4_XS: return {offsetof(block_iq4_xs, d), no_field, false};
+        case GGML_TYPE_Q2_0: return {offsetof(block_q2_0, d), no_field, false};
+        default: std::fprintf(stderr, "fixture has no layout for type %d (%s)\n", t, name_of(t)); std::exit(2);
     }
 }
-int block_values(int t) { return t == 20 || t == 7 || t == 8 || t == 2 ? 32 : t == 42 ? 64 : 256; }
 
-std::vector<uint8_t> random_rows(int t, int64_t rows, int64_t n, std::mt19937& rng) {
-    const size_t rb = k::iq_row_bytes(t, n), bs = k::iq_row_bytes(t, block_values(t));
-    std::vector<uint8_t> w((size_t) rows * rb);
-    std::uniform_int_distribution<int> ex(2, 8), man(0, 1023), sgn(0, 1);
-    uint32_t* w32 = (uint32_t*) w.data();
-    for (size_t i = 0; i < w.size() / 4; ++i) w32[i] = rng();
-    for (size_t o = 0; o < w.size(); o += bs) {
-        const int e = (t == 12 || t == 13) ? 1 + ex(rng) % 4 : ex(rng);
-        const uint16_t h = (uint16_t) ((sgn(rng) ? 0x8000 : 0) | (e << 10) | man(rng));
-        std::memcpy(&w[o + (t == 11 ? 108 : 0)], &h, 2);
-        if (t == 12 || t == 13 || t == 7) {
-            const int em = (t == 7) ? ex(rng) : 1 + ex(rng) % 4;
-            const uint16_t m = (uint16_t) ((sgn(rng) ? 0x8000 : 0) | (em << 10) | man(rng));
-            std::memcpy(&w[o + 2], &m, 2);
+// Returns false before any upload on malformed input. Decode every value, not
+// only the leading scale: this catches a wrong block stride and bad dmin too.
+bool finite_rows(int t, int64_t rows, int64_t n, const std::vector<uint8_t>& w) {
+    const auto type = static_cast<ggml_type>(t);
+    const auto* traits = ggml_get_type_traits(type);
+    if (!traits || !traits->to_float || rows <= 0 || n <= 0 || n % block_values(t) != 0) return false;
+    const size_t rb = ggml_row_size(type, n);
+    if (w.size() != (size_t) rows * rb) return false;
+    std::vector<float> decoded((size_t) n);
+    for (int64_t row = 0; row < rows; ++row) {
+        traits->to_float(w.data() + (size_t) row * rb, decoded.data(), n);
+        for (int64_t col = 0; col < n; ++col) {
+            if (!std::isfinite(decoded[(size_t) col])) {
+                std::fprintf(stderr, "fixture non-finite input: type %d (%s), row %lld, block %lld, col %lld\n",
+                             t, name_of(t), (long long) row, (long long) (col / block_values(t)), (long long) col);
+                return false;
+            }
         }
     }
+    return true;
+}
+
+std::vector<uint8_t> random_rows(int t, int64_t rows, int64_t n, std::mt19937& rng) {
+    const auto type = static_cast<ggml_type>(t);
+    const size_t rb = ggml_row_size(type, n), bs = ggml_type_size(type);
+    const FloatFields fields = float_fields(t);
+    std::vector<uint8_t> w((size_t) rows * rb);
+    std::uniform_int_distribution<int> ex(2, 8), man(0, 1023), sgn(0, 1);
+    size_t i = 0;
+    for (; i + 4 <= w.size(); i += 4) { const uint32_t bits = rng(); std::memcpy(w.data() + i, &bits, 4); }
+    for (; i < w.size(); ++i) w[i] = (uint8_t) rng();
+    auto scale = [&] {
+        const int e = fields.k_quant ? 1 + ex(rng) % 4 : ex(rng);
+        return (uint16_t) ((sgn(rng) ? 0x8000 : 0) | (e << 10) | man(rng));
+    };
+    for (size_t o = 0; o < w.size(); o += bs) {
+        const uint16_t h = scale();
+        std::memcpy(w.data() + o + fields.d, &h, 2);
+        if (fields.m != no_field) { const uint16_t m = scale(); std::memcpy(w.data() + o + fields.m, &m, 2); }
+    }
+    if (!finite_rows(t, rows, n, w)) std::exit(2);
     return w;
 }
+
+#if !defined(STRATA_LAB_FIXTURE_ONLY)
 
 // a plain read of `bytes` from each of *n pointers, 16 bytes a load: what the card streams when nothing else is done
 __global__ void stream_kernel(const unsigned long long* __restrict__ ptr, int n, long long bytes, unsigned* __restrict__ out) {
@@ -126,6 +187,9 @@ struct Lab {
         std::normal_distribution<float> nd(0.f, 1.f);
         std::vector<float> x((size_t) T * kE);
         for (auto& v : x) v = nd(rng);
+        if (!std::all_of(x.begin(), x.end(), [](float v) { return std::isfinite(v); })) {
+            std::fprintf(stderr, "fixture non-finite activation input\n"); std::exit(2);
+        }
         float* dx = dalloc<float>(x.size());
         ck(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "x");
         xq = dalloc<uint8_t>((size_t) T * (kE / 32) * 36);
@@ -264,8 +328,45 @@ std::vector<int> shape(int T) {
     }
 }
 
+#endif // !STRATA_LAB_FIXTURE_ONLY
 }  // namespace
 
+#if defined(STRATA_LAB_FIXTURE_ONLY)
+// Compiled as an ordinary C++ program linked only to ggml-base: no HIP includes,
+// runtime or device calls. The generator and validation are the lab's real ones.
+int main() {
+    const int types[] = {2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 42};
+    std::mt19937 rng(1234);
+    int rejected = 0;
+    for (int t : types) {
+        const int64_t cols = 2 * block_values(t), rows = 3;
+        auto w = random_rows(t, rows, cols, rng);
+        if (!finite_rows(t, rows, cols, w) || std::strcmp(name_of(t), "?") == 0) return 1;
+        const auto fields = float_fields(t);
+        const size_t bs = ggml_type_size(static_cast<ggml_type>(t));
+        const size_t rb = ggml_row_size(static_cast<ggml_type>(t), cols);
+        const uint16_t poison = 0x7e00;
+        // Poison the SECOND block of the LAST row, not only the first scale.
+        auto bad = w;
+        std::memcpy(bad.data() + (rows - 1) * rb + bs + fields.d, &poison, 2);
+        if (finite_rows(t, rows, cols, bad)) return 2;
+        ++rejected;
+        if (fields.m != no_field) {
+            bad = w;
+            std::memcpy(bad.data() + (rows - 1) * rb + bs + fields.m, &poison, 2);
+            if (finite_rows(t, rows, cols, bad)) return 3;
+            ++rejected;
+        }
+        std::printf("FIXTURE PASS type %d (%s): %d values / %zu bytes per block, d@%zu",
+                    t, name_of(t), block_values(t), bs, fields.d);
+        if (fields.m != no_field) std::printf(" m@%zu", fields.m);
+        std::puts("; finite input; poisoned scale rejected");
+    }
+    std::printf("fixture CPU checks PASSED: %zu formats, %d bad-scale payloads rejected; no GPU calls\n",
+                sizeof(types) / sizeof(types[0]), rejected);
+    return 0;
+}
+#else
 int main(int argc, char** argv) {
     const bool hash = argc > 1 && std::string(argv[1]) == "--hash";
     const bool tpx_fused_t1 = argc > 1 && std::string(argv[1]) == "--tpx-fused-t1";
@@ -341,6 +442,7 @@ int main(int argc, char** argv) {
         return pass ? 0 : 1;
     }
     if (hash) {
+        bool finite_outputs = true;
         for (const auto& pr : pairs) {
             if (only_gu >= 0 && (pr[0] != only_gu || pr[1] != only_d)) continue;
             if (!k::native_expert_supported(pr[0], pr[1], kE, kF)) continue;
@@ -384,12 +486,13 @@ int main(int argc, char** argv) {
                     }
                     size_t non_finite = 0;
                     for (const float f : o) non_finite += !std::isfinite(f);
+                    finite_outputs &= non_finite == 0;
                     std::printf("%-8s/%-7s T %d plan %d (%2zu groups): out %016llx hq %016llx (%zu non-finite)\n", name_of(pr[0]),
                                 name_of(pr[1]), T, v, sizes.size(), (unsigned long long) fnv(o.data(), o.size() * 4), (unsigned long long) fnv(hq.data(), hq.size()), non_finite);
                 }
             }
         }
-        return 0;
+        return finite_outputs ? 0 : 1;
     }
     std::printf("decode expert lab: us per layer call (median of 50 launches of a %d-layer graph, every layer its own experts)\n"
                 "and GB/s of expert weights read; 'stream' = a plain 16-byte-load read of the same bytes\n", kLayers);
@@ -438,3 +541,4 @@ int main(int argc, char** argv) {
     }
     return 0;
 }
+#endif // STRATA_LAB_FIXTURE_ONLY
