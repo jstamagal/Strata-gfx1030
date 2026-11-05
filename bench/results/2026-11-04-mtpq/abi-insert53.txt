@@ -1,0 +1,39 @@
+# mtpq IQ2 A/B (insert 53 tail, mtpqi_*, ended 19:11): stall-aware read (mtpq/py/ab_read.py) then per-case paired acceptance (ab_edit_read.py)
+
+== agent (stall-free per case; vs live)
+live      148.90 tok/s ( +0.0%)   15.25 ms/rd ( +0.0%)  2.271 tok/rd ( +0.0%)  draft acc rate 0.847  gates OK  CUDA1 free 1712/1712  gaps>300ms [] []  | held-out cases 147.88 tok/s ( +0.0%), 2.246 tok/rd ( +0.0%)
+s2gptq    151.82 tok/s ( +2.0%)   15.26 ms/rd ( +0.0%)  2.317 tok/rd ( +2.0%)  draft acc rate 0.857  gates OK  CUDA1 free 1712/1712  gaps>300ms [] []  | held-out cases 150.01 tok/s ( +1.4%), 2.289 tok/rd ( +1.9%)
+iq2g      150.50 tok/s ( +1.1%)   15.33 ms/rd ( +0.5%)  2.308 tok/rd ( +1.6%)  draft acc rate 0.839  gates OK  CUDA1 free 1750/1750  gaps>300ms [] []  | held-out cases 149.08 tok/s ( +0.8%), 2.277 tok/rd ( +1.4%)
+
+== edit (stall-free per case; vs live)
+live      368.18 tok/s ( +0.0%)   19.71 ms/rd ( +0.0%)  7.258 tok/rd ( +0.0%)  draft acc rate 0.951  gates OK  CUDA1 free 1712/1712  gaps>300ms [] []
+s2gptq    366.08 tok/s ( -0.6%)   19.55 ms/rd ( -0.8%)  7.157 tok/rd ( -1.4%)  draft acc rate 0.948  gates OK  CUDA1 free 1712/1712  gaps>300ms [] []
+iq2g      370.48 tok/s ( +0.6%)   19.67 ms/rd ( -0.2%)  7.287 tok/rd ( +0.4%)  draft acc rate 0.950  gates OK  CUDA1 free 1750/1750  gaps>300ms [] []
+
+stalls dropped: none
+
+## agent
+== per-case paired acceptance (pass 1; accepted tokens, same text => fewer rounds)
+s2gptq vs live: 6 won / 0 lost / 0 tied, sign test p = 0.031; accepted 4097 vs 4030 (+1.66%)
+   code_async_batcher:+13  code_rust_committed_ring:+15  code_typescript_tool_dispatch:+2  json_multi_tool_result_merge:+11  json_parallel_tool_plan:+6  json_patch_tool_payload:+20
+iq2g vs live: 5 won / 0 lost / 1 tied, sign test p = 0.062; accepted 4080 vs 4030 (+1.24%)
+   code_async_batcher:+10  code_rust_committed_ring:+9  code_typescript_tool_dispatch:+0  json_multi_tool_result_merge:+12  json_parallel_tool_plan:+10  json_patch_tool_payload:+9
+iq2g vs s2gptq: 2 won / 4 lost / 0 tied, sign test p = 0.688; accepted 4080 vs 4097 (-0.41%)
+   code_async_batcher:-3  code_rust_committed_ring:-6  code_typescript_tool_dispatch:-2  json_multi_tool_result_merge:+1  json_parallel_tool_plan:+4  json_patch_tool_payload:-11
+
+pass-to-pass acceptance/text drift:
+  s2gptq json_multi_tool_result_merge: accepted 696 / 688, text same
+  s2gptq json_parallel_tool_plan: accepted 748 / 746, text same
+stalls dropped: none
+
+## edit
+== per-case paired acceptance (pass 1; accepted tokens, same text => fewer rounds)
+s2gptq vs live: 1 won / 2 lost / 0 tied, sign test p = 1.000; accepted 3097 vs 3104 (-0.23%)
+   edit_json_config:+2  edit_py_docstrings:-3  edit_py_rename:-6
+iq2g vs live: 1 won / 0 lost / 2 tied, sign test p = 1.000; accepted 3106 vs 3104 (+0.06%)
+   edit_json_config:+2  edit_py_docstrings:+0  edit_py_rename:+0
+iq2g vs s2gptq: 2 won / 0 lost / 1 tied, sign test p = 0.500; accepted 3106 vs 3097 (+0.29%)
+   edit_json_config:+0  edit_py_docstrings:+3  edit_py_rename:+6
+
+pass-to-pass acceptance/text drift: none
+stalls dropped: none
