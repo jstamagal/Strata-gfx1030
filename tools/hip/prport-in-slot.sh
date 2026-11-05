@@ -30,13 +30,29 @@ echo 'configure exit 0'
 python3 -I "$W/tools/hip/prport_cache.py" check "$R/build-hip/CMakeCache.txt" "$B/CMakeCache.txt"
 nice -n 19 cmake --build "$B" -j8 --target strata hip_prport
 python3 -I "$W/tools/hip/prport_isa.py" "$W" "$B"
-# Only this slot executes GPU code. Repeat on each V620 sequentially, no engine or other GPU job started here.
+# Only this slot executes GPU code. Every port gets its own process: a parity failure or sticky device
+# error cannot prevent the other ports from running. Run all parity first, then bench+parity (including
+# the post-benchmark state checks that caught the original batched-commit failure). Never hide a failed arm.
+# BEGIN PRPORT SUITE
+failures=0
 for dev in 0 1; do
-    [ -f "$H/buildslot.open" ] && grep -qx prport "$H/buildslot.expect" || { echo 'GATE FAIL: slot closed before GPU tests'; exit 94; }
-    echo "== PRPORT parity + microbench card $dev $(date -Is)"
-    HIP_VISIBLE_DEVICES=$dev timeout 1200 "$B/hip_prport" --bench
-    echo "TEST_STATUS hip_prport_card$dev 0"
+    card_failures=0
+    for phase in parity bench; do
+        opts=(); [ "$phase" = bench ] && opts+=(--bench)
+        for port in gdn head argmax; do
+            [ -f "$H/buildslot.open" ] && grep -qx prport "$H/buildslot.expect" || { echo 'GATE FAIL: slot closed before GPU tests'; exit 94; }
+            echo "== PRPORT $phase $port card $dev $(date -Is)"
+            if HIP_VISIBLE_DEVICES=$dev timeout 1200 "$B/hip_prport" --port "$port" "${opts[@]}"; then rc=0; else rc=$?; fi
+            echo "TEST_STATUS hip_prport_card${dev}_${phase}_${port} $rc"
+            if [ "$rc" -ne 0 ]; then failures=$((failures+1)); card_failures=$((card_failures+1)); fi
+        done
+    done
+    if [ "$card_failures" -eq 0 ]; then rc=0; else rc=1; fi
+    echo "TEST_STATUS hip_prport_card$dev $rc"
 done
+echo "PRPORT_SLOT_RESULT failed_runs=$failures"
+[ "$failures" -eq 0 ] || exit 1
+# END PRPORT SUITE
 sha256sum "$B/strata" "$B/hip_prport" | tee "$H/staging/prport-build.sha256"
 [ "$build_commit" = "$(git -C "$W" rev-parse HEAD)" ] || { echo 'GATE FAIL: source revision changed during build/tests'; exit 95; }
 printf '%s\n' "$build_commit" > "$H/staging/prport-build.commit"

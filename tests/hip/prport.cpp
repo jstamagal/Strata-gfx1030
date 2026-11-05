@@ -17,20 +17,28 @@
 #include <vector>
 using namespace strata::kernels;
 static void ck(cudaError_t e) { if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e)); }
+static cudaStream_t fixture_stream = nullptr;
 template<class T> struct D {
     T* p = nullptr; size_t n;
     explicit D(size_t n_) : n(n_) { ck(cudaMalloc((void**)&p, n*sizeof(T))); }
     ~D() { if (p) (void) cudaFree(p); }
     D(const D&) = delete; D& operator=(const D&) = delete;
-    void up(const std::vector<T>& x) { if (x.size()!=n) throw std::runtime_error("fixture size"); ck(cudaMemcpy(p,x.data(),n*sizeof(T),cudaMemcpyHostToDevice)); }
-    std::vector<T> get() { std::vector<T> x(n); ck(cudaMemcpy(x.data(),p,n*sizeof(T),cudaMemcpyDeviceToHost)); return x; }
-    void fill(int x=0) { ck(cudaMemset(p,x,n*sizeof(T))); }
+    // Copies and fills use the kernel stream explicitly; no dependency on HIP's legacy-stream ordering.
+    void up(const std::vector<T>& x) { if (x.size()!=n) throw std::runtime_error("fixture size"); ck(cudaMemcpyAsync(p,x.data(),n*sizeof(T),cudaMemcpyHostToDevice,fixture_stream)); ck(cudaStreamSynchronize(fixture_stream)); }
+    std::vector<T> get() { std::vector<T> x(n); ck(cudaMemcpyAsync(x.data(),p,n*sizeof(T),cudaMemcpyDeviceToHost,fixture_stream)); ck(cudaStreamSynchronize(fixture_stream)); return x; }
+    void fill(int x=0) { ck(cudaMemsetAsync(p,x,n*sizeof(T),fixture_stream)); }
 };
 static int cases=0;
 template<class T> static void eq(const std::vector<T>& a,const std::vector<T>& b,const char* what) {
     ++cases;
-    if (a.size()!=b.size() || std::memcmp(a.data(),b.data(),a.size()*sizeof(T)))
+    if (a.size()!=b.size()) throw std::runtime_error(std::string("MISMATCH size ")+what);
+    if (std::memcmp(a.data(),b.data(),a.size()*sizeof(T))) {
+        const auto* x=reinterpret_cast<const unsigned char*>(a.data());
+        const auto* y=reinterpret_cast<const unsigned char*>(b.data());
+        size_t first=0;while(first<a.size()*sizeof(T) && x[first]==y[first])++first;
+        std::fprintf(stderr,"MISMATCH %s: first byte=%zu element=%zu expected=0x%02x actual=0x%02x\n",what,first,first/sizeof(T),x[first],y[first]);
         throw std::runtime_error(std::string("MISMATCH ")+what);
+    }
 }
 static void flag(const char* name,int on) { if (setenv(name,on?"1":"0",1)) throw std::runtime_error("setenv"); }
 static std::mt19937 rng(3226);
@@ -117,7 +125,18 @@ static void gdn(cudaStream_t s,bool timing) {
     auto a0=randoms(arena.n);lh.up(randoms(lh.n));lq.up(randoms(lq.n));lg.up(std::vector<float>(lg.n,-1));lb.up(std::vector<float>(lb.n,0.5f));
     for(int T=1;T<=MT;++T)for(int nk=0;nk<=T;++nk){keep.up(std::vector<int32_t>{nk});
         auto run=[&]{if(!gdn_commit_layers(arena.p,stride,off,lq.p,MT*C,lh.p,MT*C,lg.p,lb.p,MT*HV,C,HK,HV,T,L,keep.p,s))throw std::runtime_error("batched commit refused");};
-        flag(sw,0);arena.up(a0);run();auto ar=arena.get();flag(sw,1);arena.up(a0);run();eq(ar,arena.get(),"batched commit whole state+history");
+        const std::string label="batched commit whole state+history T="+std::to_string(T)+" n_keep="+std::to_string(nk);
+        std::printf("BATCHED_PARITY T=%d n_keep=%d layers=%d\n",T,nk,L);
+        flag(sw,0);arena.up(a0);run();auto ar=arena.get();
+        flag(sw,1);arena.up(a0);run();eq(ar,arena.get(),label.c_str());
+        // Also compare the unchanged batched path to the original per-layer calls, rather than just comparing
+        // two flag values that now deliberately select the same full-barrier batched specialization.
+        flag(sw,0);arena.up(a0);
+        for(int l=0;l<L;++l){float* state=arena.p+l*stride;
+            gdn_conv_commit(state+off,lq.p+l*MT*C,C,keep.p,s);
+            gdn_step_norm_multi(state,lh.p+l*MT*C,C,lg.p+l*MT*HV,lb.p+l*MT*HV,z.p,gm.p,1e-6f,y.p,HK,HV,T,keep.p,s,T);
+        }
+        eq(ar,arena.get(),("batched vs per-layer T="+std::to_string(T)+" n_keep="+std::to_string(nk)).c_str());
         if(timing && nk==T && (T<=3||T==8))for(int layers:{17,19})
             bench(s,sw,"commit_layers L="+std::to_string(layers)+" T="+std::to_string(T),[&]{
                 if(!gdn_commit_layers(arena.p,stride,off,lq.p,MT*C,lh.p,MT*C,lg.p,lb.p,MT*HV,C,HK,HV,T,layers,keep.p,s))throw std::runtime_error("batched commit bench refused");});
@@ -130,7 +149,7 @@ static void head(cudaStream_t s,bool timing) {
     D<float> x(MT*N),y(MT*NV);D<int32_t> out(MT);D<uint32_t> nf(MT*kNonfiniteBlocks);
     std::vector<uint8_t> hw(bytes);for(auto& v:hw)v=rng();for(size_t b=0;b<bytes/210;++b){uint16_t d=0x2400+(rng()&1023);std::memcpy(hw.data()+b*210+208,&d,2);}
     x.up(randoms(x.n,1));
-    for(int align:{0,2}){ck(cudaMemcpy(weights.p+align,hw.data(),bytes,cudaMemcpyHostToDevice));
+    for(int align:{0,2}){ck(cudaMemcpyAsync(weights.p+align,hw.data(),bytes,cudaMemcpyHostToDevice,s));ck(cudaStreamSynchronize(s));
         for(int variant:{2,3})for(int T=1;T<=MT;++T){head_wide_set_variant(variant);native_quantize_q8_1(x.p,xq.p,N,T,s);
             auto run=[&]{head_wide(weights.p+align,xq.p,y.p,N,NV,T,scratch.p,out.p,nf.p,s);};
             flag(sw,0);y.fill(0x5a);out.fill(0x5a);nf.fill(0x5a);run();auto yr=y.get();auto ir=out.get();auto fr=nf.get();
@@ -151,7 +170,7 @@ static void argmax(cudaStream_t s,bool timing) {
             if(mode==2)for(auto& z:v)z=std::numeric_limits<float>::quiet_NaN();
             if(mode==3)for(auto& z:v)z=-0.0f;
             if(mode==4)for(int t=0;t<T;++t){v[(size_t)t*nv+9]=INFINITY;v[(size_t)t*nv+nv-1]=INFINITY;}
-            if(mode==5)for(int t=0;t<T;++t){v[(size_t)t*nv+1]=100;v[(size_t)t*nv+8192]=100;v[(size_t)t*nv+nv-1]=100;}
+            if(mode==5)for(int t=0;t<T;++t){v[(size_t)t*nv+1]=100;v[(size_t)t*nv+std::min(8192,nv/2)]=100;v[(size_t)t*nv+nv-1]=100;}
             if(mode==6){p.penalty_last_n=64;p.penalty_repeat=1.1f;p.penalty_freq=0.2f;p.penalty_present=0.3f;
                 for(int t=0;t<T;++t){for(int j=0;j<32;++j)history[t*64+j]=42;history[t*64+32]=-1;history[t*64+33]=nv+1;
                     v[(size_t)t*nv+42]=8;v[(size_t)t*nv+7]=7;}
@@ -174,10 +193,39 @@ static void argmax(cudaStream_t s,bool timing) {
     }
     flag(sw,0);std::printf("PARITY tiled argmax bitwise ties/NaN/+inf/-inf/signed-zero/tails/penalties/bias/capture PASSED\n");
 }
-int main(int argc,char** argv) {try {
-    bool timing=argc>1 && std::string(argv[1])=="--bench";
-    // Isolate static dispatch from caller environment, without changing any engine defaults.
+int main(int argc,char** argv) {
+    std::setvbuf(stdout,nullptr,_IOLBF,0);
+    bool timing=false;std::string selected="all";
+    for(int i=1;i<argc;++i){const std::string a=argv[i];
+        if(a=="--bench")timing=true;
+        else if(a=="--port" && i+1<argc)selected=argv[++i];
+        else {std::fprintf(stderr,"usage: hip_prport [--bench] [--port all|gdn|head|argmax]\n");return 2;}
+    }
+    if(selected!="all" && selected!="gdn" && selected!="head" && selected!="argmax"){
+        std::fprintf(stderr,"unknown port: %s\n",selected.c_str());return 2;
+    }
+    // Each builder invocation selects one port in a fresh process, so even a sticky device fault cannot prevent
+    // the other ports from running. Default 'all' also catches and reports each port instead of aborting early.
     setenv("STRATA_GDN_SPLIT","0",1);setenv("STRATA_GDN_COMMIT_SPLIT","1",1);setenv("STRATA_ARGMAX_MULTI","0",1);
-    cudaStream_t s;ck(cudaStreamCreate(&s));gdn(s,timing);head(s,timing);argmax(s,timing);ck(cudaStreamSynchronize(s));ck(cudaStreamDestroy(s));
-    std::printf("PRPORT PASSED %d bitwise checks\n",cases);return 0;
-}catch(const std::exception& e){std::fprintf(stderr,"PRPORT FAILED: %s\n",e.what());return 1;}}
+    struct Port {const char* name;void(*fn)(cudaStream_t,bool);unsigned seed;};
+    const Port ports[]={{"gdn",gdn,3226},{"head",head,25362},{"argmax",argmax,26812}};
+    int failures=0,total=0;
+    for(const auto& p:ports){
+        if(selected!="all" && selected!=p.name)continue;
+        cudaStream_t s=nullptr;cases=0;rng.seed(p.seed);
+        try {
+            flag("STRATA_GDN_PR3226",0);flag("STRATA_HEAD_NT25362",0);flag("STRATA_ARGMAX_PR26812",0);
+            head_wide_set_variant(0);head_wide_set_grid(0);
+            ck(cudaStreamCreate(&s));fixture_stream=s;
+            p.fn(s,timing);ck(cudaStreamSynchronize(s));ck(cudaStreamDestroy(s));s=nullptr;
+            std::printf("PORT_RESULT %s PASS checks=%d phase=%s\n",p.name,cases,timing?"bench":"parity");
+        }catch(const std::exception& e){
+            ++failures;
+            std::fprintf(stderr,"PORT_RESULT %s FAIL checks=%d phase=%s: %s\n",p.name,cases,timing?"bench":"parity",e.what());
+            if(s)(void)cudaStreamDestroy(s);
+        }
+        fixture_stream=nullptr;total+=cases;
+    }
+    std::printf("PRPORT %s %d bitwise checks, %d failed ports\n",failures?"FAILED":"PASSED",total,failures);
+    return failures?1:0;
+}

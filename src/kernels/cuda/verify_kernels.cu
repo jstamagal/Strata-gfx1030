@@ -289,9 +289,9 @@ __global__ void __launch_bounds__(32 * RG) gdn_step_commit_kernel(float* __restr
     gdn_step_commit_body<OPT>(state, hbuf, C, gate, beta, h_k, h_v, n);
 }
 
-// engine-latency: gdn_step_commit_kernel for every GDN layer of the commit in one launch (blockIdx.z = the layer); each
-// layer's blocks run gdn_step_commit_body on that layer's state and rows, exactly as its own launch did
-template <bool OPT>
+// engine-latency: gdn_step_commit_kernel for every GDN layer of the commit in one launch (blockIdx.z = the layer).
+// Keep the original full barriers here, including with STRATA_GDN_PR3226=1: the 07:28 slot found a bitwise
+// mismatch in this multi-layer launch with LDS-only barriers. Its cache/compiler mechanism is not yet isolated.
 __global__ void __launch_bounds__(32 * RG) gdn_step_commit_layers_kernel(float* __restrict__ state, long long state_stride,
                                                                          const float* __restrict__ hbuf, long long h_stride,
                                                                          int C, const float* __restrict__ gate,
@@ -300,8 +300,8 @@ __global__ void __launch_bounds__(32 * RG) gdn_step_commit_layers_kernel(float* 
     const int n = *n_keep;
     if (n <= 0) return;
     const long long z = blockIdx.z;
-    gdn_step_commit_body<OPT>(state + z * state_stride, hbuf + z * h_stride, C, gate + z * gb_stride, beta + z * gb_stride, h_k,
-                              h_v, n);
+    gdn_step_commit_body<false>(state + z * state_stride, hbuf + z * h_stride, C, gate + z * gb_stride, beta + z * gb_stride, h_k,
+                                h_v, n);
 }
 
 // engine-latency: gdn_conv_commit_kernel for every GDN layer in one launch (blockIdx.y = the layer)
@@ -1434,11 +1434,9 @@ bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, con
     cudaStream_t st = (cudaStream_t) stream;
     gdn_conv_commit_layers_kernel<<<dim3((unsigned) ((conv_channels + 255) / 256), (unsigned) n_layers), 256, 0, st>>>(
         state + conv_off, (long long) state_stride, qkv, (long long) qkv_stride, conv_channels, n_keep);
-    gdn_launch([&](auto opt) {
-        gdn_step_commit_layers_kernel<decltype(opt)::value><<<dim3((unsigned) h_v, 4u, (unsigned) n_layers), dim3(32, RG), 0, st>>>(
-            state, (long long) state_stride, h, (long long) h_stride, conv_channels, gate, beta, (long long) gb_stride, h_k, h_v,
-            n_keep);
-    });
+    gdn_step_commit_layers_kernel<<<dim3((unsigned) h_v, 4u, (unsigned) n_layers), dim3(32, RG), 0, st>>>(
+        state, (long long) state_stride, h, (long long) h_stride, conv_channels, gate, beta, (long long) gb_stride, h_k, h_v,
+        n_keep);
     check("gdn_commit_layers");
     return true;
 }

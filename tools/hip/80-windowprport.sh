@@ -29,7 +29,12 @@ declare -A A=([m]=0 [o]=0 [g]=0 [n]=0 [r]=1 [a]=1)
         [ -e "$f" ] || { echo "GATE FAIL: missing $f"; exit 1; }
     done
     [ "$(tail -1 "$H/staging/prport-build.log")" = 'build exit 0' ] || { echo 'GATE FAIL: prport build/tests did not succeed'; exit 1; }
-    for dev in 0 1; do grep -qx "TEST_STATUS hip_prport_card$dev 0" "$H/staging/prport-build.log" || exit 1; done
+    for dev in 0 1; do
+        grep -qx "TEST_STATUS hip_prport_card$dev 0" "$H/staging/prport-build.log" || exit 1
+        for phase in parity bench; do for port in gdn head argmax; do
+            grep -qx "TEST_STATUS hip_prport_card${dev}_${phase}_${port} 0" "$H/staging/prport-build.log" || { echo "GATE FAIL: $phase $port card $dev did not pass"; exit 1; }
+        done; done
+    done
     grep -q '^ISA PASSED:' "$H/staging/prport-build.log" || { echo 'GATE FAIL: no ISA proof'; exit 1; }
     sha256sum -c --quiet "$H/staging/prport-build.sha256" || exit 1
     [ "$(cat "$H/staging/prport-build.commit")" = "$(git -C "$W" rev-parse HEAD)" ] || { echo 'GATE FAIL: stale branch binaries'; exit 1; }
