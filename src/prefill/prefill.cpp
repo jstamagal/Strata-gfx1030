@@ -2,6 +2,7 @@
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/prefill/prefill.hpp"
 #include "strata/prefill/copy_events.hpp"
+#include "strata/prefill/group_scratch.hpp"
 #include "strata/prefill/pf_fused_override.hpp"
 #if defined(STRATA_HAVE_DFLASH2)
 #include "strata/kernels/dflash2.hpp"
@@ -2130,6 +2131,22 @@ bool Prefill::carve(size_t T, void* alloc) {
     }
     m.T = (int64_t) T;
     m.group_cap = pf_group_scratch() && !m.fused_bufs ? group_cap_rows(T, m.g->n_expert) : 0;
+    if (ok && m.group_cap > 0 && group_scratch_check()) {
+        const MoeBufs mb = moe_bufs(T, m.g->n_expert, false);
+        const std::initializer_list<GroupSpan> spans = {
+            {"GU", (uintptr_t) m.GU, mb.gu * 4}, {"H", (uintptr_t) m.H, mb.h * 4}, {"Hq", (uintptr_t) m.Hq, mb.hq},
+            {"Xq", (uintptr_t) m.Xq, mb.xq}, {"Dm", (uintptr_t) m.Dm, T * K * N * 4},
+            {"ids", (uintptr_t) m.ids, T * K * 4}, {"weights", (uintptr_t) m.w, T * K * 4},
+            {"slots", (uintptr_t) m.slot_dev, T * K * 4}, {"sources", (uintptr_t) m.src_dev, T * K * 4}};
+        if (!group_layout_ok((uintptr_t) m.region, m.region_bytes, spans)) {
+            std::fprintf(stderr, "group scratch OVERLAP or out-of-region allocation on device %d\n", m.device); return false;
+        }
+        std::fprintf(stderr, "group layout: device=%d tokens=%zu cap=%lld region=%llu; all MoE spans disjoint, reused only on their own stream\n",
+                     m.device, T, (long long) m.group_cap, (unsigned long long) m.region_bytes);
+        for (const auto& span : spans)
+            std::fprintf(stderr, "group allocation: device=%d %s offset=%llu bytes=%llu\n", m.device, span.name,
+                         (unsigned long long) (span.begin - (uintptr_t) m.region), (unsigned long long) span.bytes);
+    }
     if (m.group_cap > 0 || hcr) {   // activation evidence: once per layout (a chunk size), what the switches took
         std::fprintf(stderr, "strata prefill: chunk %zu tokens:%s%s\n", T,
                      m.group_cap > 0 ? (" STRATA_PF_GROUP_SCRATCH on (GU/H/Hq hold " + std::to_string(m.group_cap) + " rows, not " +
@@ -6207,26 +6224,49 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                         mmq::Product gu;
                                         gu.w = m.grp_gu + eo * mmq_gub; gu.type = mmq_gt; gu.w_rows = 1280; gu.w_cols = N; gu.expert_bytes = mmq_gub;
                                         gu.n = nx; gu.xq = m.Xq; gu.bounds = m.bounds_dev + rg.a; gu.ids = m.ids_identity;
-                                        gu.total_rows = T * K; gu.max_rows = maxr; gu.dst = m.GU - ra * 1280; gu.ld_dst = 1280;
+                                        gu.total_rows = T * K; gu.max_rows = maxr; gu.dst = reinterpret_cast<float*>((uintptr_t)m.GU - (uintptr_t)ra * 1280 * sizeof(float)); gu.ld_dst = 1280;
                                         gu.y_scale = mmq::fp4_activations(mmq_gt) ? m.Xscale : nullptr;
+                                        group_product_weights(gu, pdirect, dp_gate, dp_up, eo, 640);
+                                        if (group_scratch_check() && !group_product_weights_ok(gu, pdirect, dp_gate, dp_up, eo, 640)) {
+                                            err = "prefill: group scratch gate/up reads an ungathered weight buffer"; return false;
+                                        }
                                         m.mmq_ctx->run(gu, m.cs);
-                                        if (lay.native && lay.fmt[(size_t) l].tail_off)
+                                        const bool tail_scaled = lay.native && lay.fmt[(size_t) l].tail_off;
+                                        const bool sq = swiglu_quant_on() && !tail_scaled && !had_d && !mmq::fp4_activations(mmq_dt) &&
+                                                        mmq::swiglu_quant_ok(mmq_dt);
+                                        if (sq) mmq::swiglu_quant(m.GU, m.Hq, nra, !lay.native, m.cs);
+                                        else if (tail_scaled)
                                             mmq::swiglu_scaled(m.GU, m.H, nra, 640, m.bounds_dev + rg.a, nx, m.grp_tail + eo * 4, ra, m.cs);
                                         else
                                             mmq::swiglu(m.GU, m.H, nra, 640, !lay.native, m.cs);
                                         if (had_d)   // per row, as the whole group's path
                                             strata::kernels::hadamard_rows(m.H, m.H, nra, 640, had_block, had_sh, m.cs);
                                         pt.mark(kPfGemmD, cs);
-                                        mmq::quantize(m.H, nullptr, m.Hq, mmq_dt, 640, 640, nra, m.cs, m.Hscale);
+                                        if (!sq) mmq::quantize(m.H, nullptr, m.Hq, mmq_dt, 640, 640, nra, m.cs, m.Hscale);
                                         mmq::Product dn;
                                         dn.w = m.grp_d + eo * mmq_db; dn.type = mmq_dt; dn.w_rows = N; dn.w_cols = 640; dn.expert_bytes = mmq_db;
                                         dn.n = nx; dn.xq = m.Hq; dn.bounds = m.bounds_dev + rg.rel;
                                         dn.ids = m.ids_identity; dn.total_rows = nra; dn.max_rows = maxr; dn.dst = m.Dm + ra * N;
                                         dn.ld_dst = N;
                                         dn.y_scale = mmq::fp4_activations(mmq_dt) ? m.Hscale : nullptr;
+                                        group_product_weights(dn, pdirect_d, dp_down, dp_down, eo, N);
+                                        if (group_scratch_check() && !group_product_weights_ok(dn, pdirect_d, dp_down, dp_down, eo, N)) {
+                                            err = "prefill: group scratch down reads an ungathered weight buffer"; return false;
+                                        }
                                         m.mmq_ctx->run(dn, m.cs);
-                                        if (lay.native && lay.fmt[(size_t) l].tail_off)
+                                        if (tail_scaled)
                                             mmq::down_row_scales(m.row_sd + ra, dn.bounds, nx, m.grp_tail + eo * 4, nra, m.cs);
+                                        if (group_scratch_check()>1 || (group_scratch_check() && g==0 && si==0))
+                                            std::fprintf(stderr, "group lifetime: dev=%d layer=%lld group=%zu experts=[%d,%d) rows=[%lld,%lld) GU/H/Hq=[0,%lld) direct=%d/%d sq=%d held_ring_slots=%d; enqueue order GU -> SwiGLU/q8 -> down -> next range, held slots released after last down on own stream\n",
+                                                         m.device, (long long) l, g, rg.a, rg.b, (long long) ra, (long long) (ra+nra),
+                                                         (long long) nra, (int) pdirect, (int) pdirect_d, (int) sq, gg_nslots);
+                                    }
+                                    // Direct products still read ring slots: release only after the LAST range's down product.
+                                    if (pdirect && gg_nslots > 0) {
+                                        const int rel = gg_slots[gg_nslots - 1];
+                                        cudaEventRecord(m.used[rel], m.cs);
+                                        for (int i = 0; i < gg_nslots; ++i) m.used_of[gg_slots[i]] = rel;
+                                        gg_nslots = 0;
                                     }
                                     return true;
                                 }
@@ -6262,11 +6302,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 gu.total_rows = T * K; gu.max_rows = maxr; gu.dst = m.GU; gu.ld_dst = 1280;
                                 gu.y_scale = mmq::fp4_activations(mmq_gt) ? m.Xscale : nullptr;
                                 if (direct) gu.tab = &tgu;
-                                if (pdirect) {
-                                    gu.each = true;
-                                    gu.w_split = 640;
-                                    for (int i = 0; i < ngx; ++i) { gu.w0[i] = dp_gate[i]; gu.w1[i] = dp_up[i]; }
-                                }
+                                group_product_weights(gu, pdirect, dp_gate, dp_up, 0, 640);
                                 m.mmq_ctx->run(gu, m.cs);
                                 const bool tail_scaled = lay.native && lay.fmt[(size_t) l].tail_off;
                                 // swiglu and H's q8_1 rows in one pass where the down type reads D4 rows (not with
@@ -6291,11 +6327,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 dn.ld_dst = N;
                                 dn.y_scale = mmq::fp4_activations(mmq_dt) ? m.Hscale : nullptr;
                                 if (direct) dn.tab = &td;
-                                if (pdirect_d) {
-                                    dn.each = true;
-                                    dn.w_split = N;
-                                    for (int i = 0; i < ngx; ++i) { dn.w0[i] = dp_down[i]; dn.w1[i] = dp_down[i]; }
-                                }
+                                group_product_weights(dn, pdirect_d, dp_down, dp_down, 0, N);
                                 m.mmq_ctx->run(dn, m.cs);
                                 if (tail_scaled)   // s_down: applied by the combine
                                     mmq::down_row_scales(m.row_sd + r0, dn.bounds, ngx, m.grp_tail, nr, m.cs);
