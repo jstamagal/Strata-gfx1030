@@ -1,0 +1,10 @@
+QAT (scale-only, base s2-gptq-c1, trained on corpus half 2 + agent A) vs base and AB3 candidates; held-out agent B / edit / edit24 (depth capped at 8)
+gated E[L] % vs live at p>=0.4 / 0.5 / 0.7; KL to BF16 (agent B / edit24); paired gated w/l vs live at 0.7 (agent B)
+bf16                   agentB    +2.7/+3.9/+3.6  edit    +1.9/+2.6/+2.0  edit24    +3.0/+3.6/+3.7    
+rt                     agentB    +0.0/+0.0/+0.0  edit    +0.0/+0.0/+0.0  edit24    +0.0/+0.0/+0.0  KL 0.0770/0.0522  
+s2-gptq-a              agentB    +2.4/+2.9/+0.7  edit    +0.1/+1.7/+0.7  edit24    +1.9/+1.8/+0.9  KL 0.0508/0.0309  96/77
+s2-gptq-c1             agentB    -0.6/+0.0/+2.3  edit    +2.2/+2.9/+2.1  edit24    +1.5/+1.7/+1.8  KL 0.0477/0.0288  97/67
+s2-gptq-c              agentB    +1.8/+1.9/+1.0  edit    +1.2/+1.1/+1.1  edit24    +1.8/+2.2/+1.8  KL 0.0437/0.0270  96/77
+native-iq2xxs-gptq-c   agentB    +1.1/+1.8/+2.4  edit    +3.1/+3.9/+3.8  edit24    +1.8/+2.7/+3.1  KL 0.0318/0.0187  104/78
+s2-qat-c1-lr2e-3       agentB    -0.8/-0.3/+1.1  edit    +1.3/+2.2/+1.3  edit24    +1.5/+1.9/+1.5  KL 0.0466/0.0281  88/75
+s2-qat-c1-lr5e-3       agentB    -0.6/+0.0/+2.3  edit    +2.2/+2.9/+2.1  edit24    +1.5/+1.7/+1.8  KL 0.0477/0.0288  97/67
