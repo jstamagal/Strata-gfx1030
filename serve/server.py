@@ -64,6 +64,7 @@ from serve.frontend import (THINK_END, ChatTemplate, Event, OutputParser, anthro
                             forced_call, images_of, literal_tags, mark_think_literals, openai_to_messages, require_messages,
                             tool_choice_of, unmark_think_literals)
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
+from serve.session_persist import SnapshotIndex, geometry_problem  # noqa: E402
 from serve import runconfig  # noqa: E402
 from serve.webfiles import subtree_file as web_subtree_file  # noqa: E402
 from strata_control import engine_component  # noqa: E402
@@ -2736,6 +2737,21 @@ class StrataEngine:
             pass
         return EngineSilent(f"{what}; the server ended the engine")
 
+    def cached_prefix(self, ids, steering: bool = False) -> int:
+        """Read-only RAM L1 probe for disk L2; the caller holds the Service FIFO."""
+        try:
+            self.proc.stdin.write(f"CACHED {int(steering)} " + ",".join(map(str, ids)) + "\n")
+            self.proc.stdin.flush()
+            line = self.lines.get(timeout=float(self.silence_s or 60))
+        except (OSError, queue.Empty):
+            raise self._silent("the engine did not answer the disk L2 cache probe") from None
+        if line is not None and re.fullmatch(r"CACHED [0-9]+\s*", line):
+            n = int(line.split()[1])
+            if n < len(ids):
+                return n
+        # Unknown/malformed answers must not remain queued for the following GEN.
+        raise self._silent(f"invalid disk L2 cache probe answer: {line!r}; rebuild the convcache engine")
+
     def session_file(self, action: str, path: str) -> dict:
         """Disk sessions: `SAVE <path>` / `RESTORE <path>` between requests (the caller holds the service FIFO).
         -> {"tokens", "bytes", "ms"}.  SessionRefused (kind, published) when the engine refused or failed the file and
@@ -4556,6 +4572,7 @@ class Service:
         self.keep_awake = None                        # #1727 (opt-in): serve.keepawake.KeepAwake, the config's "prevent_sleep"
         self.fifo = threading.Lock()
         self.slot_save_path = None                    # --slot-save-path: /slots/0?action=save|restore (off when None)
+        self.snapshots = None                         # --session-autosave: SnapshotIndex, serial text only (opt-in)
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
         # #458 (opt-in, the config's "effort_position": "end"): a non-default reasoning effort goes in a short system
@@ -4772,6 +4789,80 @@ class Service:
         for cancel in active:
             cancel.set()
         return len(active)
+
+    def enable_session_autosave(self, cfg) -> None:
+        """The current session-file format is single-device only; do not silently benchmark a no-op on a split."""
+        if not self.slot_save_path or not hasattr(self.engine, "session_file") or not hasattr(self.engine, "cached_prefix"):
+            raise ValueError("session_autosave needs slot_save_path and the convcache engine with session files")
+        args = (getattr(self.engine, "spawn", None) or (None, []))[1]
+        problem = geometry_problem(cfg, args)
+        if problem or getattr(self.engine, "batch", 0):
+            raise ValueError("session_autosave: " + (problem or "parallel requests are not supported"))
+        raw = cfg.get("session_persist_max_gb", 8)
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not 0 < raw < (1 << 33):
+            raise ValueError("session_persist_max_gb must be a finite positive number below 2^33 GB")
+        # Keep the namespace stable across restart, but not across model/tokenizer/arithmetic config changes.
+        identity = {k: cfg.get(k) for k in ("exe", "args", "tokenizer", "backend", "env", "gpu", "cwd")}
+        namespace = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+        self.snapshots = SnapshotIndex(os.path.join(self.slot_save_path, "autosave", namespace),
+                                       max_bytes=max(1, int(raw * (1 << 30))), namespace=namespace)
+
+    def _session_steering(self, sampling) -> bool:
+        # GEN ignores cvec=0 when no vector was loaded: want_cvec still defaults to true.
+        loaded = str((getattr(self.engine, "info", {}) or {}).get("cvec", 0)) not in ("0", "", "None")
+        return not loaded or (sampling or {}).get("experimental_speed_projection") is not False
+
+    def _restore_saved_conversation(self, ids, sampling) -> None:
+        """FIFO held, engine loaded. RAM L1 wins ties. A refused disk file never poisons GEN."""
+        hit = self.snapshots.match(ids)
+        if hit is None:
+            return
+        # The engine's want_cvec defaults to true even when no vector was loaded.
+        steering = self._session_steering(sampling)
+        # SAVE keeps its deepest checkpoint, usually just BEFORE the assistant header,
+        # not the full prompt key. Compare against that actual resume point.
+        if self.engine.cached_prefix(ids, steering) >= (hit["resume"] or hit["len"]):
+            self.snapshots.touch(hit)
+            return
+        try:
+            r = self.engine.session_file("restore", str(self.snapshots.dir / hit["file"]))
+        except SessionRefused as e:
+            print(f"[strata] session L2 restore refused ({e}); using the normal prompt cache", flush=True)
+            self.snapshots.discard(hit)
+            with contextlib.suppress(OSError):
+                self.snapshots.save()
+            return
+        self.snapshots.touch(hit)
+        print(f"[strata] session L2 restored {r['tokens']} tokens in {r['ms']:.1f} ms", flush=True)
+
+    def _autosave_conversation(self, ids, sampling) -> None:
+        """FIFO still held: no same-length stranger can interleave between GEN and SAVE."""
+        steering = self._session_steering(sampling)
+        resume = self.engine.cached_prefix(ids, steering)
+        if resume <= 0:
+            return
+        # Index the reusable checkpoint, not the generation header: clients may
+        # re-render that header/empty thinking differently in the next request.
+        prefix = ids[:resume]
+        filename = self.snapshots.filename(prefix)
+        try:
+            r = self.engine.session_file("save", str(self.snapshots.dir / filename))
+        except SessionRefused as e:
+            self.snapshots.discard({"file": filename})  # a post-publish flush refusal can leave this unique file
+            print(f"[strata] session L2 save refused ({e}); the turn is not indexed", flush=True)
+            return
+        try:
+            if r["tokens"] < len(ids):
+                raise ValueError("the engine did not hold the complete prompt")
+            self.snapshots.add(prefix, filename, r["bytes"], resume=resume)
+            self.snapshots.save()
+        except (OSError, ValueError) as e:
+            self.snapshots.discard({"file": filename})
+            print(f"[strata] session L2 index not saved ({e}); the reply is unchanged", flush=True)
+            return
+        retained = any(s["file"] == filename for s in self.snapshots.snapshots)
+        print(f"[strata] session L2 wrote {r['tokens']} tokens, {r['bytes']} bytes in {r['ms']:.1f} ms; "
+              f"retained={int(retained)}", flush=True)
 
     def slot_action(self, slot: str, action: str, filename) -> tuple[int, dict]:
         """llama-server's POST /slots/{id}?action=save|restore {"filename": ...}: the conversation the engine holds,
@@ -6086,6 +6177,8 @@ class Service:
                     # loaded engine has nothing to start, so it does not wait for the fifo at all
                     if not par:
                         self.ensure_loaded()
+                        if self.snapshots is not None and not emb and not img_keys and (sampling or {}).get("strata_checkpoint") is not False:
+                            self._restore_saved_conversation(ids, sampling)
                     elif not (self.loaded() and not self._vision_down()):
                         with self._inference_fifo(deadline, cancel):
                             self.ensure_loaded()
@@ -6365,6 +6458,11 @@ class Service:
                               f"{run_len} times in a row: ended as \"length\" (repeat_stop_tokens in "
                               "strata-<model>.json; 0 turns this off). If a new request with a short prompt does the "
                               "same, restart the server and report it (#606)", flush=True)
+                    if (self.snapshots is not None and not par and not emb and not img_keys and segments
+                            and not timed_out and finish in ("stop", "length") and not cancel.is_set()
+                            and segments[-1].get("finish") != "nonfinite"
+                            and (sampling or {}).get("strata_checkpoint") is not False):
+                        self._autosave_conversation(ids, sampling)
                 except GeneratorExit:                   # the client disconnected mid-stream
                     finish = "disconnect"
                     raise
@@ -9652,6 +9750,9 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
     ap.add_argument("--slot-save-path", default=None, metavar="DIR",
                     help="enable POST /slots/0?action=save|restore {\"filename\": NAME} (llama-server's API): the "
                          "conversation the engine holds, to or from DIR/NAME (also \"slot_save_path\" in the config)")
+    ap.add_argument("--session-autosave", action="store_true",
+                    help="opt-in disk L2 with --slot-save-path: save finished serial text turns and restore prefixes "
+                         "after RAM-cache eviction/restart (config: session_autosave; single-device session files only)")
     ap.add_argument("--replicas", type=int, default=None, metavar="N",
                     help="data-parallel replicas (opt-in): cut the \"gpu\" list into N equal groups and run one engine on "
                          "each, requests spread over them (also \"replicas\" in the config: a number, or "
@@ -9691,6 +9792,12 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
     config_bytes = Path(a.config).read_bytes() if a.config else b""
     cfg = parse_config_text(config_bytes.decode("utf-8-sig"), a.config) if a.config else {}   # Notepad adds a BOM
     split_joined_args(cfg)
+    if a.session_autosave or cfg.get("session_autosave") is True:
+        problem = geometry_problem({**cfg, **({"replicas": a.replicas} if a.replicas is not None else {})})
+        if problem:
+            ap.error("session_autosave: " + problem)
+        if not (a.slot_save_path or cfg.get("slot_save_path")):
+            ap.error("session_autosave needs slot_save_path")
     if a.config and a.engine == "strata":
         cfg = apply_saved_tuning(cfg)
     attestation_key = os.environ.pop("STRATA_OWNER_ATTEST_KEY", None)
@@ -10035,6 +10142,13 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
             raise SystemExit(f"[strata] {e}")
         print(f"[strata] slot save/restore on: {svc.slot_save_path} (session files are kept until deleted: "
               "about 1.2 GB per 63K-token conversation; restore only files this server wrote)", flush=True)
+    if a.session_autosave or cfg.get("session_autosave") is True:
+        try:
+            svc.enable_session_autosave(cfg)
+        except (ValueError, OSError) as e:
+            raise SystemExit(f"[strata] {e}")
+        print(f"[strata] session L2 on: {svc.snapshots.dir}; synchronous SAVE before the FIFO is released, "
+              "RAM hits precede disk restore (session_persist_max_gb bounds retained files)", flush=True)
     mode = str(cfg.get("anthropic_thinking") or "model")   # #278: "on_request" = only when the request asks
     if mode not in ("model", "on_request"):
         raise SystemExit(f"[strata] config anthropic_thinking must be \"model\" or \"on_request\", not {mode!r}")
