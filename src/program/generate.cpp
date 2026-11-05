@@ -11518,6 +11518,7 @@ int main(int argc, char** argv) {
             }
             const strata::core::OnDevice on(mtp.device());
             cudaStreamSynchronize(mtp.stream());
+            mtp.clear_device_round();
         };
         std::vector<int64_t> cur;
         // ---- the conversation cache (see ConvCheckpoint).  `live` is what the session holds right now: the tokens
@@ -17953,10 +17954,12 @@ int main(int argc, char** argv) {
                     pl_trace.clear();
                 };
                 auto die = [&](const std::string& m) -> int {
+                    mtp.abort_device_round();   // every new rendezvous exits on abort as well as its finite GPU deadline
                     std::fprintf(stderr, "strata serve: pipelined decode: %s\n", m.c_str());
                     pl_trace_flush(m.c_str());   // the failing request's last windows: what a #267 report needs most
                     strata::core::diag_pipeline_fn().store(nullptr);
                     strata::core::release_gpu_waits(stderr);
+                    mtp.settle_device_round();   // its queued metadata/copy must finish BEFORE verifier source buffers are freed
                     pl_copy_gap.stopping.store(true, std::memory_order_release);
                     if (pl_adapt_thr.joinable()) pl_adapt_thr.join();
                     adapt_gap = nullptr;
@@ -18265,6 +18268,11 @@ int main(int argc, char** argv) {
                         if (served < 0) return die(err);
                         if (served > 0 && !ajob && !pl_adapt_thr.joinable() && !exch_wait && o.adapt_every > 0 &&
                             ((rounds + 1) % o.adapt_iv(rounds)) == 0) tier_rank_start();
+                        if (v.device()==mtp.device()) {
+                            const int queued=mtp.queue_device_round(A.T,A.tok,A.p,v.device_chain_picks(),v.final_R(0),v.stream(),err,A.seq);
+                            if (queued<0) return die(err);
+                            if (queued>0) tre("DQUEUE",A.seq,A.T);
+                        }
                         if (v.done(err)) {
                             if (!v.pl_finish(outp.data(), err)) return die(err);
                             A.s1_done = true;
@@ -18731,6 +18739,10 @@ int main(int argc, char** argv) {
                     if (last) ending = true;
                 }
                 pl_drain();   // nothing in flight: both stages' commits and the drafter have landed
+                if (!mtp.device_chain_status(err)) return die(err);
+                if (mtp.device_chain_enabled())
+                    std::fprintf(stderr, "strata mtp device chain: queued=%lld adopted=%lld (cumulative; ineligible windows use the old path)\n",
+                                 (long long)mtp.tail_queued,(long long)mtp.tail_adopted);
                 strata::core::diag_pipeline_fn().store(nullptr);
                 pl_copy_gap.stopping.store(true, std::memory_order_release);
                 if (pl_adapt_thr.joinable()) pl_adapt_thr.join();   // its copies waited only for finished work

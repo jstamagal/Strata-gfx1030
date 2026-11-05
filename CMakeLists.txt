@@ -563,6 +563,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/qsa_select.cu
                           src/kernels/cuda/qsa_pattn.cu
                           src/kernels/cuda/verify_kernels.cu
+                          src/kernels/cuda/mtp_handoff.cu
                           src/kernels/cuda/dflash2.cu
                           src/kernels/cuda/iq_kernels.cu
                           src/kernels/ngram.cpp
@@ -1170,6 +1171,16 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_executable(twocard_ceiling_test tests/program/prefill_ceiling_test.cpp)
     target_include_directories(twocard_ceiling_test PRIVATE include)
     add_test(NAME twocard_ceiling_test COMMAND twocard_ceiling_test)
+    add_executable(twocard_group_test tests/prefill/group_scratch_test.cpp)
+    target_include_directories(twocard_group_test PRIVATE include)
+    add_test(NAME twocard_group_test COMMAND twocard_group_test)
+    add_executable(twocard_tail_meta_test tests/program/mtp_tail_meta_test.cpp)
+    target_include_directories(twocard_tail_meta_test PRIVATE include)
+    add_test(NAME twocard_tail_meta_test COMMAND twocard_tail_meta_test)
+    add_executable(hip_mtp_handoff tests/hip/mtp_handoff.cpp)
+    target_link_libraries(hip_mtp_handoff PRIVATE strata_engine)
+    add_test(NAME hip_mtp_handoff COMMAND hip_mtp_handoff)
+    list(APPEND _strata_hip_tests hip_mtp_handoff)
     add_executable(hip_twocard_copy tests/hip/twocard_copy.cpp)
     target_link_libraries(hip_twocard_copy PRIVATE strata_engine)
     add_test(NAME hip_twocard_copy COMMAND hip_twocard_copy)

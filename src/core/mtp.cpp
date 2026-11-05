@@ -46,6 +46,7 @@
 #include <cstring>
 #include <exception>
 #include <fstream>
+#include <new>
 #include <sstream>
 #include <vector>
 #include "strata/platform/cpu_relax.hpp"
@@ -70,6 +71,11 @@ namespace strata::core {
 namespace {
 
 constexpr float EPS = 1e-6f;
+uint64_t tail_wait_budget() {
+    static const uint64_t ns=[] { const char* e=std::getenv("STRATA_PL_DEVICE_CHAIN_TIMEOUT_MS");
+        return (uint64_t)std::clamp(e ? std::atoi(e) : 100,1,2000)*1000000ull; }();
+    return ns;
+}
 
 bool draft_context_on() {
 #if defined(STRATA_USE_HIP)
@@ -154,7 +160,12 @@ bool read_file(const std::string& path, std::vector<uint8_t>& out) {
 }  // namespace
 
 MtpDrafter::~MtpDrafter() {
+    abort_device_round();
+    if (tail_stream_) cudaStreamSynchronize(tail_stream_);
     if (cs_) cudaStreamSynchronize(cs_);
+    for (auto& e : tail_exec_) if (e) cudaGraphExecDestroy(e);
+    if (tail_copy_retired_) cudaEventDestroy(tail_copy_retired_);
+    if (h_tail_) cudaFreeHost(h_tail_);
     strata::kernels::head_dump_flush();
     for (auto& e : prefill_exec_) if (e) cudaGraphExecDestroy(e);
     for (auto& e : prefill_dev_exec_) if (e) cudaGraphExecDestroy(e);
@@ -1713,10 +1724,10 @@ bool MtpDrafter::capture_prefill_dev(int T, std::string& err) {
     return finish_capture(cs_, ok, prefill_dev_exec_[T], "prefill (device inputs)", err);
 }
 
-bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
-    cudaGraphExec_t& exec = coupled ? round_exec_c_[T] : round_exec_[T];
+bool MtpDrafter::capture_round(int T, bool coupled, std::string& err, bool device_inputs) {
+    cudaGraphExec_t& exec = device_inputs ? tail_exec_[T] : coupled ? round_exec_c_[T] : round_exec_[T];
     if (exec) return true;
-    twocard_graph_miss(this, "mtp-round", T, (int) coupled);
+    twocard_graph_miss(this, device_inputs ? "mtp-device-round" : "mtp-round", T, (int) coupled);
     using namespace strata::kernels;
     const int64_t HCN = g_->hc * g_->n_embd;
     g_mp.init();   // (its allocation before the capture)
@@ -1730,6 +1741,7 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
     // one graph per step (`capture_step`) so the host can stop it when a draft is unlikely
     const int ra = 2 * max_t_ - 1;
     const int64_t N = g_->n_embd, NH = g_->n_head;
+    if (!device_inputs) {
 #if defined(STRATA_USE_HIP)   // AMD keeps its separate copies
     if (fuse_) {
         const MappedCopy in[7] = {{tok_, m_tok_, T}, {step_, m_step_, (int64_t) 2 * T * 4}, {pos_, m_pos_, 2 * T * NH},
@@ -1752,6 +1764,7 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
                               {pos_ + ra * NH, m_pos_ + ra * NH, NH}};
     copy_from_mapped_multi(in, 7, cs_);
 #endif
+    }
     static const bool kv_side = [] { const char* e = std::getenv("STRATA_MTP_KV_SIDE"); return e && std::atoi(e) != 0; }();
     kv_defer_ = kv_side && !g_mp.on;
     ok = record_front(T, 0, cs_, err, fuse_ && T == 1);
@@ -1769,8 +1782,8 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
     if (ok) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, 0, cs_, probs_, m_prob_);
     if (ok) g_mp.stamp(16, cs_);
     g_mp.base = -1;
-    if (ok && force_on_ && !coupled) force_token(tok_, m_force_, 0, cs_);   // chain_launch: step 1's input
-    return finish_capture(cs_, ok, exec, coupled ? "round (coupled)" : "round", err);
+    if (ok && force_on_ && !coupled && !device_inputs) force_token(tok_, m_force_, 0, cs_);   // device round is forced only AFTER the host's verdict
+    return finish_capture(cs_, ok, exec, device_inputs ? "round (device tail)" : coupled ? "round (coupled)" : "round", err);
 }
 
 // Chain step j (1..max_t-2): one row at the cell staged in step row `max_t + j - 1`, from the previous step's
@@ -2263,7 +2276,111 @@ bool MtpDrafter::prepare_chain(std::string& err) {
             err = "mtp: event creation failed";
             return false;
         }
+    if (device_chain_enabled() && !ctx_base_) {
+        if (!h_tail_) {
+            if (cudaHostAlloc((void**) &h_tail_, sizeof(*h_tail_), cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+                cudaHostGetDevicePointer((void**) &d_tail_, h_tail_, 0) != cudaSuccess) {
+                err="mtp: device-tail rendezvous allocation failed"; return false;
+            }
+            new (h_tail_) strata::kernels::MtpTailStatus{};
+        }
+        // Resolve every control-kernel code object while no verifier waits on this host thread.
+        // First-use module loading in the overlapped loop can otherwise hold the HIP driver's lock.
+        try {
+            using P=strata::kernels::MtpTailPoint;
+            strata::kernels::MtpTailParams warm;
+            warm.T=1; warm.max_t=max_t_; warm.heads=(int)g_->n_head; warm.vocab=(int)n_vocab_;
+            if (cudaMemsetAsync(tok_,0,4,cs_)!=cudaSuccess) { err="mtp: device-tail warm-up token failed"; return false; }
+            strata::kernels::mtp_tail_prepare(warm,tok_,tok_,step_,pos_,row_,d_tail_,cs_);
+            strata::kernels::mtp_tail_copy(Rin_,R_,4,d_tail_,cs_);
+            for (P point : {P::Verify,P::Copy,P::Round}) {
+                strata::kernels::mtp_tail_publish(d_tail_,1,point,false,cs_);
+                strata::kernels::mtp_tail_wait(d_tail_,1,point,tail_wait_budget(),cs_);
+            }
+            if (cudaStreamSynchronize(cs_)!=cudaSuccess) { err="mtp: device-tail warm-up failed"; return false; }
+        } catch (const std::exception& e) { err=e.what(); return false; }
+        *h_tail_=strata::kernels::MtpTailStatus{};
+        for (int T=1; T<=max_t_; ++T) if (!capture_round(T,false,err,true)) return false;
+        if (!tail_copy_retired_ && cudaEventCreateWithFlags(&tail_copy_retired_,cudaEventDisableTiming)!=cudaSuccess) {
+            err="mtp: device-tail source-retirement event failed"; return false;
+        }
+        std::fprintf(stderr, "strata mtp: STRATA_PL_DEVICE_CHAIN prepared: first round on device-signal from verifier tail; bounded system-scope waits, host retains forcing/lookup/stop policy\n");
+    }
     return true;
+}
+
+bool MtpDrafter::device_chain_enabled() {
+#if defined(STRATA_USE_HIP)
+    static const bool on=[] { const char* e=std::getenv("STRATA_PL_DEVICE_CHAIN"); return e && std::atoi(e)!=0; }();
+    return on;
+#else
+    return false;
+#endif
+}
+void MtpDrafter::abort_device_round() {
+    if (h_tail_) {
+        std::atomic_ref<uint32_t>(h_tail_->abort).store(1,std::memory_order_release);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+    }
+}
+void MtpDrafter::settle_device_round() {
+    if (!h_tail_) return;
+    abort_device_round();
+    if (cs_) (void)cudaStreamSynchronize(cs_);
+    if (tail_stream_) (void)cudaStreamSynchronize(tail_stream_);
+    clear_device_round();
+}
+bool MtpDrafter::check_device_round(std::string& err) const {
+    if (!h_tail_) return true;
+    const uint32_t code=std::atomic_ref<uint32_t>(h_tail_->error).load(std::memory_order_acquire);
+    if (code) { err="mtp: device-tail join failed (timeout=1 abort=2 invalid=4), code="+std::to_string(code); return false; }
+    if (tail_consumed_ && std::atomic_ref<uint32_t>(h_tail_->ready).load(std::memory_order_acquire)==tail_generation_ && h_tail_->row!=tail_expected_row_) {
+        err="mtp: device-tail accepted row differs from the host verdict"; return false;
+    }
+    return true;
+}
+int MtpDrafter::queue_device_round(int T, const int32_t* proposed, int64_t p, const int32_t* picks,
+                                  const float* source, cudaStream_t stream, std::string& err, int seq) {
+    if (!device_chain_enabled()) return 0;
+    if (!check_device_round(err)) return -1;
+    if (chain_live_ || tail_pending_ || !picks || !source || !h_tail_ || ctx_base_ ||
+        coupled_active_ || T<1 || T>max_t_ || !tail_exec_[T]) return 0;
+    const OnDevice on(device_);
+    if (!decode_ready(err)) return -1;
+    if (tail_stream_) {
+        const auto done=cudaEventQuery(tail_copy_retired_);
+        if (done==cudaErrorNotReady) return 0;   // old verifier wait still reads this generation's word
+        if (done!=cudaSuccess) { err="mtp: source-retirement event failed"; return -1; }
+        if (!check_device_round(err)) return -1;   // never erase a timeout posted by that retiring waiter
+    }
+    *h_tail_=strata::kernels::MtpTailStatus{};
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    tail_T_=T; tail_position_=p; tail_source_=source; tail_stream_=stream; tail_pending_=true;
+    if (++tail_generation_==0) ++tail_generation_;
+    strata::kernels::MtpTailParams args;
+    args.T=T; args.max_t=max_t_; args.heads=(int)g_->n_head; args.vocab=(int)n_vocab_; args.position=p;
+    std::copy(proposed,proposed+T,args.proposed);
+    tail_consumed_=false;
+    try {
+        using P=strata::kernels::MtpTailPoint;
+        const uint64_t budget=tail_wait_budget();
+        const char* drop_env=std::getenv("STRATA_TEST_MTP_HANDOFF_DROP");
+        const int drop=drop_env ? std::atoi(drop_env) : 0;
+        strata::kernels::mtp_tail_publish(d_tail_,tail_generation_,P::Verify,drop==1,stream);
+        strata::kernels::mtp_tail_wait(d_tail_,tail_generation_,P::Verify,budget,cs_);
+        strata::kernels::mtp_tail_prepare(args,picks,tok_,step_,pos_,row_,d_tail_,cs_);
+        strata::kernels::mtp_tail_copy(Rin_,source,(int64_t)T*g_->hc*g_->n_embd,d_tail_,cs_);
+        strata::kernels::mtp_tail_publish(d_tail_,tail_generation_,P::Copy,drop==3,cs_);
+        // Protect this parity's residual and mapped picks until the MTP stream has copied them, NOT for the whole draft round.
+        strata::kernels::mtp_tail_wait(d_tail_,tail_generation_,P::Copy,budget,stream);
+        if (cudaEventRecord(tail_copy_retired_,stream)!=cudaSuccess) { err="mtp: source-retirement record failed"; return -1; }
+        twocard_mark("device_round_begin",seq,T);
+        if (cudaGraphLaunch(tail_exec_[T],cs_)!=cudaSuccess) { err="mtp: device-tail graph launch failed"; return -1; }
+        twocard_mark("device_round_end",seq,T);
+        strata::kernels::mtp_tail_publish(d_tail_,tail_generation_,P::Round,drop==2,cs_);
+    } catch (const std::exception& e) { err=std::string("mtp: device-tail queue: ")+e.what(); return -1; }
+    ++tail_queued;
+    return 1;
 }
 
 bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, const int32_t* force, int n_force,
@@ -2300,9 +2417,27 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
     h_row_[0] = a;
     h_row_[1] = 0;
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    if (!stage_source_R(T, err)) return false;
+    const bool tail=tail_pending_;
+    tail_consumed_=tail;
+    if (tail && (tail_T_!=T || tail_position_!=p || tail_source_!=src_R_)) {
+        err="mtp: queued device round does not match the host's window"; return false;
+    }
+    bool ok=true;
+    if (tail) {
+        const uint64_t budget=tail_wait_budget();
+        tail_expected_row_=a;
+        try {
+            strata::kernels::mtp_tail_wait(d_tail_,tail_generation_,strata::kernels::MtpTailPoint::Round,budget,cs_);
+            // The prequeued round deliberately did not force output0: the HOST now applies precisely its original choice.
+            strata::kernels::force_token(tok_,m_force_,0,cs_);
+        } catch (const std::exception& e) { err=e.what(); return false; }
+        tail_pending_=false;
+        ++tail_adopted;
+    } else {
+        if (!stage_source_R(T,err)) return false;
+        ok=cudaGraphLaunch(round_exec_[T],cs_)==cudaSuccess;
+    }
     chain_early_ = std::max(0, std::min(n_early, n_out));
-    bool ok = cudaGraphLaunch(round_exec_[T], cs_) == cudaSuccess;
     if (ok && chain_early_ >= 1) ok = cudaEventRecord(ev_step_[0], cs_) == cudaSuccess;
     for (int j = 1; ok && j < n_out; ++j) {
         ok = cudaGraphLaunch(step_exec_[j], cs_) == cudaSuccess;
@@ -2322,12 +2457,14 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
 }
 
 int MtpDrafter::chain_outputs_ready(std::string& err) {
+    if (!check_device_round(err)) return -1;
     if (!chain_live_) return chain_n_;
     const OnDevice on_device(device_);
     while (steps_seen_ < chain_early_) {
         const cudaError_t q = cudaEventQuery(ev_step_[steps_seen_]);
         if (q == cudaErrorNotReady) break;
         if (q != cudaSuccess) { err = std::string("mtp chain: ") + cudaGetErrorString(q); return -1; }
+        if (!check_device_round(err)) return -1;
         chain_tok_[steps_seen_] = ((volatile int32_t*) h_out_)[steps_seen_];
         chain_prob_[steps_seen_] = ((volatile float*) h_prob_)[steps_seen_];
         ++steps_seen_;
@@ -2336,12 +2473,14 @@ int MtpDrafter::chain_outputs_ready(std::string& err) {
 }
 
 int MtpDrafter::chain_poll(std::string& err) {
+    if (!check_device_round(err)) return -1;
     if (!chain_live_) return 1;
     const OnDevice on_device(device_);
     const cudaError_t q = cudaEventQuery(ev_chain_);
     if (q == cudaErrorNotReady) return 0;
     chain_live_ = false;
     if (q != cudaSuccess) { err = std::string("mtp chain: ") + cudaGetErrorString(q); return -1; }
+    if (!check_device_round(err)) return -1;
     for (int j = 0; j < chain_n_; ++j) {
         chain_tok_[j] = ((volatile int32_t*) h_out_)[j];
         chain_prob_[j] = ((volatile float*) h_prob_)[j];

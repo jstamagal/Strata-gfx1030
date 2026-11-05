@@ -26,6 +26,7 @@
 #include "strata/core/session.hpp"
 #include "strata/kernels/sampler.hpp"
 #include "strata/kernels/verify_kernels.hpp"
+#include "strata/kernels/mtp_handoff.hpp"
 
 #include <cuda_runtime.h>
 
@@ -184,6 +185,16 @@ public:
     void set_source_R(const float* rows) { src_R_ = rows; }
     /// Capture the round graphs for T = 1..max_t and every step graph now (a capture syncs the drafter's stream).
     bool prepare_chain(std::string& err);
+    static bool device_chain_enabled();
+    // 1 queued, 0 ineligible/busy, -1 error. First round only, device-signalled off the verifier's graph tail.
+    int queue_device_round(int T, const int32_t* proposed, int64_t p, const int32_t* device_picks,
+                           const float* source_R, cudaStream_t verifier_stream, std::string& err, int seq=0);
+    // Called after the pipeline has drained every verifier stream. No mapped inputs are reused before this point.
+    void clear_device_round() { tail_pending_=false; tail_stream_=nullptr; }
+    void abort_device_round();
+    void settle_device_round();   // fatal path: abort and drain before verifier-owned source buffers can be destroyed
+    bool device_chain_status(std::string& err) const { return check_device_round(err); }
+    int64_t tail_queued=0, tail_adopted=0;
     /// The catch-up over T cells from `p` (as draft()), then `n_out` outputs from row `a`: output j is the chain's
     /// own pick, and step j (1 <= j <= n_force) takes force[j - 1] as its input token instead of output j - 1.
     /// `n_early`: an event after each of the first `n_early` outputs (chain_outputs_ready).
@@ -254,7 +265,8 @@ private:
     void norm_rope(float* data, const float* gamma, int rows, int cols, const int32_t* p, cudaStream_t cs);
     bool capture_prefill(int T, std::string& err);
     bool capture_prefill_dev(int T, std::string& err);   ///< E-4: without the mapped staging (inputs copied on device)
-    bool capture_round(int T, bool coupled, std::string& err);
+    bool capture_round(int T, bool coupled, std::string& err, bool device_inputs = false);
+    bool check_device_round(std::string& err) const;
     bool capture_step(int j, bool coupled, std::string& err);
     cudaGraphExec_t step_exec_[strata::kernels::kVerifyLongT + 1] = {};
     // coupled draft sampling: its own round/step graphs (the argmax ones stay as they were), the request's
@@ -326,6 +338,15 @@ private:
     cudaEvent_t sh_fork_ = nullptr, sh_join_ = nullptr;
     bool kv_defer_ = false, kv_open_ = false;
     cudaGraphExec_t round_exec_[strata::kernels::kVerifyLongT + 1] = {};
+    cudaGraphExec_t tail_exec_[strata::kernels::kVerifyLongT + 1] = {};
+    strata::kernels::MtpTailStatus *h_tail_=nullptr, *d_tail_=nullptr;
+    cudaStream_t tail_stream_=nullptr;
+    cudaEvent_t tail_copy_retired_=nullptr;
+    const float* tail_source_=nullptr;
+    uint32_t tail_generation_=0;
+    int tail_T_=0, tail_expected_row_=0;
+    int64_t tail_position_=0;
+    bool tail_pending_=false, tail_consumed_=false;
 
     struct Tensor { std::string name, kind; int64_t rows = 0, cols = 0; uint64_t off = 0, bytes = 0; };
     std::vector<Tensor> tensors_;

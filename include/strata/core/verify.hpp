@@ -351,6 +351,12 @@ public:
     double ms_ple_held = 0;
     cudaStream_t stream() const { return cs_; }
     int device() const { return device_; }
+    // Null when pl_finish still needs a host-launched sampler; otherwise the final picks are already graph outputs.
+    const int32_t* device_chain_picks() const {
+        const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
+        return !sp_in_graph_ && head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)
+                   ? nullptr : m_out_;
+    }
     /// Capture every window size and the commit graph now (a capture syncs the stream: never with a window in flight).
     bool capture_all(std::string& err);
     bool pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string& err);
