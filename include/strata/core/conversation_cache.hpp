@@ -36,13 +36,24 @@ template<class T> struct CheckpointAllocator : std::allocator<T> {
     template<class U> struct rebind { using other = CheckpointAllocator<U>; };
     CheckpointAllocator() = default;
     template<class U> CheckpointAllocator(const CheckpointAllocator<U>&) noexcept {}
-    template<class U> void construct(U* p) {
-        if (checkpoint_recycle_on()) ::new ((void*) p) U;
-        else ::new ((void*) p) U();
-    }
+    template<class U> void construct(U* p) { ::new ((void*) p) U; }
     template<class U, class... A> void construct(U* p, A&&... a) { ::new ((void*) p) U(std::forward<A>(a)...); }
 };
-using CheckpointBytes = std::vector<uint8_t, CheckpointAllocator<uint8_t>>;
+class CheckpointBytes : public std::vector<uint8_t, CheckpointAllocator<uint8_t>> {
+    using Base = std::vector<uint8_t, CheckpointAllocator<uint8_t>>;
+public:
+    using Base::Base;
+    using Base::operator=;
+    CheckpointBytes() = default;
+    explicit CheckpointBytes(size_t n) { resize(n); }
+    // Test the runtime switch ONCE per resize, not once per byte. Default-init
+    // is a no-op for bytes; the old path is one optimized zero-fill operation.
+    void resize(size_t n) {
+        if (checkpoint_recycle_on()) Base::resize(n);
+        else Base::resize(n, uint8_t(0));
+    }
+    void resize(size_t n, uint8_t value) { Base::resize(n, value); }
+};
 
 struct ConversationCheckpoint {
     std::vector<int32_t> ids;
