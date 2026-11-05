@@ -39,6 +39,8 @@
 #include <cuda_runtime.h>
 
 #include <cstdlib>
+#include <cstdio>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 
@@ -78,10 +80,33 @@ struct Q81 {
     int8_t qs[32];
 };
 
-__device__ __forceinline__ int load_i32(const uint8_t* p) {   // 2-byte aligned at worst: one dword load on gfx10
+// #25362's streaming policy, not its Vulkan/SPIR-V pass. Compiler-modelled loads retain waitcnt and
+// prefetch scheduling. The align(2) typedef is essential: Q6_K blocks are 210 bytes. The ISA gate checks
+// a single global_load_dword slc, never byte/ushort decomposition or a stronger alignment assumption.
+typedef int WeightI32 __attribute__((aligned(2), may_alias));
+static_assert(alignof(WeightI32) == 2, "Q6_K weight words must not require 4-byte alignment");
+template <bool NT>
+__device__ __forceinline__ int load_i32(const uint8_t* p) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1030__)
+    if constexpr (NT) return __builtin_nontemporal_load(reinterpret_cast<const WeightI32*>(p));
+#endif
     int v;
     __builtin_memcpy(&v, p, 4);
     return v;
+}
+template <bool NT>
+__device__ __forceinline__ int load_scale(const uint8_t* p) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1030__)
+    if constexpr (NT) return __builtin_nontemporal_load(reinterpret_cast<const int8_t*>(p));
+#endif
+    return *reinterpret_cast<const int8_t*>(p);
+}
+template <bool NT>
+__device__ __forceinline__ half load_half(const uint8_t* p) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1030__)
+    if constexpr (NT) return __ushort_as_half(__builtin_nontemporal_load(reinterpret_cast<const uint16_t*>(p)));
+#endif
+    return *reinterpret_cast<const half*>(p);
 }
 
 __device__ __forceinline__ float xor_sum(float x) {
@@ -94,7 +119,7 @@ __device__ __forceinline__ float xor_sum(float x) {
 // column j.  The weights of the NEXT row are requested while this row is computed (each block slot's five loads
 // right after its values are decoded), so they are in flight across the columns' arithmetic and the barrier: a wave
 // that waits at the barrier is not also waiting to start its loads.
-template <int NC>
+template <int NC, bool NT>
 __launch_bounds__(128)
 __global__ void head_q6k_wide_kernel(const uint8_t* __restrict__ w, const Q81* __restrict__ x, float* __restrict__ y,
                                      int n_out, int row_step, HeadCand* __restrict__ cand) {
@@ -136,11 +161,11 @@ __global__ void head_q6k_wide_kernel(const uint8_t* __restrict__ w, const Q81* _
         for (int s = 0; s < 3; ++s) {
             if (s < slots) {
                 const uint8_t* wb = wr + s * (4 * kBlockBytes);
-                rl[s] = load_i32(wb + lane_ql);
-                rh[s] = load_i32(wb + lane_qh);
-                rs0[s] = reinterpret_cast<const int8_t*>(wb)[lane_sc];
-                rs1[s] = reinterpret_cast<const int8_t*>(wb)[lane_sc + 4];
-                rd[s] = *reinterpret_cast<const half*>(wb + 208);
+                rl[s] = load_i32<NT>(wb + lane_ql);
+                rh[s] = load_i32<NT>(wb + lane_qh);
+                rs0[s] = load_scale<NT>(wb + lane_sc);
+                rs1[s] = load_scale<NT>(wb + lane_sc + 4);
+                rd[s] = load_half<NT>(wb + 208);
             }
         }
     };
@@ -166,11 +191,11 @@ __global__ void head_q6k_wide_kernel(const uint8_t* __restrict__ w, const Q81* _
                 const int vi1 = int((uint32_t(((vl >> 4) & 0x0f0f0f0f) | (vh & 0x30303030)) + 0x60606060u) ^ 0x80808080u);
                 {   // the next row's words of this slot
                     const uint8_t* wb = wn + s * (4 * kBlockBytes);
-                    rl[s] = load_i32(wb + lane_ql);
-                    rh[s] = load_i32(wb + lane_qh);
-                    rs0[s] = reinterpret_cast<const int8_t*>(wb)[lane_sc];
-                    rs1[s] = reinterpret_cast<const int8_t*>(wb)[lane_sc + 4];
-                    rd[s] = *reinterpret_cast<const half*>(wb + 208);
+                    rl[s] = load_i32<NT>(wb + lane_ql);
+                    rh[s] = load_i32<NT>(wb + lane_qh);
+                    rs0[s] = load_scale<NT>(wb + lane_sc);
+                    rs1[s] = load_scale<NT>(wb + lane_sc + 4);
+                    rd[s] = load_half<NT>(wb + 208);
                 }
 #pragma unroll
                 for (int j = 0; j < NC; ++j) {
@@ -214,7 +239,7 @@ __global__ void head_q6k_wide_kernel(const uint8_t* __restrict__ w, const Q81* _
 // shared memory (one read of two per column and block slot), and the reducing wave sums the columns with one
 // transposed butterfly (s26_tsum.cuh: the xor butterfly's adds, each lane ending with one column's sum), so a lane
 // tracks one column's pick.
-template <int NC>
+template <int NC, bool NT>
 __launch_bounds__(128)
 __global__ void head_q6k_wide3_kernel(const uint8_t* __restrict__ w, const Q81* __restrict__ x, float* __restrict__ y,
                                       int n_out, int row_step, HeadCand* __restrict__ cand) {
@@ -258,11 +283,11 @@ __global__ void head_q6k_wide3_kernel(const uint8_t* __restrict__ w, const Q81* 
         for (int s = 0; s < 3; ++s) {
             if (s < slots) {
                 const uint8_t* wb = wr + s * (4 * kBlockBytes);
-                rl[s] = load_i32(wb + lane_ql);
-                rh[s] = load_i32(wb + lane_qh);
-                rs0[s] = reinterpret_cast<const int8_t*>(wb)[lane_sc];
-                rs1[s] = reinterpret_cast<const int8_t*>(wb)[lane_sc + 4];
-                rd[s] = *reinterpret_cast<const half*>(wb + 208);
+                rl[s] = load_i32<NT>(wb + lane_ql);
+                rh[s] = load_i32<NT>(wb + lane_qh);
+                rs0[s] = load_scale<NT>(wb + lane_sc);
+                rs1[s] = load_scale<NT>(wb + lane_sc + 4);
+                rd[s] = load_half<NT>(wb + 208);
             }
         }
     }
@@ -284,11 +309,11 @@ __global__ void head_q6k_wide3_kernel(const uint8_t* __restrict__ w, const Q81* 
                 const int vi1 = int((uint32_t(((vl >> 4) & 0x0f0f0f0f) | (vh & 0x30303030)) + 0x60606060u) ^ 0x80808080u);
                 {
                     const uint8_t* wb = wn + s * (4 * kBlockBytes);
-                    rl[s] = load_i32(wb + lane_ql);
-                    rh[s] = load_i32(wb + lane_qh);
-                    rs0[s] = reinterpret_cast<const int8_t*>(wb)[lane_sc];
-                    rs1[s] = reinterpret_cast<const int8_t*>(wb)[lane_sc + 4];
-                    rd[s] = *reinterpret_cast<const half*>(wb + 208);
+                    rl[s] = load_i32<NT>(wb + lane_ql);
+                    rh[s] = load_i32<NT>(wb + lane_qh);
+                    rs0[s] = load_scale<NT>(wb + lane_sc);
+                    rs1[s] = load_scale<NT>(wb + lane_sc + 4);
+                    rd[s] = load_half<NT>(wb + 208);
                 }
 #pragma unroll
                 for (int j = 0; j < NC; ++j) {
@@ -425,14 +450,23 @@ int head_variant() {
     return v;
 }
 
+template <int NC, bool NT>
+void launch_head_impl(const void* weights, const void* x, float* y, int n_out, int grid, HeadCand* cand, cudaStream_t s) {
+    if (head_variant() == 3)
+        head_q6k_wide3_kernel<NC, NT><<<unsigned(grid), dim3(32, 4), 0, s>>>(static_cast<const uint8_t*>(weights),
+                                                                           static_cast<const Q81*>(x), y, n_out, grid, cand);
+    else
+        head_q6k_wide_kernel<NC, NT><<<unsigned(grid), dim3(32, 4), 0, s>>>(static_cast<const uint8_t*>(weights),
+                                                                          static_cast<const Q81*>(x), y, n_out, grid, cand);
+}
 template <int NC>
 void launch_head(const void* weights, const void* x, float* y, int n_out, int grid, HeadCand* cand, cudaStream_t s) {
-    if (head_variant() == 3)
-        head_q6k_wide3_kernel<NC><<<unsigned(grid), dim3(32, 4), 0, s>>>(static_cast<const uint8_t*>(weights),
-                                                                       static_cast<const Q81*>(x), y, n_out, grid, cand);
-    else
-    head_q6k_wide_kernel<NC><<<unsigned(grid), dim3(32, 4), 0, s>>>(static_cast<const uint8_t*>(weights),
-                                                                  static_cast<const Q81*>(x), y, n_out, grid, cand);
+    const char* e = std::getenv("STRATA_HEAD_NT25362");
+    if (e && e[0] == '1' && e[1] == '\0') {
+        static std::once_flag note;
+        std::call_once(note, [] { std::fprintf(stderr, "PRPORT head #25362: non-temporal Q6_K weights enabled (NC=%d)\n", NC); });
+        launch_head_impl<NC, true>(weights, x, y, n_out, grid, cand, s);
+    } else launch_head_impl<NC, false>(weights, x, y, n_out, grid, cand, s);
 }
 
 #endif  // __HIPCC__
