@@ -16,6 +16,14 @@ mkdir -p "$TMPDIR"
 if [ "$compile_only" -eq 0 ]; then
     until [ -f "$H/buildslot.open" ] && grep -qx hcpad "$H/buildslot.expect" 2>/dev/null; do sleep 20; done
 fi
+# A retry owns its outputs: archive the previous attempt, including the completion marker, before publishing new ones.
+archive=$TMPDIR/hcpad-build-runs/$(date +%Y%m%dT%H%M%S)-$$
+mkdir -p "$archive"
+shopt -s nullglob
+old_outputs=("$L" "$H/staging/hcpad-build.sha256" "$H/staging/hcpad-build.commit" "$H/staging/hcpad-best.json"
+             "$H/staging/hcpad-slot.ok" "$H/buildslot.done.hcpad" "$H/staging"/hcpad-bench-*.out)
+for old in "${old_outputs[@]}"; do [ ! -e "$old" ] || mv "$old" "$archive/"; done
+shopt -u nullglob
 exec > "$L" 2>&1
 finish() {
     local rc=$?
@@ -44,7 +52,7 @@ for line in open(sys.argv[1]):
         print(f'-D{k}:{typ}={v}')
 PY
 mapfile -t cache_flags < "$TMPDIR/hcpad-cmake-flags"
-nice -n 19 cmake -S "$W" -B "$B" -G Ninja "${cache_flags[@]}"
+nice -n 19 ionice -c3 cmake -S "$W" -B "$B" -G Ninja "${cache_flags[@]}"
 echo 'configure exit 0'
 python3 -I - "$R/build-hip/CMakeCache.txt" "$B/CMakeCache.txt" <<'PY'
 import re, sys
@@ -64,7 +72,7 @@ if diffs:
     print('GATE FAIL: CMake option drift', *diffs, sep='\n'); sys.exit(90)
 print('main/hcpad compiler, architecture, flags and STRATA options match')
 PY
-nice -n 19 cmake --build "$B" -j8 --target strata hc_i8_bench
+nice -n 19 ionice -c3 cmake --build "$B" -j4 --target strata hc_i8_bench
 sha256sum "$B/strata" "$B/hc_i8_bench" > "$H/staging/hcpad-build.sha256"
 git -C "$W" rev-parse HEAD > "$H/staging/hcpad-build.commit"
 if [ "$compile_only" -eq 1 ]; then

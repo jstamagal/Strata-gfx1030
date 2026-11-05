@@ -23,6 +23,7 @@
 // With --pack the weights are layer L's hc_attn projections and norm from a Strata pack (its raw bf16 rows), else
 // N(0, s) bf16 (s = 0.02 down / inject, 0.05 up).  Exit 1 when a parity check differs.
 #include "strata/core/hc_req8.hpp"
+#include "strata/core/hc_rows.hpp"
 #include "strata/core/weights.hpp"
 #include <set>
 #include "strata/kernels/fused_gr.hpp"
@@ -88,8 +89,8 @@ template <class T> T* padded_copy(const std::vector<T>& v, int cols, int pad) {
     T* p = nullptr;
     const size_t row = (size_t) cols * sizeof(T), pitch = row + pad, rows = v.size() / cols;
     CK(cudaMalloc((void**) &p, pitch * rows));
-    CK(cudaMemset(p, 0xa5, pitch * rows));   // poison the gaps: a reader that consumes padding must fail parity
-    CK(cudaMemcpy2D(p, pitch, v.data(), row, row, rows, cudaMemcpyHostToDevice));
+    // Poison only the gaps on the host. The pad-0 upload and padded images both cross the bus as linear spans.
+    CK(strata::core::hc_upload_rows(p, pitch, v.data(), row, rows, 0xa5));
     return p;
 }
 Dev upload(const Host& h, int pad = 0) {
@@ -280,6 +281,7 @@ int check_upload(const std::string& pack, int layer, int pad, cudaStream_t s) {
     std::fclose(ix);
     int bad = 0, matrices = 0;
     for (int req = 0; req <= 2; ++req) {
+        std::printf("PAD_PHASE layer %d pad %d req8 %d upload-check\n", layer, pad, req);
         strata::core::WeightTable wt;
         std::string err;
         uint64_t bytes = 0;
@@ -296,8 +298,8 @@ int check_upload(const std::string& pack, int layer, int pad, cudaStream_t s) {
             if (!w.resident || w.kind != strata::core::WeightKind::Bf16InF32) continue;
             std::vector<uint16_t> host, got((size_t) w.elements);
             if (!wt.read_bf16_host(n, host, err)) { ++bad; continue; }
-            CK(cudaMemcpy2D(got.data(), w.ne0 * 2, w.data, w.hc_row_bytes ? w.hc_row_bytes : w.ne0 * 2,
-                            w.ne0 * 2, w.ne1, cudaMemcpyDeviceToHost));
+            CK(strata::core::hc_download_rows(got.data(), w.data, w.ne0 * 2, w.ne1,
+                                               w.hc_row_bytes ? w.hc_row_bytes : w.ne0 * 2));
             if (got != host) { std::printf("PAD_UPLOAD DIFF BF16 %s pad %d req8 %d\n", n.c_str(), pad, req); ++bad; }
             if (w.hc_row_bytes) {
                 const int slot = n.ends_with("_up.weight") ? 1 : 0;
@@ -318,8 +320,8 @@ int check_upload(const std::string& pack, int layer, int pad, cudaStream_t s) {
             for (size_t i = 0; i < f.size(); ++i) f[i] = f32(host[i]);
             if (req == 2) strata::core::hc_req8_quantize16(f.data(), f.size(), q.data(), sh.data());
             else strata::core::hc_req8_quantize(f.data(), f.size(), q.data(), sc.data());
-            CK(cudaMemcpy2D(qgot.data(), w.ne0, w.dec_i8, w.dec_i8_row_bytes ? w.dec_i8_row_bytes : w.ne0,
-                            w.ne0, w.ne1, cudaMemcpyDeviceToHost));
+            CK(strata::core::hc_download_rows(qgot.data(), w.dec_i8, w.ne0, w.ne1,
+                                               w.dec_i8_row_bytes ? w.dec_i8_row_bytes : w.ne0));
             void* dst = req == 2 ? (void*) shgot.data() : (void*) sgot.data();
             CK(cudaMemcpy(dst, w.dec_i8_scale, sc.size() * 4, cudaMemcpyDeviceToHost));
             const bool scales_same = req == 2 ? sh == shgot : std::memcmp(sc.data(), sgot.data(), sc.size() * 4) == 0;
@@ -497,6 +499,8 @@ int main(int argc, char** argv) {
     CK(cudaMalloc((void**) &b.q8, (size_t) TM * Q8ROW));
     CK(cudaMalloc((void**) &b.cnt, (size_t) (N / 32) * sizeof(unsigned)));
     CK(cudaMemset(b.cnt, 0, (size_t) (N / 32) * sizeof(unsigned)));
+    if (pads) std::printf("PAD_PHASE layer %d pad 0 reference-upload: down %zu B up %zu B inject %zu B norm %zu B\n",
+                          layer, h.wd.size() * 2, h.wu.size() * 2, h.wi.size() * 2, h.wn.size() * 4);
     const Dev w0 = upload(h);
     cudaStream_t s;
     CK(cudaStreamCreate(&s));

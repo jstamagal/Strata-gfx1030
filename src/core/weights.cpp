@@ -1,6 +1,7 @@
 // src/core/weights.cpp - the dense-weight loader.  See the header for the engine-vs-pack distinction.
 #include "strata/core/weights.hpp"
 #include "strata/core/hc_req8.hpp"
+#include "strata/core/hc_rows.hpp"
 #include <vector>
 #include <cmath>
 
@@ -455,7 +456,7 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
             uint64_t done = 0;
             while (done < s.src_bytes) {
                 uint64_t n = std::min(CHUNK, s.src_bytes - done);
-                if (pad) {   // whole source rows: one pitched upload per staging chunk, no per-row API loop
+                if (pad) {   // whole source rows: one host-packed linear upload per staging chunk
                     const uint64_t src_row = row_b * (r.raw16 ? 1 : 2);
                     if (src_row > CHUNK || s.src_bytes % src_row) {
                         err = r.name + ": invalid padded HC source rows";
@@ -532,8 +533,8 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
 
                 const double u0 = now_ms();
                 const cudaError_t upload = pad
-                    ? cudaMemcpy2D(dst_base + r.dst_off + (out_at / row_b) * (row_b + pad), row_b + pad,
-                                   host_src, row_b, row_b, out_bytes / row_b, cudaMemcpyHostToDevice)
+                    ? hc_upload_rows(dst_base + r.dst_off + (out_at / row_b) * (row_b + pad), row_b + pad,
+                                     host_src, row_b, out_bytes / row_b)
                     : cudaMemcpy(dst_base + r.dst_off + out_at, host_src, out_bytes, cudaMemcpyHostToDevice);
                 if (upload != cudaSuccess) {
                     err = "cudaMemcpy failed for " + r.name;
@@ -672,7 +673,7 @@ bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::
         at += al(pitch * w->ne1);
         float* scales = (float*) (dev + at);
         at += al(sc.size() * 4);
-        if (cudaMemcpy2D(codes, pitch, q.data(), w->ne0, w->ne0, w->ne1, cudaMemcpyHostToDevice) != cudaSuccess ||
+        if (hc_upload_rows(codes, pitch, q.data(), w->ne0, w->ne1) != cudaSuccess ||
             cudaMemcpy(scales, sc.data(), sc.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
             err = "STRATA_HC_REQ8: upload failed";
             return false;
@@ -726,8 +727,8 @@ bool WeightTable::make_hc_i8_copies(int64_t lb, int64_t le, uint64_t& bytes, int
     for (WeightRef* w : todo) {
         const size_t ne = (size_t) w->elements;
         h.resize(ne);
-        if (cudaMemcpy2D(h.data(), w->ne0 * 2, w->data, w->hc_row_bytes ? w->hc_row_bytes : w->ne0 * 2,
-                         w->ne0 * 2, w->ne1, cudaMemcpyDeviceToHost) != cudaSuccess) {
+        if (hc_download_rows(h.data(), w->data, w->ne0 * 2, w->ne1,
+                              w->hc_row_bytes ? w->hc_row_bytes : w->ne0 * 2) != cudaSuccess) {
             err = "STRATA_HC_REQ8 (layer split): reading the BF16 rows back failed";
             return false;
         }
@@ -753,7 +754,7 @@ bool WeightTable::make_hc_i8_copies(int64_t lb, int64_t le, uint64_t& bytes, int
         at += al(pitch * w->ne1);
         float* scales = (float*) (dev + at);
         at += al(sbytes);
-        if (cudaMemcpy2D(codes, pitch, q.data(), w->ne0, w->ne0, w->ne1, cudaMemcpyHostToDevice) != cudaSuccess ||
+        if (hc_upload_rows(codes, pitch, q.data(), w->ne0, w->ne1) != cudaSuccess ||
             cudaMemcpy(scales, shost, sbytes, cudaMemcpyHostToDevice) != cudaSuccess) {
             err = "STRATA_HC_REQ8 (layer split): upload failed";
             return false;
