@@ -87,7 +87,7 @@ def build(v):
              'hip_head_lab','hip_head_parity','hip_mmvq_row_parity','hip_owner_select_bench','hip_owner_topk_parity'])
 
 def slot():
-    if not (H/'buildslot.open').is_file() or (H/'buildslot.expect').read_text().strip()!='owner':
+    if not (H/'buildslot.open').is_file() or 'owner' not in (H/'buildslot.expect').read_text().split():
         raise RuntimeError('GPU work refused outside owner build slot')
 
 def tests():
