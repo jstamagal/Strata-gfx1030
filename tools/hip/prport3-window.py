@@ -80,7 +80,7 @@ def main():
     (D/'inputs.json').write_text(json.dumps({'time': datetime.now().astimezone().isoformat(), 'revision': rev, 'sha256': inputs}, indent=2))
     print('No DP arm: #5002 does not retain the live residency/performance shape. No K-transpose arm: #22970 has no live K-quant prompt GEMM.', flush=True)
     env = os.environ.copy()
-    for f in (*FLAGS, 'STRATA_PF_TILE_TABLE_FILE', 'STRATA_SELECT_TWO_PASS_MIN', 'STRATA_PREFILL_TIMING'):
+    for f in (*FLAGS, 'STRATA_PF_TILE_TABLE_FILE', 'STRATA_SELECT_TWO_PASS_MIN', 'STRATA_PREFILL_TIMING', 'STRATA_PF_TILE_STATS'):
         env.pop(f, None)
     records, bad = [], []
     for size, prompt, arms in (('36k', prompt36, ARMS), ('120k', prompt120, ('main','off','qsa','all'))):
@@ -95,7 +95,7 @@ def main():
             settings = selected(arm)
             args = [str(H/'pab2.sh'), name, f'EXE={EXE[arm]}', 'CFG.host=127.0.0.1', 'CFG.layer_split=25',
                     'ARG=--prefill 4096', 'STRATA_PREFILL_PIPE=283', 'STRATA_SPLIT_OWN=1',
-                    'STRATA_PREFILL_TIMING=', 'STRATA_SELECT_TWO_PASS_MIN=',
+                    'STRATA_PREFILL_TIMING=', 'STRATA_SELECT_TWO_PASS_MIN=', 'STRATA_PF_TILE_STATS=',
                     f'STRATA_PF_TILE_TABLE_FILE={TABLE}' if arm in ('table','all') else 'STRATA_PF_TILE_TABLE_FILE=',
                     *[f'{f}={v}' for f,v in settings.items()]]
             jobenv = {**env, 'CFG': str(cfg), 'PROMPT': str(prompt), 'MODEL': 'qwen3.8-abl-iq3_s', 'RUNS': '2', 'MAXTOK': '256', 'TMPDIR': str(W/'scratch')}
@@ -140,6 +140,23 @@ def main():
                     print('RESULT', {k:v for k,v in rec.items() if k != 'request'}, flush=True)
                 except Exception as exc:
                     bad.append(f'{name} run{r}: {exc}')
+    # Separate diagnostic load: count actual CTAs after the live resident sort.
+    # Never mix this host-instrumented arm into the speed measurements above.
+    name = 'prport3_tiles'
+    if (AB/name).exists(): raise ValueError('stale live-route diagnostic')
+    settings = selected('compact')
+    args = [str(H/'pab2.sh'),name,f'EXE={EXE["off"]}','CFG.host=127.0.0.1','CFG.layer_split=25',
+            'ARG=--prefill 4096','STRATA_PREFILL_PIPE=283','STRATA_SPLIT_OWN=1',
+            'STRATA_PF_TILE_STATS=1','STRATA_PF_TILE_TABLE_FILE=','STRATA_PREFILL_TIMING=',
+            *[f'{f}={v}' for f,v in settings.items()]]
+    with (D/'tile-diagnostic.out').open('w') as out:
+        rc = subprocess.run(args,env={**env,'CFG':str(cfg),'PROMPT':str(prompt36),'MODEL':'qwen3.8-abl-iq3_s','RUNS':'1','MAXTOK':'1'},stdout=out,stderr=subprocess.STDOUT).returncode
+    if rc not in (0,143): bad.append(f'live-route diagnostic exit {rc}')
+    log = (AB/name/'engine.log').read_text(errors='replace')
+    tile_rows = re.findall(r'live-route groups=(\d+) rectangular_CTA=(\d+) compact_CTA=(\d+) empty=([\d.]+)%',log)
+    if not tile_rows or int(tile_rows[-1][0]) < 4096: bad.append('missing complete live native route-count sample')
+    for row in tile_rows: print('LIVE_NATIVE_TILE_COUNTS groups/rectangular/compact/empty-percent',row)
+    (D/'tile-waste.json').write_text(json.dumps(tile_rows,indent=2)+'\n')
     for size, _, arms in (('36k',prompt36,ARMS),('120k',prompt120,('main','off','qsa','all'))):
         base = [x for x in records if x['size']==size and x['arm']=='main']
         if len(base) != 4:

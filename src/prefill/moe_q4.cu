@@ -745,7 +745,7 @@ void nl_run(const mmq::Product& p, void* stream) {
         return t == 16 || t == 20 || t == 24 || t == 40 ? t : 0;
     }();
     const int tj = prompt_group_tile(prompt_arch_tile(p.type, g_nl_tj > 0 ? g_nl_tj : env_tj > 0 ? env_tj : 32), p.group_rows, p.n);
-    const int compact = prompt_tile_prefix(a.tiles, p.host_bounds, p.n, tj);
+    const int compact = prompt_tile_prefix(a.tiles, p.host_bounds, p.n, tj, (p.w_rows+WI-1)/WI);
     const dim3 g((unsigned) ((p.w_rows + WI - 1) / WI), (unsigned) (compact ? compact : (p.max_rows + tj - 1) / tj), (unsigned) (compact ? 1 : p.n));
     static const bool perm = [] { const char* v = std::getenv("STRATA_PF_NL_PERM"); return v != nullptr && v[0] == '1'; }();
     // The live IQ3_S config uses TJ=20 and PERM=1. Previously the v_perm

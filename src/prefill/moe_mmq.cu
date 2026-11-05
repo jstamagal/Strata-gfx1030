@@ -593,7 +593,7 @@ __global__ void __launch_bounds__(256) iq3_sload_kernel(ArgsQ51 a) {
 
 template <int TJ, bool Q8K, bool STAGE>
 void iq_tile_launch_impl(ArgsQ51 a, const Product& p, cudaStream_t s) {
-    const int compact = prompt_tile_prefix(a.tiles, p.host_bounds, p.n, TJ);
+    const int compact = prompt_tile_prefix(a.tiles, p.host_bounds, p.n, TJ, (p.w_rows+255)/256);
     const dim3 g((p.w_rows+255)/256, compact ? compact : (p.max_rows+TJ-1)/TJ, compact ? 1 : p.n);
     if (p.type == GGML_TYPE_IQ2_S) iq2s_sload_kernel<TJ, Q8K, STAGE><<<g, 256, 0, s>>>(a);
     else if (p.type == GGML_TYPE_IQ3_XXS) iq3_sload_kernel<true, TJ, Q8K, STAGE><<<g, 256, 0, s>>>(a);

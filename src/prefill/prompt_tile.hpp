@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <array>
 #include <cstdio>
+#include <mutex>
 
 namespace strata::prefill {
 inline bool prompt_reg_stage() {
@@ -35,12 +36,34 @@ inline int prompt_arch_tile(int type, int configured) {
     return on && type >= 0 && type < 64 && table[type] ? table[type] : configured;
 }
 struct PromptTiles { int n = 0; int end[17] = {}; };
-inline int prompt_tile_prefix(PromptTiles& map, const int32_t* bounds, int n, int tj) {
+inline int prompt_tile_prefix(PromptTiles& map, const int32_t* bounds, int n, int tj, int weight_tiles = 1) {
     static const bool on = [] { const char* v = std::getenv("STRATA_PF_COMPACT_TILES"); return v && v[0] == '1'; }();
-    if (!on || !bounds || n <= 0 || n > 16) return 0;
-    map.n = n;
-    for (int e = 0; e < n; ++e) map.end[e+1] = map.end[e] + (bounds[e+1]-bounds[e]+tj-1)/tj;
-    return map.end[n];
+    static const bool stats = [] { const char* v = std::getenv("STRATA_PF_TILE_STATS"); return v && v[0] == '1'; }();
+    if ((!on && !stats) || !bounds || n <= 0 || n > 16) return 0;
+    int total = 0, maxrows = 0;
+    for (int e = 0; e < n; ++e) {
+        const int rows = bounds[e+1]-bounds[e];
+        if (rows > maxrows) maxrows = rows;
+        total += (rows+tj-1)/tj;
+        if (on) map.end[e+1] = total;
+    }
+    if (stats) {
+        // Exact arithmetic on the REAL host routes, after resident sorting.
+        // No GPU sync, readback or planning launch. Diagnostic arm only.
+        static std::mutex mu;
+        static uint64_t calls = 0, rectangular = 0, compact = 0;
+        std::lock_guard<std::mutex> lock(mu);
+        rectangular += (uint64_t) n*((maxrows+tj-1)/tj)*weight_tiles;
+        compact += (uint64_t) total*weight_tiles;
+        const auto count = ++calls;
+        if ((count <= 16 && (count & (count-1)) == 0) || count%4096 == 0) {
+            const auto r = rectangular, c = compact;
+            std::fprintf(stderr, "strata prompt tiles: live-route groups=%llu rectangular_CTA=%llu compact_CTA=%llu empty=%.4f%% (aggregate, after caller's resident sort)\n",
+                (unsigned long long) count, (unsigned long long) r, (unsigned long long) c, r ? 100.0*(r-c)/r : 0.0);
+        }
+    }
+    if (on) map.n = n;
+    return on ? total : 0;
 }
 #if defined(__HIPCC__)
 __device__ inline void prompt_tile_coords(const PromptTiles& map, int& e, int& tile) {
