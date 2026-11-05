@@ -6177,7 +6177,8 @@ class Service:
                     # loaded engine has nothing to start, so it does not wait for the fifo at all
                     if not par:
                         self.ensure_loaded()
-                        if self.snapshots is not None and not emb and not img_keys and (sampling or {}).get("strata_checkpoint") is not False:
+                        if (self.snapshots is not None and not emb and not img_keys
+                                and (sampling or {}).get("strata_checkpoint") is not False):
                             self._restore_saved_conversation(ids, sampling)
                     elif not (self.loaded() and not self._vision_down()):
                         with self._inference_fifo(deadline, cancel):
@@ -6462,7 +6463,7 @@ class Service:
                             and not timed_out and finish in ("stop", "length") and not cancel.is_set()
                             and segments[-1].get("finish") != "nonfinite"
                             and (sampling or {}).get("strata_checkpoint") is not False):
-                        self._autosave_conversation(ids, sampling)
+                        self._autosave_conversation(prompt, sampling)
                 except GeneratorExit:                   # the client disconnected mid-stream
                     finish = "disconnect"
                     raise
@@ -9793,7 +9794,8 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
     cfg = parse_config_text(config_bytes.decode("utf-8-sig"), a.config) if a.config else {}   # Notepad adds a BOM
     split_joined_args(cfg)
     if a.session_autosave or cfg.get("session_autosave") is True:
-        problem = geometry_problem({**cfg, **({"replicas": a.replicas} if a.replicas is not None else {})})
+        modes = {k: v for k, v in {"replicas": a.replicas, "split_serve": a.split_serve}.items() if v is not None}
+        problem = geometry_problem({**cfg, **modes})
         if problem:
             ap.error("session_autosave: " + problem)
         if not (a.slot_save_path or cfg.get("slot_save_path")):
