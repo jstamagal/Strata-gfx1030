@@ -8,6 +8,19 @@ B=$W/build-hip
 L=$H/staging/prport-build.log
 export TMPDIR=$W/scratch CCACHE_TEMPDIR=$W/scratch
 export PATH=${PATH//\/home\/ronald_rump\/.venv\/bin:/}
+# This builder owns these outputs. Retire them before waiting, so a failed/repeated slot cannot reuse
+# an earlier success manifest or done marker. Never require the coordinator to pre-clean them.
+TRASH=/home/ronald_rump/inbox/agents/claude/trash/2026-11-05
+run_id=$(date +%Y%m%dT%H%M%S.%N)-$$
+archive_owned() {
+    if [ -e "$1" ]; then
+        mkdir -p "$TRASH"
+        mv -- "$1" "$TRASH/prport-$run_id-$(date +%s%N)-$(basename -- "$1")"
+    fi
+}
+for old in "$L" "$H/staging/prport-build.commit" "$H/staging/prport-build.sha256" "$H/buildslot.done.prport"; do
+    archive_owned "$old"
+done
 until [ -f "$H/buildslot.open" ] && grep -qx prport "$H/buildslot.expect" 2>/dev/null; do sleep 20; done
 exec > "$L" 2>&1
 trap 'rc=$?; touch "$H/buildslot.done.prport" || rc=$?; echo "build exit $rc"; exit "$rc"' EXIT
@@ -25,10 +38,10 @@ fi
 echo "main $(git -C "$R" rev-parse --short main): no engine commits missing"
 python3 -I "$W/tools/hip/prport_cache.py" flags "$R/build-hip/CMakeCache.txt" > "$TMPDIR/prport-cmake-flags"
 mapfile -t cache_flags < "$TMPDIR/prport-cmake-flags"
-nice -n 19 cmake -S "$W" -B "$B" -G Ninja "${cache_flags[@]}"
+nice -n 19 ionice -c3 cmake -S "$W" -B "$B" -G Ninja "${cache_flags[@]}"
 echo 'configure exit 0'
 python3 -I "$W/tools/hip/prport_cache.py" check "$R/build-hip/CMakeCache.txt" "$B/CMakeCache.txt"
-nice -n 19 cmake --build "$B" -j8 --target strata hip_prport
+nice -n 19 ionice -c3 cmake --build "$B" -j4 --target strata hip_prport
 python3 -I "$W/tools/hip/prport_isa.py" "$W" "$B"
 # Only this slot executes GPU code. Every port gets its own process: a parity failure or sticky device
 # error cannot prevent the other ports from running. Run all parity first, then bench+parity (including
@@ -53,7 +66,10 @@ done
 echo "PRPORT_SLOT_RESULT failed_runs=$failures"
 [ "$failures" -eq 0 ] || exit 1
 # END PRPORT SUITE
-sha256sum "$B/strata" "$B/hip_prport" | tee "$H/staging/prport-build.sha256"
 [ "$build_commit" = "$(git -C "$W" rev-parse HEAD)" ] || { echo 'GATE FAIL: source revision changed during build/tests'; exit 95; }
-printf '%s\n' "$build_commit" > "$H/staging/prport-build.commit"
+sha256sum "$B/strata" "$B/hip_prport" > "$TMPDIR/prport-build.sha256.$$"
+printf '%s\n' "$build_commit" > "$TMPDIR/prport-build.commit.$$"
+mv -- "$TMPDIR/prport-build.sha256.$$" "$H/staging/prport-build.sha256"
+mv -- "$TMPDIR/prport-build.commit.$$" "$H/staging/prport-build.commit"
+cat "$H/staging/prport-build.sha256"
 echo "prport build end $(date -Is)"

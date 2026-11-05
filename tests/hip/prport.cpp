@@ -17,17 +17,56 @@
 #include <vector>
 using namespace strata::kernels;
 static void ck(cudaError_t e) { if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e)); }
+// BEGIN FIXTURE TRANSFERS
 static cudaStream_t fixture_stream = nullptr;
+// Pageable vectors never reach a HIP async transfer. One pinned allocation survives the whole port;
+// every bounded chunk completes before its bytes are reused or copied into an ordinary host vector.
+struct PinnedTransfers {
+    static constexpr size_t chunk_bytes = 1u << 20;
+    cudaStream_t stream;
+    unsigned char* pinned = nullptr;
+    explicit PinnedTransfers(cudaStream_t s) : stream(s) {
+        ck(cudaHostAlloc(reinterpret_cast<void**>(&pinned),chunk_bytes,cudaHostAllocDefault));
+    }
+    ~PinnedTransfers() {
+        if(pinned){(void)cudaStreamSynchronize(stream);(void)cudaFreeHost(pinned);}
+    }
+    PinnedTransfers(const PinnedTransfers&) = delete;
+    PinnedTransfers& operator=(const PinnedTransfers&) = delete;
+    void upload(void* device,const void* host,size_t bytes) {
+        auto* dst=static_cast<unsigned char*>(device);
+        const auto* src=static_cast<const unsigned char*>(host);
+        for(size_t off=0;off<bytes;){
+            const size_t n=std::min(chunk_bytes,bytes-off);
+            std::memcpy(pinned,src+off,n);
+            ck(cudaMemcpyAsync(dst+off,pinned,n,cudaMemcpyHostToDevice,stream));
+            ck(cudaStreamSynchronize(stream));
+            off+=n;
+        }
+    }
+    void download(void* host,const void* device,size_t bytes) {
+        auto* dst=static_cast<unsigned char*>(host);
+        const auto* src=static_cast<const unsigned char*>(device);
+        for(size_t off=0;off<bytes;){
+            const size_t n=std::min(chunk_bytes,bytes-off);
+            ck(cudaMemcpyAsync(pinned,src+off,n,cudaMemcpyDeviceToHost,stream));
+            ck(cudaStreamSynchronize(stream));
+            std::memcpy(dst+off,pinned,n);
+            off+=n;
+        }
+    }
+};
+static PinnedTransfers* fixture_transfers = nullptr;
 template<class T> struct D {
     T* p = nullptr; size_t n;
     explicit D(size_t n_) : n(n_) { ck(cudaMalloc((void**)&p, n*sizeof(T))); }
-    ~D() { if (p) (void) cudaFree(p); }
+    ~D() { if (p) {(void)cudaStreamSynchronize(fixture_stream);(void)cudaFree(p);} }
     D(const D&) = delete; D& operator=(const D&) = delete;
-    // Copies and fills use the kernel stream explicitly; no dependency on HIP's legacy-stream ordering.
-    void up(const std::vector<T>& x) { if (x.size()!=n) throw std::runtime_error("fixture size"); ck(cudaMemcpyAsync(p,x.data(),n*sizeof(T),cudaMemcpyHostToDevice,fixture_stream)); ck(cudaStreamSynchronize(fixture_stream)); }
-    std::vector<T> get() { std::vector<T> x(n); ck(cudaMemcpyAsync(x.data(),p,n*sizeof(T),cudaMemcpyDeviceToHost,fixture_stream)); ck(cudaStreamSynchronize(fixture_stream)); return x; }
+    void up(const std::vector<T>& x) { if (x.size()!=n) throw std::runtime_error("fixture size"); fixture_transfers->upload(p,x.data(),n*sizeof(T)); }
+    std::vector<T> get() { std::vector<T> x(n); fixture_transfers->download(x.data(),p,n*sizeof(T)); return x; }
     void fill(int x=0) { ck(cudaMemsetAsync(p,x,n*sizeof(T),fixture_stream)); }
 };
+// END FIXTURE TRANSFERS
 static int cases=0;
 template<class T> static void eq(const std::vector<T>& a,const std::vector<T>& b,const char* what) {
     ++cases;
@@ -149,7 +188,7 @@ static void head(cudaStream_t s,bool timing) {
     D<float> x(MT*N),y(MT*NV);D<int32_t> out(MT);D<uint32_t> nf(MT*kNonfiniteBlocks);
     std::vector<uint8_t> hw(bytes);for(auto& v:hw)v=rng();for(size_t b=0;b<bytes/210;++b){uint16_t d=0x2400+(rng()&1023);std::memcpy(hw.data()+b*210+208,&d,2);}
     x.up(randoms(x.n,1));
-    for(int align:{0,2}){ck(cudaMemcpyAsync(weights.p+align,hw.data(),bytes,cudaMemcpyHostToDevice,s));ck(cudaStreamSynchronize(s));
+    for(int align:{0,2}){fixture_transfers->upload(weights.p+align,hw.data(),bytes);
         for(int variant:{2,3})for(int T=1;T<=MT;++T){head_wide_set_variant(variant);native_quantize_q8_1(x.p,xq.p,N,T,s);
             auto run=[&]{head_wide(weights.p+align,xq.p,y.p,N,NV,T,scratch.p,out.p,nf.p,s);};
             flag(sw,0);y.fill(0x5a);out.fill(0x5a);nf.fill(0x5a);run();auto yr=y.get();auto ir=out.get();auto fr=nf.get();
@@ -217,14 +256,20 @@ int main(int argc,char** argv) {
             flag("STRATA_GDN_PR3226",0);flag("STRATA_HEAD_NT25362",0);flag("STRATA_ARGMAX_PR26812",0);
             head_wide_set_variant(0);head_wide_set_grid(0);
             ck(cudaStreamCreate(&s));fixture_stream=s;
-            p.fn(s,timing);ck(cudaStreamSynchronize(s));ck(cudaStreamDestroy(s));s=nullptr;
+            {
+                PinnedTransfers transfers(s);fixture_transfers=&transfers;
+                std::printf("FIXTURE_TRANSFERS %s pinned_host_bytes=%zu max_copy_bytes=%zu stream_ordered\n",p.name,PinnedTransfers::chunk_bytes,PinnedTransfers::chunk_bytes);
+                p.fn(s,timing);ck(cudaStreamSynchronize(s));
+                fixture_transfers=nullptr;
+            }
+            ck(cudaStreamDestroy(s));s=nullptr;
             std::printf("PORT_RESULT %s PASS checks=%d phase=%s\n",p.name,cases,timing?"bench":"parity");
         }catch(const std::exception& e){
             ++failures;
             std::fprintf(stderr,"PORT_RESULT %s FAIL checks=%d phase=%s: %s\n",p.name,cases,timing?"bench":"parity",e.what());
             if(s)(void)cudaStreamDestroy(s);
         }
-        fixture_stream=nullptr;total+=cases;
+        fixture_transfers=nullptr;fixture_stream=nullptr;total+=cases;
     }
     std::printf("PRPORT %s %d bitwise checks, %d failed ports\n",failures?"FAILED":"PASSED",total,failures);
     return failures?1:0;

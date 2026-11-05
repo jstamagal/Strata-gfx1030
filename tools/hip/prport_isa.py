@@ -32,7 +32,7 @@ def main(w, b):
             i += 1
     obj = dest / 'head.gfx1030.o'
     bundle = dest / 'head.bundle'
-    subprocess.run(['nice', '-n', '19', *args, '--cuda-device-only', '-o', str(bundle)], check=True, cwd=b)
+    subprocess.run(['nice', '-n', '19', 'ionice', '-c3', *args, '--cuda-device-only', '-o', str(bundle)], check=True, cwd=b)
     tools = '/opt/rocm/llvm/bin/'
     targets = run([tools + 'clang-offload-bundler', '-list', '-type=o', '-input=' + str(bundle)]).splitlines()
     target = next(t for t in targets if t.startswith('hip') and t.endswith('--gfx1030'))
