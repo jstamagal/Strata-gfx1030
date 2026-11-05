@@ -47,6 +47,8 @@
 #include "strata/core/uma_cache.hpp"
 #include "strata/core/remote_experts.hpp"
 #include "strata/core/on_device.hpp"
+#include "strata/core/twocard_copy.hpp"
+#include "strata/program/prefill_ceiling.hpp"
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/layout.hpp"
@@ -9347,6 +9349,18 @@ int main(int argc, char** argv) {
                  : g_lend_keep != 128 ? (int64_t) 100   // a card too short for the usual loan (see the cache sizing) lends what it must: the cap is for cards with room
                  : (int64_t) (strata::prefill::Prefill::pinned_share() >= 0.9 ? 90 : 85);
     }();
+    // PR #3306: each stage can sub-chunk its incoming hand-off without pulling the whole chain down.
+    std::vector<int64_t> prefill_max;
+    const char* pf_max_env = std::getenv("STRATA_PREFILL_MAX");
+    if (!strata::program::parse_prefill_ceilings(pf_max_env ? pf_max_env : "", prefill_max)) {
+        std::fprintf(stderr, "strata generate: STRATA_PREFILL_MAX needs comma-separated multiples of 256 (0: no cap)\n");
+        return 2;
+    }
+    if (!prefill_max.empty() && (!multi_gpu || o.prefill_head_alias || prefill_max.size() > stages.size() + 1)) {
+        std::fprintf(stderr, "strata generate: STRATA_PREFILL_MAX requires a layer split, at most one entry per stage, and no head alias\n");
+        return 2;
+    }
+    auto part_ceiling = [&](size_t part, int64_t c) { return strata::program::prefill_ceiling(prefill_max, part, c); };
     // The largest chunk --prefill auto may pick: the operator's ceiling (--prefill auto:N) and never past the
     // context, but a bare `auto` always reaches 8192.  32768 and 16384 stay opt-in (#282): a 32K prompt with
     // IQ2_XS (RTX 5090, 64K context) read at 5,624 tok/s in 8192-token chunks and 6,465 in one 32768 chunk (40K
@@ -9397,6 +9411,8 @@ int main(int argc, char** argv) {
         }
     }
     if (o.prefill_auto_cap > 0) auto_ceiling = std::min<int64_t>(auto_ceiling, o.prefill_auto_cap);   // #1630
+    auto_ceiling = part_ceiling(0, auto_ceiling);
+    o.prefill_chunk = part_ceiling(0, o.prefill_chunk);
     // The auto scan used to walk a fixed list of sizes - 32768, 16384, 8192, 6144, ... - and take the first that
     // fit.  That list is coarse exactly where a rig needs it: this one affords ~8,700 tokens and was handed 8192,
     // and 8704 is not on it.  `bytes_needed` is a sum of (T x positive constant) terms plus a max of such sums,
@@ -9942,7 +9958,7 @@ int main(int argc, char** argv) {
                 const int64_t lb = i == 0 ? 0 : stages[i - 1]->lb;
                 const int64_t le = i == 0 ? split_at[0] : stages[i - 1]->le;
                 if (xc.slots() <= 0 || le <= lb) continue;
-                const uint64_t need = strata::prefill::Prefill::bytes_needed(g, ses, bound);
+                const uint64_t need = strata::prefill::Prefill::bytes_needed(g, ses, part_ceiling(i, bound));
                 if (own_ok) {   // the card funds its buffers at any chunk the scan can pick: nothing is lent
                     const strata::core::OnDevice on(dev);
                     size_t fb = 0, tb = 0;
@@ -10245,6 +10261,7 @@ int main(int argc, char** argv) {
             int32_t first = -1;            // the first slot it may lend, for the chunk that was chosen
             int32_t first_now = -1;        // where its buffers are laid out now
             int64_t lent_chunk = 0;
+            int64_t cap = 0;               // PR #3306: this participant's own layout ceiling
             std::vector<std::pair<int32_t, int32_t>> lent;
         };
         // bytes -> slots for one cache: exact when it knows its per-slot offsets (a native pack's blobs differ
@@ -10253,8 +10270,9 @@ int main(int argc, char** argv) {
             return strata::program::split_lend_slots(xc.slots(), xc.bytes(), xc.slot_offsets(),
                                                      (uint64_t) strata::kernels::cpu::expert_layout().max_blob, need);
         };
+        auto part_chunk = [&](const PfPart& p, int64_t c) { return strata::program::prefill_ceiling(c, p.cap); };
         auto part_slots = [&](const PfPart& p, int64_t c) -> int64_t {
-            return cache_slots_for(*p.cache, strata::prefill::Prefill::bytes_needed(g, *p.ses, c, srcp != nullptr));
+            return cache_slots_for(*p.cache, strata::prefill::Prefill::bytes_needed(g, *p.ses, part_chunk(p, c), srcp != nullptr));
         };
         auto part_bytes = [&](const PfPart& p, int32_t first) -> uint64_t {
             strata::core::ExpertCache& xc = *p.cache;
@@ -10274,9 +10292,13 @@ int main(int argc, char** argv) {
         // whose cache already filled its reserve, that is the over-subscription the auto sizing avoids - so the
         // chunk is the largest one EVERY participant can lend (a smaller chunk only reads slower)
         if (pf_borrow && d_res != nullptr) {
-            pf_parts.push_back({&xcache, &ss, &sp, -1, 0, multi_gpu ? split_at[0] : g.n_layers, -1, -1, 0, {}});
-            for (auto& st : stages)
-                pf_parts.push_back({&st->cache, &st->ss, &st->sp, st->dev, st->lb, st->le, -1, -1, 0, {}});
+            pf_parts.push_back({&xcache, &ss, &sp, -1, 0, multi_gpu ? split_at[0] : g.n_layers, -1, -1, 0,
+                                prefill_max.empty() ? 0 : prefill_max[0], {}});
+            for (size_t i = 0; i < stages.size(); ++i) {
+                auto& st = stages[i];
+                pf_parts.push_back({&st->cache, &st->ss, &st->sp, st->dev, st->lb, st->le, -1, -1, 0,
+                                    i + 1 < prefill_max.size() ? prefill_max[i + 1] : 0, {}});
+            }
             // The two tests plan_lend makes for CUDA0 alone, one participant at a time: a loan must leave the
             // 128-slot floor.  The percentage cap is an AUTO-chunk rule and only the auto scan applies it - an
             // explicit --prefill is the operator's number, and a loan of it only has to fit.  With one participant
@@ -10318,7 +10340,7 @@ int main(int argc, char** argv) {
                     const int64_t budget = std::max<int64_t>(0, std::min(p.cache->slots() - g_lend_keep,
                                                                         kAutoLendPct * p.cache->slots() / 100));
                     const uint64_t avail = part_bytes(p, (int32_t) (p.cache->slots() - budget));
-                    const uint64_t nonring = strata::prefill::Prefill::bytes_needed_no_ring(g, *p.ses, c, srcp != nullptr);
+                    const uint64_t nonring = strata::prefill::Prefill::bytes_needed_no_ring(g, *p.ses, part_chunk(p, c), srcp != nullptr);
                     room = std::min(room, (int64_t) ((avail - std::min(avail, nonring)) / (uint64_t) kBlob));
                 }
                 return room;
@@ -10334,6 +10356,7 @@ int main(int argc, char** argv) {
                 for (const int64_t c : kAutoChunks) {
                     if (c > 8192 && (c > o.prefill_auto_max || c > o.max_context)) continue;   // #282, as plan_lend
                     if (o.prefill_auto_cap > 0 && c > o.prefill_auto_cap) continue;   // #1630
+                    if (part_ceiling(0, c) != c) continue;
                     if (fits(c, true, only)) return c;
                 }
                 return 0;
@@ -10519,7 +10542,7 @@ int main(int argc, char** argv) {
                         const strata::core::OnDevice on(p.dev);
                         size_t fb = 0, tb = 0;
                         if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) { (void) cudaGetLastError(); continue; }
-                        const uint64_t need = strata::prefill::Prefill::bytes_needed(g, *p.ses, chunk, srcp != nullptr);
+                        const uint64_t need = strata::prefill::Prefill::bytes_needed(g, *p.ses, part_chunk(p, chunk), srcp != nullptr);
                         if ((uint64_t) fb >= need + (3ull << 29)) {
                             std::fprintf(stderr, "strata serve:   CUDA%d keeps its own prompt buffers (%.2f GiB of "
                                                  "%.2f GiB free): no loan\n", p.dev < 0 ? 0 : p.dev,
@@ -10571,6 +10594,7 @@ int main(int argc, char** argv) {
                                  "%lld MiB free\n",
                          (long long) o.prefill_chunk, (long long) (borrow_bytes >> 20), (long long) (free_b >> 20));
         }
+        o.prefill_chunk = part_ceiling(0, o.prefill_chunk);   // fallbacks must respect the chain's explicit ceiling too
 #if defined(STRATA_GPU_METAL)
         // Metal: the prompt path's buffers are the Metal window's own (a region of its expert arena, metal/src/engine/window.cpp) - there is
         // no loan of expert-cache slots.  Taking one anyway made short prompts end in `Prefill::relayout` ("a chunk of at most 0": the Metal
@@ -10717,7 +10741,7 @@ int main(int argc, char** argv) {
                 st.sp.set_ring_room(room_here ? mtp_room_slots : 0);
                 st.sp.set_ring_room_base(room_here ? mtp.experts_base() : nullptr, room_here ? mtp.experts_bytes() : 0);
                 if (share_pool) st.sp.set_cpu_pool(&pool);   // one stage at a time takes it for a chunk (prefill.cpp)
-                if (!st.sp.init(st.wt, g, st.ss, srcp, &st.cache, host_res.data(), o.prefill_chunk, (void*) st.stream,
+                if (!st.sp.init(st.wt, g, st.ss, srcp, &st.cache, host_res.data(), part_ceiling(i + 1, o.prefill_chunk), (void*) st.stream,
                                 err, sb, sbb, o.prefill_head_alias)) {
                     err = "layer split, CUDA" + std::to_string(st.dev) + " prompt path: " + err;
                     return err.find("do not fit") != std::string::npos ? 2 : 1;
@@ -10753,7 +10777,7 @@ int main(int argc, char** argv) {
                     const strata::core::OnDevice on(dev);
                     size_t fb = 0, tb = 0;
                     cudaMemGetInfo(&fb, &tb);
-                    const int64_t need = (int64_t) strata::prefill::Prefill::bytes_needed(g, i == 0 ? ss : stages[i - 1]->ss, c, srcp != nullptr);
+                    const int64_t need = (int64_t) strata::prefill::Prefill::bytes_needed(g, i == 0 ? ss : stages[i - 1]->ss, part_ceiling(i, c), srcp != nullptr);
                     if (need + kHeadroom > (int64_t) fb) {
                         dev_out = dev < 0 ? 0 : dev; need_out = need; free_out = (int64_t) fb;
                         return false;
@@ -10859,6 +10883,12 @@ int main(int argc, char** argv) {
         };
         arm_prompt_helpers();
         mem_mark("the head and the prompt path");
+        if (!prefill_max.empty()) {
+            std::fprintf(stderr, "twocard prompt: stage=0 chunk=%lld cap=%lld\n", (long long) sp.chunk(), (long long) prefill_max[0]);
+            for (size_t i = 0; i < stages.size(); ++i)
+                std::fprintf(stderr, "twocard prompt: stage=%zu chunk=%lld cap=%lld\n", i + 1,
+                             (long long) stages[i]->sp.chunk(), (long long) (i + 1 < prefill_max.size() ? prefill_max[i + 1] : 0));
+        }
         // #340: STRATA_SPLIT_SMALL_OWN=S (tokens): on a layer split, every stage that borrows keeps the slots for an
         // S-token chunk's buffers for the whole session (0.1.29's own buffers, carved from the tail of its cache):
         // a request of at most S prompt tokens then lends, streams and refills nothing, a longer one lends (and
@@ -14320,10 +14350,9 @@ int main(int argc, char** argv) {
                     // queued on the drafter's own stream after the window's host sync, so the draft graph reads it.
                     const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) b]->device());
                     const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
-                    if (cudaMemcpyAsync(slot_mtp_rows[(size_t) b].get(),
-                                        ver.final_R_all() + (size_t) first[t] * stride,
-                                        2 * stride * sizeof(float), cudaMemcpyDeviceToDevice,
-                                        slot_mtp[(size_t) b]->stream()) != cudaSuccess ||
+                    if (strata::core::copy_local_f32<strata::core::LocalCopySite::VerifySource>(
+                            slot_mtp_rows[(size_t) b].get(), ver.final_R_all() + (size_t) first[t] * stride,
+                            (int64_t) (2 * stride), slot_mtp[(size_t) b]->stream()) != cudaSuccess ||
                         !slot_mtp[(size_t) b]->draft(2, outb + first[t], pos[first[t]], keep[b] - 1,
                                                     sl.draft.data(), err)) {
                         std::printf("ERR batch MTP slot %d: %s\n", b, err.c_str());
@@ -14600,8 +14629,8 @@ int main(int argc, char** argv) {
                 const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) blk.b]->device());
                 sl.draft_ready = false;
                 const float* src = vk.final_R_all() + (size_t) blk.f * stride;
-                if (cudaMemcpyAsync(slot_mtp_rows[(size_t) blk.b].get(), src, (size_t) blk.n * stride * sizeof(float),
-                                    cudaMemcpyDeviceToDevice, vk.stream()) != cudaSuccess ||
+                if (strata::core::copy_local_f32<strata::core::LocalCopySite::VerifySource>(
+                        slot_mtp_rows[(size_t) blk.b].get(), src, (int64_t) ((size_t) blk.n * stride), vk.stream()) != cudaSuccess ||
                     cudaEventRecord(pm_copied[(size_t) blk.b], vk.stream()) != cudaSuccess ||
                     cudaStreamWaitEvent(slot_mtp[(size_t) blk.b]->stream(), pm_copied[(size_t) blk.b], 0) != cudaSuccess ||
                     !slot_mtp[(size_t) blk.b]->chain_launch(blk.n, outb + blk.f, G.pos[blk.f], blk.keep - 1, nullptr, 0,
@@ -16630,15 +16659,16 @@ int main(int argc, char** argv) {
                 bool any = false;
                 for (PfPart& p : pf_parts) {
                     if (p.first < 0) continue;
+                    const int64_t want_cap = part_chunk(p, want);
                     if (!p.lent.empty()) {
-                        if (want <= p.lent_chunk) continue;            // its current loan already covers this
+                        if (want_cap <= p.lent_chunk) continue;        // its current loan already covers this
                         // ONLY this participant's loan goes back: `refill` would return the other participants'
                         // loans too, and their buffers are still laid out in their caches - marking those slots
                         // resident again would hand the next window a prompt buffer in place of an expert
                         if (!refill_one(p, e)) return false;
                     }
                     const strata::core::OnDevice on(p.dev);
-                    int64_t want_p = want;
+                    int64_t want_p = want_cap;
                     int32_t first = p.first_now;
                     // --prefill-head-alias: the loan laid out at start (slot 1 on) is kept; a hybrid layout cannot relayout.
                     // (STRATA_MTP_ROOM_MIN's room is not one: its slots are the drafter's own bytes, so a roomed
@@ -16658,9 +16688,9 @@ int main(int argc, char** argv) {
                             e = "prefill: no chunk of this request fits the slots that can be lent (#2090)";
                             return false;
                         }
-                        if (want_p != want)
+                        if (want_p != want_cap)
                             std::fprintf(stderr, "strata serve: prompt chunk %lld -> %lld tokens for this request: its "
-                                         "buffers do not fit the slots that can be lent (#2090)\n", (long long) want,
+                                         "buffers do not fit the slots that can be lent (#2090)\n", (long long) want_cap,
                                          (long long) want_p);
                         if (need_p > p.cache->slots() - p.first)   // the case that ended the engine before (#2090)
                             std::fprintf(stderr, "strata serve: the loan for a chunk of %lld tokens (%lld slots) is larger than the "
@@ -17901,6 +17931,7 @@ int main(int argc, char** argv) {
                 std::string pl_trace;
                 const Clock::time_point pl_tr0 = Clock::now();
                 auto tre = [&](const char* ev, int seq, int x0 = 0, int x1 = 0) {
+                    strata::core::twocard_mark(ev, seq, x0, x1);
                     if (pl_trace_path == nullptr) return;
                     char b[96];
                     std::snprintf(b, sizeof b, "%.3f %s %d %d %d\n",
@@ -17973,7 +18004,10 @@ int main(int argc, char** argv) {
                 strata::core::DraftCumAdapt pl_cum = req_cum;
                 auto pl_chain_launch = [&](auto&&... args) {
                     pl_cum = req_cum;
-                    return mtp.chain_launch(std::forward<decltype(args)>(args)...);
+                    strata::core::twocard_mark("chain_begin");
+                    const bool ok = mtp.chain_launch(std::forward<decltype(args)>(args)...);
+                    strata::core::twocard_mark("chain_end");
+                    return ok;
                 };
                 auto t_rule = [&](const float* pr, int from, int avail, int cap, double minp) {
                     if (cum_on) return pl_cum.rows(pr + from, std::max(0, avail - from), cap);
