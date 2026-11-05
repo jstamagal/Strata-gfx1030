@@ -64,3 +64,11 @@ Both delegate to versioned scripts in the worktree.
 - Follow-up window TC2 (3cdbd4f70): staging/85-windowtwocard2.sh.
   - Arms m / o / g-fixed / device / both; agent, edit24 and 36K mirrored; strict text identity; ~65-70 min.
   - Builder compiles inside the third slot.
+
+## Slot 3 result (14:28-14:29, coordinator)
+- Build and every CPU self-test passed (prefill ceiling, group scratch, MTP tail metadata, TC2 and profile readers).
+- GPU test tests/hip/mtp_handoff.cpp FAILED: "invalid metadata fails closed with safe dummy inputs". With invalid tail
+  metadata (pick = -1, T=1, max_t=16, heads=4, vocab=1000) the device chain must set `MtpTailInvalid` and zero the token
+  and output. On the GPU it did not. `build exit 1`; window TC2 was not run.
+- Next: fix the device-chain error path, rebuild in a slot alone, then window TC2. g-fixed (PF_GROUP_SCRATCH) is not
+  affected by this test but ships in the same binary.
