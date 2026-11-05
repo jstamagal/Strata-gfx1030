@@ -1,0 +1,778 @@
+{
+"A": {
+"0": {
+"gu": "iq2xs",
+"down": "iq3s"
+},
+"1": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"2": {
+"gu": "iq2xs",
+"down": "iq3s"
+},
+"3": {
+"gu": "iq2xs",
+"down": "iq3s"
+},
+"4": {
+"gu": "iq2xs",
+"down": "iq3s"
+},
+"5": {
+"gu": "iq2xs",
+"down": "iq3s"
+},
+"6": {
+"gu": "iq2xs",
+"down": "iq3s"
+},
+"7": {
+"gu": "iq2xs",
+"down": "iq3s"
+},
+"8": {
+"gu": "iq3s",
+"down": "iq3s"
+},
+"9": {
+"gu": "iq2xs",
+"down": "iq3s"
+},
+"10": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"11": {
+"gu": "iq2xs",
+"down": "iq3s"
+},
+"12": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"13": {
+"gu": "iq3s",
+"down": "iq3s"
+},
+"14": {
+"gu": "iq2xs",
+"down": "iq3s"
+},
+"15": {
+"gu": "iq2xs",
+"down": "iq3s"
+},
+"16": {
+"gu": "iq2xs",
+"down": "iq3s"
+},
+"17": {
+"gu": "iq2xs",
+"down": "iq3s"
+},
+"18": {
+"gu": "iq2xs",
+"down": "iq3s"
+},
+"19": {
+"gu": "iq2xs",
+"down": "iq3s"
+},
+"20": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"21": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"22": {
+"gu": "iq2xs",
+"down": "iq3s"
+},
+"23": {
+"gu": "iq2xs",
+"down": "iq3s"
+},
+"24": {
+"gu": "iq2xs",
+"down": "iq3s"
+},
+"25": {
+"gu": "iq2xs",
+"down": "iq3s"
+},
+"26": {
+"gu": "iq2xs",
+"down": "iq3s"
+},
+"27": {
+"gu": "iq2xs",
+"down": "iq3s"
+},
+"28": {
+"gu": "iq2xs",
+"down": "iq3s"
+},
+"29": {
+"gu": "iq2xs",
+"down": "iq3s"
+},
+"30": {
+"gu": "iq2xs",
+"down": "iq3xxs"
+},
+"31": {
+"gu": "iq2xs",
+"down": "iq3s"
+},
+"32": {
+"gu": "iq2xs",
+"down": "iq3s"
+},
+"33": {
+"gu": "iq2xs",
+"down": "iq3s"
+},
+"34": {
+"gu": "iq2xs",
+"down": "iq3s"
+},
+"35": {
+"gu": "iq2xs",
+"down": "iq3s"
+},
+"36": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"37": {
+"gu": "iq3s",
+"down": "iq3s"
+},
+"38": {
+"gu": "iq2xs",
+"down": "iq3s"
+},
+"39": {
+"gu": "iq2xs",
+"down": "iq3s"
+},
+"40": {
+"gu": "iq2xs",
+"down": "iq3s"
+},
+"41": {
+"gu": "iq2xs",
+"down": "iq3s"
+},
+"42": {
+"gu": "iq2xs",
+"down": "iq3s"
+},
+"43": {
+"gu": "iq2xs",
+"down": "iq3s"
+},
+"44": {
+"gu": "iq2xs",
+"down": "iq3s"
+},
+"45": {
+"gu": "iq2xs",
+"down": "iq3s"
+},
+"46": {
+"gu": "iq2xs",
+"down": "iq3s"
+},
+"47": {
+"gu": "iq2xs",
+"down": "iq3s"
+}
+},
+"B": {
+"0": {
+"gu": "iq3s",
+"down": "iq3s"
+},
+"1": {
+"gu": "iq3s",
+"down": "iq3s"
+},
+"2": {
+"gu": "iq3s",
+"down": "iq3s"
+},
+"3": {
+"gu": "iq3s",
+"down": "iq3s"
+},
+"4": {
+"gu": "iq3s",
+"down": "iq3s"
+},
+"5": {
+"gu": "iq3s",
+"down": "iq3s"
+},
+"6": {
+"gu": "iq3s",
+"down": "iq3s"
+},
+"7": {
+"gu": "iq3s",
+"down": "iq3s"
+},
+"8": {
+"gu": "iq3xxs",
+"down": "iq3xxs"
+},
+"9": {
+"gu": "iq3s",
+"down": "iq3s"
+},
+"10": {
+"gu": "iq3s",
+"down": "iq3s"
+},
+"11": {
+"gu": "iq3s",
+"down": "iq3s"
+},
+"12": {
+"gu": "iq3s",
+"down": "iq3s"
+},
+"13": {
+"gu": "iq3s",
+"down": "iq3s"
+},
+"14": {
+"gu": "iq3s",
+"down": "iq3s"
+},
+"15": {
+"gu": "iq3s",
+"down": "iq3s"
+},
+"16": {
+"gu": "iq3s",
+"down": "iq3s"
+},
+"17": {
+"gu": "iq3s",
+"down": "iq3s"
+},
+"18": {
+"gu": "iq3xxs",
+"down": "iq3s"
+},
+"19": {
+"gu": "iq3s",
+"down": "iq3s"
+},
+"20": {
+"gu": "iq3xxs",
+"down": "iq3xxs"
+},
+"21": {
+"gu": "iq3s",
+"down": "iq3s"
+},
+"22": {
+"gu": "iq3xxs",
+"down": "iq3s"
+},
+"23": {
+"gu": "iq3xxs",
+"down": "iq3s"
+},
+"24": {
+"gu": "iq3xxs",
+"down": "iq3s"
+},
+"25": {
+"gu": "iq3s",
+"down": "iq3s"
+},
+"26": {
+"gu": "iq3s",
+"down": "iq3s"
+},
+"27": {
+"gu": "iq3s",
+"down": "iq3s"
+},
+"28": {
+"gu": "iq3s",
+"down": "iq3s"
+},
+"29": {
+"gu": "iq3s",
+"down": "iq3s"
+},
+"30": {
+"gu": "iq3xxs",
+"down": "iq3xxs"
+},
+"31": {
+"gu": "iq3s",
+"down": "iq3s"
+},
+"32": {
+"gu": "iq3xxs",
+"down": "iq3xxs"
+},
+"33": {
+"gu": "iq3xxs",
+"down": "iq3s"
+},
+"34": {
+"gu": "iq3xxs",
+"down": "iq3xxs"
+},
+"35": {
+"gu": "iq3s",
+"down": "iq3s"
+},
+"36": {
+"gu": "iq3xxs",
+"down": "iq3xxs"
+},
+"37": {
+"gu": "iq3xxs",
+"down": "iq3xxs"
+},
+"38": {
+"gu": "iq3s",
+"down": "iq3s"
+},
+"39": {
+"gu": "iq3s",
+"down": "iq3s"
+},
+"40": {
+"gu": "iq3s",
+"down": "iq3s"
+},
+"41": {
+"gu": "iq3s",
+"down": "iq3s"
+},
+"42": {
+"gu": "iq3s",
+"down": "iq3s"
+},
+"43": {
+"gu": "iq3xxs",
+"down": "iq3xxs"
+},
+"44": {
+"gu": "iq3s",
+"down": "iq3s"
+},
+"45": {
+"gu": "iq3s",
+"down": "iq3s"
+},
+"46": {
+"gu": "iq3s",
+"down": "iq3s"
+},
+"47": {
+"gu": "iq3s",
+"down": "iq3s"
+}
+},
+"D": {
+"0": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"1": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"2": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"3": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"4": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"5": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"6": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"7": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"8": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"9": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"10": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"11": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"12": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"13": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"14": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"15": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"16": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"17": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"18": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"19": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"20": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"21": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"22": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"23": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"24": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"25": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"26": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"27": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"28": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"29": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"30": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"31": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"32": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"33": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"34": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"35": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"36": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"37": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"38": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"39": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"40": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"41": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"42": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"43": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"44": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"45": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"46": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"47": {
+"gu": "iq2xs",
+"down": "iq2xs"
+}
+},
+"P": {
+"0": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"1": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"2": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"3": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"4": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"5": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"6": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"7": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"8": {
+"gu": "iq3s",
+"down": "iq2xs"
+},
+"9": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"10": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"11": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"12": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"13": {
+"gu": "iq3s",
+"down": "iq2xs"
+},
+"14": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"15": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"16": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"17": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"18": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"19": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"20": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"21": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"22": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"23": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"24": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"25": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"26": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"27": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"28": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"29": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"30": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"31": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"32": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"33": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"34": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"35": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"36": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"37": {
+"gu": "iq3s",
+"down": "iq2xs"
+},
+"38": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"39": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"40": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"41": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"42": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"43": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"44": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"45": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"46": {
+"gu": "iq2xs",
+"down": "iq2xs"
+},
+"47": {
+"gu": "iq2xs",
+"down": "iq2xs"
+}
+}
+}
