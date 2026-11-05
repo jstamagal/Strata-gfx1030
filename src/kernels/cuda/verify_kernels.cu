@@ -74,7 +74,7 @@ void check(const char* what) {
     if (e != cudaSuccess) { std::fprintf(stderr, "%s: %s\n", what, cudaGetErrorString(e)); std::exit(1); }
 }
 
-// PR #3226: only communication through LDS is ordered here. Global inputs are immutable for the launch;
+// PR #3226: only communication through LDS is ordered here. Global inputs are read-only or thread-owned;
 // global results are consumed after kernel completion, not by another block at these barriers.
 static bool gdn_pr3226() {
     const char* e = std::getenv("STRATA_GDN_PR3226");

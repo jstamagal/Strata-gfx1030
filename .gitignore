@@ -10,6 +10,7 @@ bench/micro/*.dll
 bench/micro/*.txt
 *.log
 build*/
+/scratch/
 pack/
 logs/
 __pycache__/
