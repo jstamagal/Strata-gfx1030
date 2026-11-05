@@ -1,14 +1,18 @@
 """read an edit-set A/B (two passes per arm, one prompt set): per arm pooled tok/s with stall-dropping (a case whose
 one pass is >= 20% slower than its other pass with the same text and drafts within 3% is a pipeline-window stall and
 that pass is dropped), accepted, ms/round, tokens/round, gates, CUDA1 free, >300 ms trace gaps per pass; then per-case
-paired acceptance for each pair (arm vs control): cases won / lost / tied on accepted tokens with a two-sided sign
-test, and the pooled accepted delta.  Acceptance is deterministic (greedy, exact verify), so pass 2 repeats pass 1:
-any case whose accepted count differs between passes is listed.
-usage: ab_edit_read.py AB_ROOT PREFIX SET arm[,arm...] [arm:ctrl[,arm:ctrl...]]   (dirs: PREFIX_arm_SET_p1/p2)"""
+paired acceptance for each pair (arm vs control): per case the mean accepted tokens over the passes; a case is won or
+lost only when the arm and control differ by more than TOL (2) tokens, else tied; two-sided sign test on won/lost and
+the pooled delta.  Acceptance in the pipelined engine is deterministic only to ~0.1% (a chain that lands late or under
+the gate changes which drafts get verified), so pass-to-pass drift is listed, never failed on.
+usage: ab_edit_read.py AB_ROOT PREFIX SET arm[,arm...] [arm:ctrl[,arm:ctrl...]] [held-out case ids, comma list]
+(dirs: PREFIX_arm_SET_p1/p2; with a held-out list each pair also gets its paired line over those cases only)"""
 import glob, hashlib, json, os, re, sys
 from math import comb
 root, pfx, st = sys.argv[1:4]
 arms = sys.argv[4].split(",")
+TOL = 2
+HELD = set(sys.argv[6].split(",")) if len(sys.argv) > 6 and sys.argv[6] else set()
 pairs = [p.split(":") for p in sys.argv[5].split(",")] if len(sys.argv) > 5 and sys.argv[5] else []
 def cases(D):
     out = {}
@@ -47,11 +51,12 @@ R, stalls, drift = {}, [], []
 for a in arms:
     ps = {p: cases(f"{root}/{pfx}_{a}_{st}_{p}") for p in ("p1", "p2") if os.path.isdir(f"{root}/{pfx}_{a}_{st}_{p}")}
     inf = {p: info(f"{root}/{pfx}_{a}_{st}_{p}") for p in ps}
-    keep, acc1 = [], {}
+    keep, acc1, accm = [], {}, {}
     for cid in sorted(set().union(*[set(c) for c in ps.values()]) if ps else []):
         runs = [(p, c[cid]) for p, c in ps.items() if c.get(cid)]
         if runs:
             acc1[cid] = runs[0][1]
+            accm[cid] = sum(r["acc"] for _, r in runs) / len(runs)
         if len(runs) == 2:
             (p1, r1), (p2, r2) = runs
             if r1["acc"] != r2["acc"] or r1["md5"] != r2["md5"]:
@@ -65,7 +70,7 @@ for a in arms:
     n = sum(r["n"] for r in keep); ms = sum(r["ms"] for r in keep); acc = sum(r["acc"] for r in keep); dr = sum(r["dr"] for r in keep)
     rd = n - acc
     R[a] = {"tps": n / ms * 1000 if ms else 0, "ms_rd": ms / rd if rd else 0, "tok_rd": n / rd if rd else 0,
-            "rate": acc / dr if dr else 0, "acc1": acc1, "inf": inf, "passes": {p: sum(r["n"] for r in c.values() if r) / max(sum(r["ms"] for r in c.values() if r), 1e-9) * 1000 for p, c in ps.items()}}
+            "rate": acc / dr if dr else 0, "acc1": acc1, "accm": accm, "inf": inf, "passes": {p: sum(r["n"] for r in c.values() if r) / max(sum(r["ms"] for r in c.values() if r), 1e-9) * 1000 for p, c in ps.items()}}
 ctl = arms[0]
 rel = lambda x, b: (x / b - 1) * 100 if b else 0
 print(f"== {st}: per arm, both passes, stall-free (vs {ctl})")
@@ -81,17 +86,22 @@ for a in arms:
           + " ".join("OK" if i["ok"] else f"FAIL{i['slots']}/zd{i['zd']}" for i in A["inf"].values())
           + "  drafter " + "/".join(",".join(i["mib"]) or "?" for i in A["inf"].values()) + " MiB  CUDA1 free "
           + "/".join(",".join(i["free"]) or "?" for i in A["inf"].values()) + "  gaps>300ms " + " ".join(str(i["gaps"]) for i in A["inf"].values()))
-print("\n== per-case paired acceptance (pass 1; accepted tokens, same text => fewer rounds)")
-for a, c in pairs:
-    if not R.get(a, {}).get("acc1") or not R.get(c, {}).get("acc1"):
-        print(f"{a} vs {c}: missing"); continue
-    ks = [k for k in R[a]["acc1"] if R[a]["acc1"][k] and R[c]["acc1"].get(k)]
-    d = {k: R[a]["acc1"][k]["acc"] - R[c]["acc1"][k]["acc"] for k in ks}
-    w = sum(1 for v in d.values() if v > 0); l = sum(1 for v in d.values() if v < 0); t = len(d) - w - l
+print(f"\n== per-case paired acceptance (mean accepted tokens over passes; same text => fewer rounds; |delta| <= {TOL} is a tie)")
+def paired(a, c, ks, tag=""):
+    d = {k: R[a]["accm"][k] - R[c]["accm"][k] for k in ks}
+    w = sum(1 for v in d.values() if v > TOL); l = sum(1 for v in d.values() if v < -TOL); t = len(d) - w - l
     m = w + l; k = min(w, l)
     p = min(1.0, 2 * sum(comb(m, i) for i in range(k + 1)) / 2 ** m) if m else 1.0
-    ta, tc = sum(R[a]["acc1"][k]["acc"] for k in ks), sum(R[c]["acc1"][k]["acc"] for k in ks)
-    print(f"{a} vs {c}: {w} won / {l} lost / {t} tied, sign test p = {p:.3f}; accepted {ta} vs {tc} ({rel(ta, tc):+.2f}%)")
-    print("   " + "  ".join(f"{k.replace('wedit_', '')}:{v:+d}" for k, v in sorted(d.items())))
+    ta, tc = sum(R[a]["accm"][k] for k in ks), sum(R[c]["accm"][k] for k in ks)
+    print(f"{a} vs {c}{tag}: {w} won / {l} lost / {t} tied, sign test p = {p:.3f}; accepted {ta:.1f} vs {tc:.1f} ({rel(ta, tc):+.2f}%)")
+    return d
+for a, c in pairs:
+    if not R.get(a, {}).get("accm") or not R.get(c, {}).get("accm"):
+        print(f"{a} vs {c}: missing"); continue
+    ks = [k for k in R[a]["accm"] if k in R[c]["accm"]]
+    d = paired(a, c, ks)
+    print("   " + "  ".join(f"{k.replace('wedit_', '')}:{v:+g}" for k, v in sorted(d.items())))
+    if HELD:
+        paired(a, c, [k for k in ks if k in HELD], " (held-out cases)")
 print("\npass-to-pass acceptance/text drift:" + ("".join("\n  " + x for x in drift) if drift else " none"))
 print("stalls dropped:" + ("".join("\n  " + x for x in stalls) if stalls else " none"))
