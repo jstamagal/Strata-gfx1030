@@ -152,6 +152,15 @@ bool metadata_bytes(const ConversationCheckpoint& c, size_t& total) {
 
 bool conversation_host_prepare(size_t bytes) {
     if (!strata::platform::host_immune() || !bytes) return true;
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    auto& stage = conversation_detail::host_copy_stage(dev);
+    {
+        std::lock_guard<std::mutex> lock(stage.mu);
+        if (conversation_detail::prepare_host_copy_stage(stage, dev) != cudaSuccess) return false;
+    }
+#endif
     auto& b = host_checkpoint();
     std::lock_guard<std::mutex> lock(b.mu);
     if (b.bytes >= bytes) return true;

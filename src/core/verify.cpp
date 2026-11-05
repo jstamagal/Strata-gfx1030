@@ -1243,6 +1243,34 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     Bump real;
     real.base = (uint8_t*) arena_;
     carve(real);
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    if (strata::platform::host_immune()) {
+        // Log actual operands, not an inference from their VA prefix. A HIP
+        // device allocation can also start with 0x7f. These are outside capture
+        // and off the decode hot path; no pointer queries per window.
+        auto operand = [&](const char* name, const void* p, size_t bytes, hipMemoryType type) {
+            hipPointerAttribute_t at{};
+            const auto e = hipPointerGetAttributes(&at, p);
+            std::fprintf(stderr, "strata svmfix: GPU %d %s [%p,%p) bytes=%zu type=%d managed=%d status=%s\n",
+                         device_, name, p, static_cast<const char*>(p) + bytes, bytes,
+                         (int) at.type, at.isManaged, cudaGetErrorString(e));
+            if (e == cudaSuccess && at.type == type && !at.isManaged) return true;
+            err = std::string("verify: unexpected backing for ") + name;
+            return false;
+        };
+        const size_t state_bytes = (size_t) ss.gdn_alloc *
+            ((size_t) g.ssm_state_size * HV * g.ssm_state_size + C * (g.ssm_d_conv - 1)) * 4;
+        if (!operand("gdn_state+conv", ss.gdn_state, state_bytes, hipMemoryTypeDevice) ||
+            !operand("verify_arena", arena_, count.used, hipMemoryTypeDevice) ||
+            !operand("qkv_L", qkv_L_, nG * T * C * 4, hipMemoryTypeDevice) ||
+            !operand("h_L", h_L_, nG * T * C * 4, hipMemoryTypeDevice) ||
+            !operand("gate_L", gate_L_, nG * T * HV * 4, hipMemoryTypeDevice) ||
+            !operand("beta_L", beta_L_, nG * T * HV * 4, hipMemoryTypeDevice) ||
+            !operand("commit(n_keep)", commit_, (2 + T) * 4, hipMemoryTypeDevice) ||
+            !operand("mapped_commit_source", m_commit_, (2 + T) * 4 + 16, hipMemoryTypeHost))
+            return false;
+    }
+#endif
     {
         const int32_t one = 1;
         if (cudaMemcpy(one_, &one, sizeof one, cudaMemcpyHostToDevice) != cudaSuccess) {

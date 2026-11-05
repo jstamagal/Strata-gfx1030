@@ -2,6 +2,7 @@
 
 #include "strata/core/conversation_cache.hpp"
 #include "strata/core/progress.hpp"
+#include "strata/core/pin_budget.hpp"
 #include "strata/platform/aux_cpus.hpp"
 
 #include <cuda_runtime.h>
@@ -11,6 +12,9 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdlib>
+#include <cstring>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -135,8 +139,80 @@ inline void background_thread_placement() {
 #endif
 }
 
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+struct HostCopyStage {
+    std::mutex mu;
+    void* ptr = nullptr;
+};
+inline HostCopyStage& host_copy_stage(int dev) {
+    // Process lifetime, bounded to one 4 MiB GTT buffer per device, not per
+    // short-lived checkpoint thread. Never unmap memory a GPU can still use.
+    struct Stages { std::mutex mu; std::map<int, std::unique_ptr<HostCopyStage>> devices; };
+    static auto* all = new Stages;
+    std::lock_guard<std::mutex> lock(all->mu);
+    auto& p = all->devices[dev];
+    if (!p) p = std::make_unique<HostCopyStage>();
+    return *p;
+}
+
+inline cudaError_t prepare_host_copy_stage(HostCopyStage& stage, int dev) {
+    if (stage.ptr) return cudaSuccess;   // caller holds stage.mu
+    constexpr size_t piece = (size_t) 4 << 20;
+    const auto e = host_alloc_guarded(&stage.ptr, piece, cudaHostAllocMapped | cudaHostAllocPortable);
+    if (e == cudaSuccess)
+        std::fprintf(stderr, "strata svmfix: GPU %d conversation GTT stage [%p,%p) bytes=%zu\n",
+                     dev, stage.ptr, static_cast<char*>(stage.ptr) + piece, piece);
+    return e;   // no pageable or VRAM fallback
+}
+
+inline cudaError_t copy_host_immune(void* dst, const void* src, size_t bytes, cudaStream_t s) {
+    if (!bytes) return cudaSuccess;
+    if (!dst || !src) return hipErrorInvalidValue;
+    hipPointerAttribute_t da{}, sa{};
+    cudaError_t e = hipPointerGetAttributes(&da, dst);
+    if (e != cudaSuccess) return e;
+    e = hipPointerGetAttributes(&sa, src);
+    if (e != cudaSuccess) return e;
+    // The runtime's SVM capability and pageable-allocation policy are distinct.
+    // Do not hand it an ordinary vector / malloc pointer even for a copy. This
+    // also covers the small PLE/indexer checkpoint vectors and parked K/V
+    // segments, not only the large GDN checkpoint handled in conversation_state.
+    const bool dh = da.type == hipMemoryTypeUnregistered;
+    const bool sh = sa.type == hipMemoryTypeUnregistered;
+    if (da.isManaged || sa.isManaged) return hipErrorInvalidValue;
+    if (!dh && !sh) return cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDefault, s);
+    if (dh && sh) {
+        std::memcpy(dst, src, bytes);
+        return cudaSuccess;
+    }
+    int dev = 0;
+    e = cudaGetDevice(&dev);
+    if (e != cudaSuccess) return e;
+    auto& stage = host_copy_stage(dev);
+    std::lock_guard<std::mutex> lock(stage.mu);
+    constexpr size_t piece = (size_t) 4 << 20;
+    e = prepare_host_copy_stage(stage, dev);
+    if (e != cudaSuccess) return e;
+    for (size_t at = 0; at < bytes; at += std::min(piece, bytes - at)) {
+        const size_t n = std::min(piece, bytes - at);
+        if (sh) std::memcpy(stage.ptr, static_cast<const char*>(src) + at, n);
+        e = cudaMemcpyAsync(sh ? static_cast<char*>(dst) + at : stage.ptr,
+                             sh ? stage.ptr : static_cast<const char*>(src) + at,
+                             n, cudaMemcpyDefault, s);
+        // Both directions must finish before reuse / CPU read, including a
+        // nominally queued restore. Completing it early preserves its contract.
+        if (e == cudaSuccess) e = cudaStreamSynchronize(s);
+        if (e != cudaSuccess) return e;
+        if (dh) std::memcpy(static_cast<char*>(dst) + at, stage.ptr, n);
+        core::progress_beat();
+    }
+    return cudaSuccess;
+}
+#endif
+
 /// `queued`: the copy is only queued on the private stream, and the caller synchronizes the device (or orders a
 /// later launch after it with order_after_queued) before anything reads the target or writes the source.
+/// In the HIP immune policy a pageable endpoint is explicitly staged and complete before return.
 inline cudaError_t copy_nonblocking(void* dst, const void* src, size_t bytes, bool queued = false) {
     if (const long at = test_copy_fail_at(); at > 0) {
         static std::atomic<long> copies{0};
@@ -145,7 +221,11 @@ inline cudaError_t copy_nonblocking(void* dst, const void* src, size_t bytes, bo
     cudaStream_t s = nullptr;
     cudaError_t e = private_stream(s);
     if (e != cudaSuccess) return e;
-    e = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDefault, s);
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    if (strata::platform::host_immune()) e = copy_host_immune(dst, src, bytes, s);
+    else
+#endif
+        e = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDefault, s);
     if (e != cudaSuccess || queued) return e;
     e = cudaStreamSynchronize(s);
     core::progress_beat();   // #2049: a parked conversation is many of these; each one that lands is progress
