@@ -2,7 +2,7 @@
 // the GGUF keys each is checked against at load (model.cpp, Model::Model). A new dense qwen4exp model is this header: its GGUF's
 // keys in, a rebuild, and the load refuses a file that disagrees.
 //
-// Two sets (cmake -DSTRATA_SPLIT_Q4D_SHAPES=...):
+// Sets (cmake -DSTRATA_SPLIT_Q4D_SHAPES=...; or a header tools/split/q4d_shapes.py writes from a GGUF: its path):
 //   flashnext   Qwen3.8-Flash-Next's own layers with its shared expert as the dense FFN (the routed experts left out): a dense
 //               qwen4exp model that exists today, so every part of the q4d engine runs on real weights against sFNX's Flash-Next
 //               engine with the routed experts off (FNX_NO_ROUTED=1) on the same GGUF
@@ -33,11 +33,7 @@ namespace fnx {
 #endif
 #define FNX_Q4D_FLASHNEXT 0
 #define FNX_Q4D_QWEN4_27B 1
-
-// the GGUF's general.architecture (its keys' prefix)
-#ifndef Q4D_ARCH
-#define Q4D_ARCH "qwen4exp"
-#endif
+#define FNX_Q4D_FILE 2   // a header tools/split/q4d_shapes.py wrote from a GGUF (FNX_Q4D_SHAPES_FILE)
 
 #if FNX_Q4D_SHAPES == FNX_Q4D_FLASHNEXT
 constexpr int N = 2560, HC = 4, D = N * HC, LR = 320;
@@ -54,6 +50,7 @@ constexpr int QSA_KEY = 128, QSA_HEADS = 4, QSA_TOP_K = 2048;
 #define Q4D_FFN_OUT_GATE "ffn_gate_inp_shexp.weight"
 constexpr bool Q4D_FFN_GATED = true;
 constexpr const char* Q4D_FFN_KEY = "qwen4exp.expert_shared_feed_forward_length";
+#define FNX_Q4D_WIDE 0
 #elif FNX_Q4D_SHAPES == FNX_Q4D_QWEN4_27B
 constexpr int N = 5120, HC = 4, D = N * HC, LR = 320;
 constexpr int NL = 64;
@@ -68,8 +65,15 @@ constexpr int QSA_KEY = 128, QSA_HEADS = 4, QSA_TOP_K = 2048;
 #define Q4D_FFN_OUT_GATE ""
 constexpr bool Q4D_FFN_GATED = false;
 constexpr const char* Q4D_FFN_KEY = "qwen4exp.feed_forward_length";
+#define FNX_Q4D_WIDE 1
+#elif FNX_Q4D_SHAPES == FNX_Q4D_FILE
+#include FNX_Q4D_SHAPES_FILE
 #else
-#error "FNX_Q4D_SHAPES: 0 (flashnext) or 1 (qwen4_27b)"
+#error "FNX_Q4D_SHAPES: 0 (flashnext), 1 (qwen4_27b) or 2 (FNX_Q4D_SHAPES_FILE)"
+#endif
+// the GGUF's general.architecture (its keys' prefix)
+#ifndef Q4D_ARCH
+#define Q4D_ARCH "qwen4exp"
 #endif
 
 constexpr int PLE_HEADS = (PLE_ORDERS - 1) * PLE_HPN;   // the PLE row's heads: PLE_HPN for each n-gram order from 2 to PLE_ORDERS

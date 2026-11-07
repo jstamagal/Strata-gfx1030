@@ -599,7 +599,7 @@ void Engine::enqueue_layers(int T, bool lanes, const GdnFn& gdn, bool dumps) {
                         b.err, T, b.st, b.xq);
                 // ab beside qkvz in one launch where kernels.cu compiled it (the 27B's shapes: any Q8_0 qkvz of 4096 rows or more;
                 // Flash-Next's: 4096..8191), else one after the other
-#if FNX_Q4D_SHAPES == FNX_Q4D_QWEN4_27B
+#if FNX_Q4D_WIDE
                 const bool fused = L.qkvz.s.q && 2 * nv <= 160 && L.qkvz.n_out >= 4096;
 #else
                 const bool fused = L.qkvz.s.q && 2 * nv <= 160 && L.qkvz.n_out >= 4096 && L.qkvz.n_out < 8192;
