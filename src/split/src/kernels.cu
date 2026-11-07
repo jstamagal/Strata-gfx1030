@@ -2483,6 +2483,16 @@ __global__ void k_rms_norm_rows(const float* x, const float* w, float* y, int n,
     const float r = rsqrtf(block_sum(s, sh) / (float) n + eps);
     for (int i = threadIdx.x; i < n; i += blockDim.x) y[(size_t) blockIdx.x * n + i] = xr[i] * r * w[i];
 }
+// y = rms(x) * w per row of N, row r's gamma w + (r % HC) N: each HC stream of a residual row normed alone with its own gamma
+__global__ void __launch_bounds__(1024) k_rms_norm_streams(const float* x, const float* w, float* y, float eps) {
+    __shared__ float sh[32];
+    const float* xr = x + (size_t) blockIdx.x * N;
+    const float* wr = w + (size_t) (blockIdx.x % HC) * N;
+    float s = 0.f;
+    for (int i = threadIdx.x; i < N; i += blockDim.x) s += xr[i] * xr[i];
+    const float r = rsqrtf(block_sum(s, sh) / (float) N + eps);
+    for (int i = threadIdx.x; i < N; i += blockDim.x) y[(size_t) blockIdx.x * N + i] = xr[i] * r * wr[i];
+}
 // R[t][c][i] = h[t][c][i] + e[t][i]
 __global__ void k_add_streams(const float* h, const float* e, float* R) {
     const int t = blockIdx.y, j = blockIdx.x * blockDim.x + threadIdx.x;
@@ -2494,6 +2504,10 @@ __global__ void k_add_streams(const float* h, const float* e, float* R) {
 void rms_norm_rows(const float* x, const float* w, float* y, int rows, int n, float eps, void* st) {
     k_rms_norm_rows<<<rows, 1024, 0, (cudaStream_t) st>>>(x, w, y, n, eps);
     ck_launch("rms_norm_rows");
+}
+void rms_norm_streams(const float* x, const float* w, float* y, int rows, float eps, void* st) {
+    k_rms_norm_streams<<<rows, 1024, 0, (cudaStream_t) st>>>(x, w, y, eps);
+    ck_launch("rms_norm_streams");
 }
 void add_streams(const float* h, const float* e, float* R, int T, void* st) {
     k_add_streams<<<dim3((D + 255) / 256, T), 256, 0, (cudaStream_t) st>>>(h, e, R);

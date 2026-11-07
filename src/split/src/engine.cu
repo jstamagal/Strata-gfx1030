@@ -1315,6 +1315,13 @@ void Engine::mtp_attach(const Mtp& mtp) {
     }
 }
 
+namespace {
+bool mtp_hnorm_streams() {
+    static const bool on = env_flag("FNX_MTP_HNORM_STREAM");
+    return on;
+}
+}  // namespace
+
 // one draft-layer window of T rows from b.mtp_src (rows of D) and b.mtp_emb (the tokens' embeddings), cells at
 // mtp_ctl[0]: R = fc_hidden(rms(src) w) per stream + fc_embedding(rms(emb) w), then the layer as a main attention
 // layer, then the final mixer and this card's draft head rows
@@ -1329,7 +1336,9 @@ void Engine::mtp_enqueue(int T) {
         rms_norm_rows(b.mtp_emb, mc.norm_emb, b.mtp_en, T, N, eps, b.st);
         quantize_q8_1(b.mtp_en, b.xq, N, T, b.st);
         dense(mc.fc_emb, b.xq, b.mtp_e2, b, T);
-        rms_norm_rows(b.mtp_src, mc.norm_hid, b.mtp_hn, T, D, eps, b.st);
+        // FNX_MTP_HNORM_STREAM=1: each stream normed alone (llama.cpp's qwen4exp nextn hnorm), not one RMS over the four
+        if (mtp_hnorm_streams()) rms_norm_streams(b.mtp_src, mc.norm_hid, b.mtp_hn, HC * T, eps, b.st);
+        else rms_norm_rows(b.mtp_src, mc.norm_hid, b.mtp_hn, T, D, eps, b.st);
         quantize_q8_1(b.mtp_hn, b.xq, N, HC * T, b.st);
         for (int r0 = 0; r0 < HC * T; r0 += MAXT)   // every stream of every row through fc_hidden
             q8s_gemv(mc.fc_hid.s, N, N, (const uint8_t*) b.xq + (size_t) r0 * q8_1_bytes(N), b.mtp_h2 + (size_t) r0 * N, N,
@@ -1373,7 +1382,9 @@ void Engine::mtp_enqueue_lanes(const std::vector<DraftReq>& reqs, int T) {
         rms_norm_rows(b.mtp_emb, mc.norm_emb, b.mtp_en, T, N, eps, b.st);
         quantize_q8_1(b.mtp_en, b.xq, N, T, b.st);
         dense(mc.fc_emb, b.xq, b.mtp_e2, b, T);
-        rms_norm_rows(b.mtp_src, mc.norm_hid, b.mtp_hn, T, D, eps, b.st);
+        // FNX_MTP_HNORM_STREAM=1: each stream normed alone (llama.cpp's qwen4exp nextn hnorm), not one RMS over the four
+        if (mtp_hnorm_streams()) rms_norm_streams(b.mtp_src, mc.norm_hid, b.mtp_hn, HC * T, eps, b.st);
+        else rms_norm_rows(b.mtp_src, mc.norm_hid, b.mtp_hn, T, D, eps, b.st);
         quantize_q8_1(b.mtp_hn, b.xq, N, HC * T, b.st);
         for (int r0 = 0; r0 < HC * T; r0 += MAXT)
             q8s_gemv(mc.fc_hid.s, N, N, (const uint8_t*) b.xq + (size_t) r0 * q8_1_bytes(N), b.mtp_h2 + (size_t) r0 * N, N, std::min(MAXT, HC * T - r0), b.st);
