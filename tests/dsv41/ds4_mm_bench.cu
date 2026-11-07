@@ -11,6 +11,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -59,6 +60,12 @@ int type_id(const std::string& s) {
 }
 Pack load_pack(const std::string& dir) {
     Pack p;
+    {   // (the model's folder: ds4.txt's model_dir)
+        std::ifstream g(dir + "/ds4.txt");
+        std::string l;
+        while (std::getline(g, l))
+            if (l.rfind("model_dir ", 0) == 0) p.dir = l.substr(10);
+    }
     std::ifstream f(dir + "/tensors.txt");
     std::string line;
     while (std::getline(f, line)) {
@@ -91,7 +98,8 @@ std::vector<uint8_t> read_tensor(const Pack& p, const std::string& name) {
     std::vector<uint8_t> b(t.bytes);
     FILE* f = std::fopen((p.dir + "/" + p.files[t.file]).c_str(), "rb");
     if (!f || fseeko(f, (off_t) t.off, SEEK_SET) != 0 || std::fread(b.data(), 1, b.size(), f) != b.size()) {
-        std::printf("cannot read %s\n", name.c_str());
+        std::printf("cannot read %s (%s at %zu, %zu bytes): %s\n", name.c_str(), (p.dir + "/" + p.files[t.file]).c_str(), t.off, t.bytes,
+                    std::strerror(errno));
         std::exit(1);
     }
     std::fclose(f);
@@ -108,6 +116,7 @@ T* dev(const std::vector<T>& h) {
 std::mt19937 rng(77);
 int reps = 200;
 double bw_peak = 512.0;
+size_t kRot = (size_t) 768 << 20;   // --rot MB: the weights in rotation
 bool do_check = false, do_sweep = false;
 int fails = 0;
 
@@ -134,7 +143,13 @@ void bench_dense(const Pack& p, const char* label, const std::string& name, cons
     const Tensor& t = p.t.at(name);
     const int ty = type_id(t.type);
     std::vector<uint8_t> raw = read_tensor(p, name);
-    uint8_t* dw = dev(raw);
+    // copies of the matrix in rotation, kRot bytes in all: the V620's 128 MB Infinity Cache must not hold the call's weights
+    const int copies = (int) std::max<size_t>(1, (kRot + t.bytes - 1) / t.bytes);
+    const size_t cstride = (t.bytes + 255) / 256 * 256;
+    uint8_t* dw = nullptr;
+    CU(cudaMalloc(&dw, cstride * copies));
+    for (int i = 0; i < copies; ++i) CU(cudaMemcpy(dw + (size_t) i * cstride, raw.data(), t.bytes, cudaMemcpyHostToDevice));
+    int turn = 0;
     x3::Mat m;
     m.fmt = ty == 8 ? gg::kFmtQ8_0 : gg::kFmtGG;
     m.K = ty == 8 ? 0 : ty;
@@ -155,19 +170,24 @@ void bench_dense(const Pack& p, const char* label, const std::string& name, cons
         j.y = dy;
         j.y_cs = (size_t) t.rows;
         j.ncol = T;
-        auto run = [&] { gg::mv(&j, 1, s); };
+        auto run = [&] {
+            m.raw = dw + (size_t) (turn++ % copies) * cstride;
+            gg::mv(&j, 1, s);
+        };
         iq::mv_mode(-1);
         const float ms = timed(run, s);
         float ms_old = -1;
         if (do_check) {
             std::vector<float> ynew((size_t) T * t.rows), yold((size_t) T * t.rows);
             CU(cudaMemsetAsync(dy, 0, ynew.size() * 4, s));
+            turn = 0;
             run();
             CU(cudaStreamSynchronize(s));
             CU(cudaMemcpy(ynew.data(), dy, ynew.size() * 4, cudaMemcpyDeviceToHost));
             iq::mv_mode(0);
             ms_old = timed(run, s);
             CU(cudaMemsetAsync(dy, 0, yold.size() * 4, s));
+            turn = 0;
             run();
             CU(cudaStreamSynchronize(s));
             CU(cudaMemcpy(yold.data(), dy, yold.size() * 4, cudaMemcpyDeviceToHost));
@@ -214,14 +234,19 @@ void bench_experts(const Pack& p, int layer, const std::vector<int>& Ts, cudaStr
     const int maxT = *std::max_element(Ts.begin(), Ts.end());
     const int nexp = 6 * maxT;
     const size_t gb = tg.bytes, db = td.bytes, blob = (2 * gb + db + 255) / 256 * 256;
+    // the layer's first 6 maxT experts, in copies of kRot bytes in all (the Infinity Cache holds none between calls)
+    const int copies = (int) std::max<size_t>(1, (kRot + blob * nexp - 1) / (blob * nexp));
     uint8_t* W = nullptr;
-    CU(cudaMalloc(&W, blob * nexp));
+    CU(cudaMalloc(&W, blob * nexp * copies));
     for (int e = 0; e < nexp; ++e) {
         const std::string b = pre + std::to_string(e) + ".";
         std::vector<uint8_t> g = read_tensor(p, b + "w1.weight"), u = read_tensor(p, b + "w3.weight"), d = read_tensor(p, b + "w2.weight");
-        CU(cudaMemcpy(W + e * blob, g.data(), gb, cudaMemcpyHostToDevice));
-        CU(cudaMemcpy(W + e * blob + gb, u.data(), gb, cudaMemcpyHostToDevice));
-        CU(cudaMemcpy(W + e * blob + 2 * gb, d.data(), db, cudaMemcpyHostToDevice));
+        for (int c = 0; c < copies; ++c) {
+            uint8_t* at = W + ((size_t) c * nexp + e) * blob;
+            CU(cudaMemcpy(at, g.data(), gb, cudaMemcpyHostToDevice));
+            CU(cudaMemcpy(at + gb, u.data(), gb, cudaMemcpyHostToDevice));
+            CU(cudaMemcpy(at + 2 * gb, d.data(), db, cudaMemcpyHostToDevice));
+        }
     }
     // int8 activations and scales (as iq_act_quant leaves them: x rows of D, h rows of F by entry)
     std::uniform_int_distribution<int> q(-127, 127);
@@ -239,8 +264,11 @@ void bench_experts(const Pack& p, int layer, const std::vector<int>& Ts, cudaStr
             std::vector<unsigned long long> gp;
             std::vector<int> gs{0}, ge;
             const int ng = share ? 6 : 6 * T;
+            // the copies' groups side by side: copy c's at gp + c ng (the expert blobs of copy c)
+            const int rot = (int) std::max<size_t>(1, std::min<size_t>(copies * (size_t) nexp / ng, 64));
+            for (int c = 0; c < rot; ++c)
+                for (int g = 0; g < ng; ++g) gp.push_back((unsigned long long) (W + ((size_t) c * ng + g) * blob));
             for (int g = 0; g < ng; ++g) {
-                gp.push_back((unsigned long long) (W + (size_t) g * blob));
                 if (share)
                     for (int t = 0; t < T; ++t) ge.push_back(t * 8 + g);
                 else
@@ -263,13 +291,17 @@ void bench_experts(const Pack& p, int layer, const std::vector<int>& Ts, cudaStr
             a.tg = type_id(tg.type), a.td = type_id(td.type);
             const int ne_max = share ? T : 1;
             const double wbytes = (double) ng * (2 * gb + db);
+            int turn = 0;
+            auto gu = [&] { a.grp_ptr = dgp + (size_t) (turn++ % rot) * ng; iq::gate_up(a, ng, ne_max, s); };
+            auto dn = [&] { a.grp_ptr = dgp + (size_t) (turn++ % rot) * ng; iq::down(a, ng, ne_max, s); };
             iq::mv_mode(-1);
             iq::iq1m_fast_force(0);
-            const float mg = timed([&] { iq::gate_up(a, ng, ne_max, s); }, s);
-            const float md = timed([&] { iq::down(a, ng, ne_max, s); }, s);
+            const float mg = timed(gu, s);
+            const float md = timed(dn, s);
             iq::iq1m_fast_force(1);   // (the IQ1_M code table: the IQ1_M roles only)
-            const float fg = timed([&] { iq::gate_up(a, ng, ne_max, s); }, s);
-            const float fd = timed([&] { iq::down(a, ng, ne_max, s); }, s);
+            const float fg = timed(gu, s);
+            const float fd = timed(dn, s);
+            a.grp_ptr = dgp;
             iq::iq1m_fast_force(-1);
             if (do_check) {
                 auto outs = [&](std::vector<float>& h, std::vector<float>& pt) {
@@ -324,7 +356,7 @@ void bench_sets(const Pack& p, int layer, cudaStream_t s) {
     lay.fmt = gg::kFmtMXFP4;   // (a GGUF's expert layer: lay.K the roles' ggml types, ds4_gguf.cuh)
     lay.K[0] = type_id(tg.type), lay.K[1] = type_id(p.t.at(pre + "0.w3.weight").type), lay.K[2] = type_id(td.type);
     lay.trellis[0] = 0, lay.trellis[1] = gb, lay.trellis[2] = 2 * gb;
-    for (int R : {24, 48, 128, 256}) {
+    for (int R : {8, 16, 24, 48, 128, 256}) {
         const int rows = NE * R;
         std::vector<int> bounds(NE + 1), idx(rows);
         for (int e = 0; e <= NE; ++e) bounds[e] = e * R;
@@ -362,12 +394,14 @@ void bench_sets(const Pack& p, int layer, cudaStream_t s) {
         CU(cudaMemcpy(h_ref.data(), h16, h_ref.size() * 2, cudaMemcpyDeviceToHost));
         CU(cudaMemcpy(y_ref.data(), y, y_ref.size() * 4, cudaMemcpyDeviceToHost));
         iq::q8_tiles_force(1);
+        if (R <= 16) iq::light_force(0);   // (<= 16 rows: the light kernels against the int8 tiles)
         const float ms1 = timed(one, s);
         one();
         CU(cudaStreamSynchronize(s));
         CU(cudaMemcpy(h_new.data(), h16, h_new.size() * 2, cudaMemcpyDeviceToHost));
         CU(cudaMemcpy(y_new.data(), y, y_new.size() * 4, cudaMemcpyDeviceToHost));
         iq::q8_tiles_force(-1);
+        iq::light_force(-1);
         reps = r0;
         auto rel = [](const auto& a, const auto& b, auto conv) {
             double d2 = 0, r2 = 0;
@@ -403,6 +437,7 @@ int main(int argc, char** argv) {
         else if (a == "--sweep") do_sweep = true;
         else if (a == "--only" && i + 1 < argc) only = argv[++i];
         else if (a == "--bw" && i + 1 < argc) bw_peak = std::atof(argv[++i]);
+        else if (a == "--rot" && i + 1 < argc) kRot = (size_t) std::atoi(argv[++i]) << 20;
         else if (a == "--T" && i + 1 < argc) {
             Ts.clear();
             std::stringstream ss(argv[++i]);

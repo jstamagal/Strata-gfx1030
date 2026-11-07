@@ -919,7 +919,7 @@ __global__ void __launch_bounds__(kThreads) set_q8_kernel(const SetArgs a, const
             }
 #pragma unroll
             for (int m = 0; m < NMAT; ++m)
-#pragma unroll
+#pragma unroll 2   // (all four hoisted: 187 VGPRs, 5 waves a SIMD)
                 for (int j = 0; j < 4; ++j) {
                     const int n = tx + 16 * j;
                     const int4 wa = *(const int4*) &ws[m][n][sb * 8], wb = *(const int4*) &ws[m][n][sb * 8 + 4];
@@ -1131,47 +1131,44 @@ __global__ void __launch_bounds__(W * 32) mv2_kernel(const Jobs J) {
 #pragma unroll
         for (int c = 0; c < NC; ++c) acc[r][c] = 0.0f;
     for (int kb = lane; kb < nsb; kb += 32) {
-        int4 xa[NC], xb[NC];
-        float dx[NC];
-        int sl[NC], shi[NC];
+        // the wave's R rows' sub-block decoded once, then the columns one at a time (their activations loaded once for the R
+        // rows): the registers of R decodes and one column, where the column-major order kept every column's activations
+        Sub sr[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+            if (row0 + r < b.n) decode_v<T, VEC>(w + (size_t) r * b.ld, kb, tab, sr[r]);
 #pragma unroll
         for (int c = 0; c < NC; ++c)
             if (c < ncol) {
                 const int4* xp = (const int4*) (b.xq + (size_t) c * b.k + (size_t) kb * 32);
-                xa[c] = xp[0];
-                xb[c] = xp[1];
-                dx[c] = b.xd[(size_t) c * nsb + kb];
+                const int4 xa = xp[0], xb = xp[1];
+                const float dx = b.xd[(size_t) c * nsb + kb];
+                int sl = 0, shi = 0;
                 if constexpr (Ty<T>::MIN) {
-                    int l = __dp4a(0x01010101, xa[c].x, 0);
-                    l = __dp4a(0x01010101, xa[c].y, l);
-                    l = __dp4a(0x01010101, xa[c].z, l);
-                    sl[c] = __dp4a(0x01010101, xa[c].w, l);
-                    int h = __dp4a(0x01010101, xb[c].x, 0);
-                    h = __dp4a(0x01010101, xb[c].y, h);
-                    h = __dp4a(0x01010101, xb[c].z, h);
-                    shi[c] = __dp4a(0x01010101, xb[c].w, h);
+                    int l = __dp4a(0x01010101, xa.x, 0);
+                    l = __dp4a(0x01010101, xa.y, l);
+                    l = __dp4a(0x01010101, xa.z, l);
+                    sl = __dp4a(0x01010101, xa.w, l);
+                    int h = __dp4a(0x01010101, xb.x, 0);
+                    h = __dp4a(0x01010101, xb.y, h);
+                    h = __dp4a(0x01010101, xb.z, h);
+                    shi = __dp4a(0x01010101, xb.w, h);
                 }
-            }
 #pragma unroll
-        for (int r = 0; r < R; ++r)
-            if (row0 + r < b.n) {
-                Sub s;
-                decode_v<T, VEC>(w + (size_t) r * b.ld, kb, tab, s);
-#pragma unroll
-                for (int c = 0; c < NC; ++c)
-                    if (c < ncol) {
-                        int lo = __dp4a(s.q[0], xa[c].x, 0);
-                        lo = __dp4a(s.q[1], xa[c].y, lo);
-                        lo = __dp4a(s.q[2], xa[c].z, lo);
-                        lo = __dp4a(s.q[3], xa[c].w, lo);
-                        int hi = __dp4a(s.q[4], xb[c].x, 0);
-                        hi = __dp4a(s.q[5], xb[c].y, hi);
-                        hi = __dp4a(s.q[6], xb[c].z, hi);
-                        hi = __dp4a(s.q[7], xb[c].w, hi);
+                for (int r = 0; r < R; ++r)
+                    if (row0 + r < b.n) {
+                        const Sub& s = sr[r];
+                        int lo = __dp4a(s.q[0], xa.x, 0);
+                        lo = __dp4a(s.q[1], xa.y, lo);
+                        lo = __dp4a(s.q[2], xa.z, lo);
+                        lo = __dp4a(s.q[3], xa.w, lo);
+                        int hi = __dp4a(s.q[4], xb.x, 0);
+                        hi = __dp4a(s.q[5], xb.y, hi);
+                        hi = __dp4a(s.q[6], xb.z, hi);
+                        hi = __dp4a(s.q[7], xb.w, hi);
                         float v = __fmul_rn(s.d, (float) (smul(s.s0, lo) + smul(s.s1, hi)));   // (sub_dot<T>'s operations)
-                        if constexpr (Ty<T>::MIN)
-                            v = __fsub_rn(v, __fadd_rn(__fmul_rn(s.m0, (float) sl[c]), __fmul_rn(s.m1, (float) shi[c])));
-                        acc[r][c] = fmaf(dx[c], v, acc[r][c]);
+                        if constexpr (Ty<T>::MIN) v = __fsub_rn(v, __fadd_rn(__fmul_rn(s.m0, (float) sl), __fmul_rn(s.m1, (float) shi)));
+                        acc[r][c] = fmaf(dx, v, acc[r][c]);
                     }
             }
     }
@@ -1544,7 +1541,10 @@ bool q8_set(const SetArgs& a, cudaStream_t s) {
         // (the light kernels read this scratch before: the same stream, so they are done with it)
         strata_ds4_launch(q8_rows_kernel, dim3((unsigned) (K / 256), (unsigned) a.nrows), kThreads, 0, s, GU ? a.xf : nullptr,
                           GU ? nullptr : a.xh, a.idx, a.ldx, K, b->q, b->d);
-        if (a.max_rows <= 32) {
+        if (a.max_rows <= 16) {
+            const dim3 grid((unsigned) ((a.max_rows + 15) / 16), (unsigned) (N / kQ8BN), (unsigned) a.n_exp);
+            strata_ds4_launch((set_q8_kernel<T, GU, 1>), grid, kThreads, 0, s, a, b->q, b->d);
+        } else if (a.max_rows <= 32) {
             const dim3 grid((unsigned) ((a.max_rows + 31) / 32), (unsigned) (N / kQ8BN), (unsigned) a.n_exp);
             strata_ds4_launch((set_q8_kernel<T, GU, 2>), grid, kThreads, 0, s, a, b->q, b->d);
         } else {
@@ -1554,7 +1554,9 @@ bool q8_set(const SetArgs& a, cudaStream_t s) {
         return true;
     }
 }
+std::atomic<int> g_light_force{-1};
 bool light_on() {   // STRATA_DS4_NO_LIGHT=1: every set through the GEMM tiles
+    if (const int f = g_light_force.load(std::memory_order_relaxed); f >= 0) return f == 1;
     static const bool on = [] {
         const char* v = std::getenv("STRATA_DS4_NO_LIGHT");
         return !(v != nullptr && v[0] == '1');
@@ -2112,6 +2114,7 @@ void swiglu_f16(const float* gu, int ld, int n, int ff, float limit, uint16_t* h
 
 void mv_mode(int mode) { g_mv_mode.store(mode, std::memory_order_relaxed); }
 void q8_tiles_force(int mode) { g_q8_force.store(mode, std::memory_order_relaxed); }
+void light_force(int mode) { g_light_force.store(mode, std::memory_order_relaxed); }
 void iq1m_fast_force(int mode) { g_iq1m_force.store(mode, std::memory_order_relaxed); }
 void mv_sched(int r, int w) {
     g_sched_r.store(r, std::memory_order_relaxed);

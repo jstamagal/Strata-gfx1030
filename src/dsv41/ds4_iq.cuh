@@ -145,6 +145,8 @@ void mv_mode(int mode);
 void mv_sched(int r, int w);
 /// Test hook: the prompt sets' gfx103x int8 tiles forced off (0) / on (1), -1 the default rule.
 void q8_tiles_force(int mode);
+/// Test hook: the prompt sets' light kernels (experts of <= 16 rows) off (0) / on (1), -1 STRATA_DS4_NO_LIGHT.
+void light_force(int mode);
 /// Test hook: the HIP token kernels' IQ1_M code table off (0) / on (1), -1 DS4_IQ1M_FAST.
 void iq1m_fast_force(int mode);
 
