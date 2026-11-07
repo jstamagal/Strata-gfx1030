@@ -104,7 +104,11 @@ __device__ __forceinline__ uint32_t ksigns8(uint32_t v) {
 // (g ^ 0xff) + 1 = -g in each byte with no carry into the next
 __device__ __forceinline__ int sgn4(uint32_t g, uint32_t b) {
     const uint32_t lo = (((b & 15u) * 0x10204080u) & 0x80808080u) >> 7;
+#if defined(STRATA_USE_HIP)
+    return (int) ((g ^ ::strata::hip_compat::byte_mask01(lo)) + lo);   // (v_perm: lo * 255 is a quarter-rate multiply on gfx10)
+#else
     return (int) ((g ^ (lo * 255u)) + lo);
+#endif
 }
 __device__ __forceinline__ int2 tab16(uint32_t q4, const uint32_t* t) {   // vecdotq's get_int_from_table_16
     uint32_t tmp[2];
@@ -352,6 +356,15 @@ template <int T>
 __device__ __forceinline__ void decode(const uint8_t* __restrict__ row, int kb, const uint32_t* tab, Sub& s) {
     decode_b<T>(row + (size_t) (kQK<T> == 32 ? kb : kb >> 3) * Ty<T>::B, kb & 7, tab, s);
 }
+// a sub-block scale (|s| < 2^6) times a 16-value int8 dot (|lo| < 2^17): v_mul_i32_i24 on HIP (full rate; v_mul_lo_u32 is
+// quarter rate on gfx10), the same integer
+__device__ __forceinline__ int smul(int a, int b) {
+#if defined(STRATA_USE_HIP)
+    return __mul24(a, b);
+#else
+    return a * b;
+#endif
+}
 // the sub-block against 32 int8 activations (xa: values 0..15, xb: 16..31), before their scale: an exact integer dot,
 // its scales in F32 (explicit roundings: every instantiation the same bits)
 template <int T>
@@ -364,7 +377,7 @@ __device__ __forceinline__ float sub_dot(const Sub& s, const int4& xa, const int
     hi = __dp4a(s.q[5], xb.y, hi);
     hi = __dp4a(s.q[6], xb.z, hi);
     hi = __dp4a(s.q[7], xb.w, hi);
-    float v = __fmul_rn(s.d, (float) (s.s0 * lo + s.s1 * hi));
+    float v = __fmul_rn(s.d, (float) (smul(s.s0, lo) + smul(s.s1, hi)));
     if constexpr (Ty<T>::MIN) {
         int sl = __dp4a(0x01010101, xa.x, 0);
         sl = __dp4a(0x01010101, xa.y, sl);
@@ -813,6 +826,140 @@ __global__ void __launch_bounds__(kThreads) set_kernel(const SetArgs a) {
     }
 }
 
+// ---------------------------------------------------------------- gfx103x: the prompt sets' int8 tiles (v_dot4)
+// RDNA2 has no matrix cores, and set_kernel's F32 FMA tiles ran this pack's IQ1_M / IQ2_XXS / IQ2_XS experts at ~3.7 TFLOPS
+// (rocprofv3, a 1K-token prompt on a V620).  Here the activations are int8 with an F32 scale a 32 values (q8_rows_kernel: the
+// light sets' and the token path's rounding), the weights their decode<T> int8 codes in shared memory, and every 32-value product
+// an exact v_dot4 integer sum scaled as sub_dot<T> scales it: d (s0 lo + s1 hi), then fmaf by the activation's scale, the K
+// order sequential.  Output-changing against the F32 tiles (the activations rounded to int8, as decode rounds them).
+// Block: 256 threads, 16 TM rows x 64 outputs (gate and up both for GATE_UP), kQ8S sub-blocks a K step; thread (ty, tx) the rows
+// ty + 16 i and the outputs tx + 16 j (consecutive lanes on consecutive weight rows: shared-memory banks apart).
+constexpr int kQ8S = 4, kQ8BN = 64, kQ8LD = kQ8S * 8 + 4;   // sub-blocks a step, outputs a block, ints a shared row
+
+// grid (k / 256, rows): local row r of k values (gate / up: F32 xf[idx[r]], down: F16 xh[r]; ldx apart) -> int8 q[r][k] and the
+// scales d[r][k / 32] (light_q8_kernel's operations)
+__global__ void __launch_bounds__(kThreads) q8_rows_kernel(const float* __restrict__ xf, const uint16_t* __restrict__ xh,
+                                                          const int* __restrict__ idx, int ldx, int k, int8_t* __restrict__ q,
+                                                          float* __restrict__ d) {
+    const int r = blockIdx.y;
+    const int b = blockIdx.x * kWarps + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (b * 32 >= k) return;
+    const size_t at = (size_t) b * 32 + lane;
+    const float v = xf != nullptr ? xf[(size_t) idx[r] * ldx + at] : __half2float(__ushort_as_half(xh[(size_t) r * ldx + at]));
+    float am = fabsf(v);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+    const float sc = am / 127.0f;
+    q[(size_t) r * k + at] = (int8_t) (am > 0.0f ? __float2int_rn(v / sc) : 0);
+    if (lane == 0) d[(size_t) r * (k / 32) + b] = sc;
+}
+
+template <int T, bool GATE_UP, int TM>
+__global__ void __launch_bounds__(kThreads) set_q8_kernel(const SetArgs a, const int8_t* __restrict__ xq, const float* __restrict__ xd) {
+    static_assert(!Ty<T>::MIN, "the int8 tiles take the types without a min term");
+    constexpr int BM = 16 * TM, NMAT = GATE_UP ? 2 : 1;
+    __shared__ uint32_t tab[Ty<T>::TAB > 0 ? Ty<T>::TAB : 1];
+    __shared__ __align__(16) int ws[NMAT][kQ8BN][kQ8LD];
+    __shared__ float wd[NMAT][kQ8BN][kQ8S];
+    __shared__ int wsc[NMAT][kQ8BN][kQ8S];   // s0 | s1 << 16
+    __shared__ __align__(16) int xs[BM][kQ8LD];
+    __shared__ float xds[BM][kQ8S];
+    const int e = blockIdx.z;
+    const int lo = a.bounds[e] - a.row0, hi = a.bounds[e + 1] - a.row0;
+    const int r0 = lo + blockIdx.x * BM;
+    if (r0 >= hi || hi - lo <= a.skip_le) return;   // (uniform; skip_le: the light kernels' experts)
+    if (a.skip_ge > 0 && hi - lo >= a.skip_ge) return;
+    load_tab<T>(tab);
+    const int nr = min(BM, hi - r0);
+    const int c0 = blockIdx.y * kQ8BN;
+    const uint8_t* blob = a.wbase + (size_t) e * a.stride;
+    const int K = GATE_UP ? a.n_embd : a.n_ff, nsb = K / 32;
+    const size_t rb = row_bytes_t<T>(K);
+    const int tid = (int) threadIdx.x, ty = tid >> 4, tx = tid & 15;
+    float acc[NMAT][TM][4];
+#pragma unroll
+    for (int m = 0; m < NMAT; ++m)
+#pragma unroll
+        for (int i = 0; i < TM; ++i)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) acc[m][i][j] = 0.0f;
+    __syncthreads();   // (tab)
+    for (int k0 = 0; k0 < nsb; k0 += kQ8S) {
+        {   // the weights: thread (row tid / 4, sub-block tid % 4) of each matrix
+            const int wr = tid >> 2, sb = tid & 3, kb = k0 + sb;
+#pragma unroll
+            for (int m = 0; m < NMAT; ++m) {
+                Sub sw;
+                decode<T>(blob + a.tr[GATE_UP ? m : 2] + (size_t) (c0 + wr) * rb, kb, tab, sw);
+                *(int4*) &ws[m][wr][sb * 8] = make_int4(sw.q[0], sw.q[1], sw.q[2], sw.q[3]);
+                *(int4*) &ws[m][wr][sb * 8 + 4] = make_int4(sw.q[4], sw.q[5], sw.q[6], sw.q[7]);
+                wd[m][wr][sb] = sw.d;
+                wsc[m][wr][sb] = (sw.s0 & 0xffff) | (sw.s1 << 16);
+            }
+        }
+        for (int i = tid; i < BM * kQ8S; i += kThreads) {   // the activations: row i / 4, sub-block i % 4
+            const int xr = i >> 2, sb = i & 3, kb = k0 + sb;
+            int4 va = make_int4(0, 0, 0, 0), vb = va;
+            float dv = 0.0f;
+            if (xr < nr) {
+                const int4* xp = (const int4*) (xq + (size_t) (r0 + xr) * K + (size_t) kb * 32);
+                va = xp[0];
+                vb = xp[1];
+                dv = xd[(size_t) (r0 + xr) * nsb + kb];
+            }
+            *(int4*) &xs[xr][sb * 8] = va;
+            *(int4*) &xs[xr][sb * 8 + 4] = vb;
+            xds[xr][sb] = dv;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int sb = 0; sb < kQ8S; ++sb) {
+            int4 xa[TM], xb[TM];
+            float dx[TM];
+#pragma unroll
+            for (int i = 0; i < TM; ++i) {
+                xa[i] = *(const int4*) &xs[ty + 16 * i][sb * 8];
+                xb[i] = *(const int4*) &xs[ty + 16 * i][sb * 8 + 4];
+                dx[i] = xds[ty + 16 * i][sb];
+            }
+#pragma unroll
+            for (int m = 0; m < NMAT; ++m)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int n = tx + 16 * j;
+                    const int4 wa = *(const int4*) &ws[m][n][sb * 8], wb = *(const int4*) &ws[m][n][sb * 8 + 4];
+                    const float dw = wd[m][n][sb];
+                    const int sc = wsc[m][n][sb], s0 = (int) (int16_t) (sc & 0xffff), s1 = sc >> 16;
+#pragma unroll
+                    for (int i = 0; i < TM; ++i) {
+                        int l = __dp4a(wa.x, xa[i].x, 0);
+                        l = __dp4a(wa.y, xa[i].y, l);
+                        l = __dp4a(wa.z, xa[i].z, l);
+                        l = __dp4a(wa.w, xa[i].w, l);
+                        int h = __dp4a(wb.x, xb[i].x, 0);
+                        h = __dp4a(wb.y, xb[i].y, h);
+                        h = __dp4a(wb.z, xb[i].z, h);
+                        h = __dp4a(wb.w, xb[i].w, h);
+                        acc[m][i][j] = fmaf(dx[i], __fmul_rn(dw, (float) (smul(s0, l) + smul(s1, h))), acc[m][i][j]);
+                    }
+                }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < TM; ++i) {
+        const int r = ty + 16 * i;
+        if (r >= nr) continue;
+        const size_t lr = (size_t) (r0 + r);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int c = c0 + tx + 16 * j;
+            if (GATE_UP) a.h[lr * a.ldo + c] = __half_as_ushort(__float2half_rn(swiglu(acc[0][i][j], acc[NMAT - 1][i][j], a.limit)));
+            else a.y[lr * a.ldo + c] = acc[0][i][j];
+        }
+    }
+}
+
 #if !defined(STRATA_USE_HIP)
 // the same on the tensor cores (sm_70+): 8 warps each 16 rows x 32 outputs, the tiles F16 in shared memory
 namespace wm = nvcuda::wmma;
@@ -903,6 +1050,14 @@ __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
 #endif
 
 // ---------------------------------------------------------------- GEMVs
+// the generic kernels (0) or the gfx103x schedules (1): iq::mv_mode's test hook, else DS4_MV_OLD=1 for the generic ones
+std::atomic<int> g_mv_mode{-1};
+bool mv_new() {
+    const int m = g_mv_mode.load(std::memory_order_relaxed);
+    if (m >= 0) return m == 1;
+    static const bool old = std::getenv("DS4_MV_OLD") != nullptr && std::atoi(std::getenv("DS4_MV_OLD")) != 0;
+    return !old;
+}
 constexpr int kMaxJobs = 8;
 struct Jobs {
     MvJob j[kMaxJobs];
@@ -936,6 +1091,104 @@ __global__ void __launch_bounds__(kThreads) mv_kernel(const Jobs J) {
             const float v = warp_sum(acc[c]);
             if (lane == 0) b.y[c * b.ycs + row] = b.alpha * v + (b.bias != nullptr ? b.bias[row] : 0.0f);
         }
+}
+
+// gfx103x (HIP): the same sums with the schedule chosen per width - exactly NC columns (the activations of a sub-block loaded
+// once for the wave's R rows, the K-quants' activation sums once for them too), R rows a wave, W waves a block.  A row's lane
+// walks the same sub-blocks in the same order with the same operations, and the same butterfly adds the lanes: every output
+// is the bits of mv_kernel's (ds4_mm_bench --check).  VEC: the Q5_K blocks' code words by 16-byte loads (rows and the
+// matrix 16-byte aligned).
+template <int T, bool VEC>
+__device__ __forceinline__ void decode_v(const uint8_t* __restrict__ row, int kb, const uint32_t* tab, Sub& s) {
+    if constexpr (T == kQ5_K && VEC) {
+        const int ib = kb & 7;
+        const uint8_t* b = row + (size_t) (kb >> 3) * Ty<T>::B;
+        int sc, m;
+        q4k_scale(b + 4, ib, sc, m);
+        const uint4 q0 = *(const uint4*) (b + 48 + 32 * (ib >> 1)), q1 = *(const uint4*) (b + 64 + 32 * (ib >> 1));
+        const uint4 h0 = *(const uint4*) (b + 16), h1 = *(const uint4*) (b + 32);
+        const uint32_t qw[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+        const uint32_t hw[8] = {h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w};
+        const int sh = 4 * (ib & 1);
+#pragma unroll
+        for (int t = 0; t < 8; ++t) s.q[t] = (int) (((qw[t] >> sh) & 0x0f0f0f0fu) | (((hw[t] >> ib) & 0x01010101u) << 4));
+        s.s0 = s.s1 = sc;
+        const uint32_t dd = *(const uint32_t*) b;
+        s.d = __half2float(__ushort_as_half((uint16_t) (dd & 0xffffu)));
+        s.m0 = s.m1 = __half2float(__ushort_as_half((uint16_t) (dd >> 16))) * (float) m;
+    } else {
+        decode<T>(row, kb, tab, s);
+    }
+}
+template <int T, int NC, int R, int W, bool VEC>
+__global__ void __launch_bounds__(W * 32) mv2_kernel(const Jobs J) {
+    __shared__ uint32_t tab[Ty<T>::TAB > 0 ? Ty<T>::TAB : 1];
+    load_tab<T>(tab);
+    __syncthreads();
+    const MvJob& b = J.j[blockIdx.y];
+    const int row0 = ((int) blockIdx.x * W + (int) (threadIdx.x >> 5)) * R, lane = threadIdx.x & 31;
+    if (row0 >= b.n) return;
+    const uint8_t* w = b.w + (size_t) row0 * b.ld;
+    const int nsb = b.k / 32, ncol = b.ncol;
+    float acc[R][NC];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int c = 0; c < NC; ++c) acc[r][c] = 0.0f;
+    for (int kb = lane; kb < nsb; kb += 32) {
+        int4 xa[NC], xb[NC];
+        float dx[NC];
+        int sl[NC], shi[NC];
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+            if (c < ncol) {
+                const int4* xp = (const int4*) (b.xq + (size_t) c * b.k + (size_t) kb * 32);
+                xa[c] = xp[0];
+                xb[c] = xp[1];
+                dx[c] = b.xd[(size_t) c * nsb + kb];
+                if constexpr (Ty<T>::MIN) {
+                    int l = __dp4a(0x01010101, xa[c].x, 0);
+                    l = __dp4a(0x01010101, xa[c].y, l);
+                    l = __dp4a(0x01010101, xa[c].z, l);
+                    sl[c] = __dp4a(0x01010101, xa[c].w, l);
+                    int h = __dp4a(0x01010101, xb[c].x, 0);
+                    h = __dp4a(0x01010101, xb[c].y, h);
+                    h = __dp4a(0x01010101, xb[c].z, h);
+                    shi[c] = __dp4a(0x01010101, xb[c].w, h);
+                }
+            }
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+            if (row0 + r < b.n) {
+                Sub s;
+                decode_v<T, VEC>(w + (size_t) r * b.ld, kb, tab, s);
+#pragma unroll
+                for (int c = 0; c < NC; ++c)
+                    if (c < ncol) {
+                        int lo = __dp4a(s.q[0], xa[c].x, 0);
+                        lo = __dp4a(s.q[1], xa[c].y, lo);
+                        lo = __dp4a(s.q[2], xa[c].z, lo);
+                        lo = __dp4a(s.q[3], xa[c].w, lo);
+                        int hi = __dp4a(s.q[4], xb[c].x, 0);
+                        hi = __dp4a(s.q[5], xb[c].y, hi);
+                        hi = __dp4a(s.q[6], xb[c].z, hi);
+                        hi = __dp4a(s.q[7], xb[c].w, hi);
+                        float v = __fmul_rn(s.d, (float) (smul(s.s0, lo) + smul(s.s1, hi)));   // (sub_dot<T>'s operations)
+                        if constexpr (Ty<T>::MIN)
+                            v = __fsub_rn(v, __fadd_rn(__fmul_rn(s.m0, (float) sl[c]), __fmul_rn(s.m1, (float) shi[c])));
+                        acc[r][c] = fmaf(dx[c], v, acc[r][c]);
+                    }
+            }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+            if (c < ncol) {
+                const float v = warp_sum(acc[r][c]);
+                if (lane == 0 && row0 + r < b.n)
+                    b.y[c * b.ycs + row0 + r] = b.alpha * v + (b.bias != nullptr ? b.bias[row0 + r] : 0.0f);
+            }
 }
 
 // ---------------------------------------------------------------- the prompt sets' light experts
@@ -1183,9 +1436,12 @@ void dn_ne(const Args& a, int groups, int ne, cudaStream_t s) {
 }
 #include "ds4_iq_hip.inc"
 template <int T, bool GU>
+bool q8_set(const SetArgs& a, cudaStream_t s);   // (below: the gfx103x int8 tiles, after the light sets' scratch)
+template <int T, bool GU>
 void launch_set(const SetArgs& a, dim3 grid, cudaStream_t s) {
 #if defined(STRATA_USE_HIP)
     if (hipk::launch<T, GU>(a, s)) return;   // (gfx12, STRATA_DS4_HIPK=1: the matrix-core tiles)
+    if (q8_set<T, GU>(a, s)) return;         // (no matrix cores: v_dot4 int8 tiles)
 #endif
 #if !defined(STRATA_USE_HIP)
     if (tc_ok()) {
@@ -1225,6 +1481,58 @@ LightBuf* light_buf(cudaStream_t s, int k) {
         b.cap = need;
     }
     return &b;
+}
+// DS4_Q8_TILES=0: the F32 FMA tiles (set_kernel) again; unset: the int8 tiles on gfx103x devices; =all: on every HIP device
+// that has no matrix-core tiles running
+std::atomic<int> g_q8_force{-1};
+bool q8_tiles_on() {
+#if defined(STRATA_USE_HIP)
+    if (const int f = g_q8_force.load(std::memory_order_relaxed); f >= 0) return f == 1;
+    static const int mode = [] {
+        const char* v = std::getenv("DS4_Q8_TILES");
+        if (v == nullptr || !*v) return 1;
+        if (v[0] == '0') return 0;
+        return std::strcmp(v, "all") == 0 ? 2 : 1;
+    }();
+    if (mode != 1) return mode == 2;
+    static std::atomic<int> arch[64] = {};   // per device: 0 not known, 1 gfx103x, 2 another
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    int v = arch[dev].load(std::memory_order_relaxed);
+    if (v == 0) {
+        cudaDeviceProp p{};
+        if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) return false;
+        v = std::strncmp(p.gcnArchName, "gfx103", 6) == 0 ? 1 : 2;
+        arch[dev].store(v, std::memory_order_relaxed);
+    }
+    return v == 1;
+#else
+    return false;
+#endif
+}
+template <int T, bool GU>
+bool q8_set(const SetArgs& a, cudaStream_t s) {
+    if constexpr (Ty<T>::MIN != 0) {
+        (void) a, (void) s;
+        return false;
+    } else {
+        if (!q8_tiles_on() || a.nrows <= 0 || a.max_rows <= 0) return false;
+        const int K = GU ? a.n_embd : a.n_ff, N = GU ? a.n_ff : a.n_embd;
+        if (K % 256 != 0 || N % kQ8BN != 0) return false;
+        LightBuf* b = light_buf(s, K);
+        if (b == nullptr || (size_t) a.nrows * (size_t) K > b->cap) return false;
+        // (the light kernels read this scratch before: the same stream, so they are done with it)
+        strata_ds4_launch(q8_rows_kernel, dim3((unsigned) (K / 256), (unsigned) a.nrows), kThreads, 0, s, GU ? a.xf : nullptr,
+                          GU ? nullptr : a.xh, a.idx, a.ldx, K, b->q, b->d);
+        if (a.max_rows <= 32) {
+            const dim3 grid((unsigned) ((a.max_rows + 31) / 32), (unsigned) (N / kQ8BN), (unsigned) a.n_exp);
+            strata_ds4_launch((set_q8_kernel<T, GU, 2>), grid, kThreads, 0, s, a, b->q, b->d);
+        } else {
+            const dim3 grid((unsigned) ((a.max_rows + 63) / 64), (unsigned) (N / kQ8BN), (unsigned) a.n_exp);
+            strata_ds4_launch((set_q8_kernel<T, GU, 4>), grid, kThreads, 0, s, a, b->q, b->d);
+        }
+        return true;
+    }
 }
 bool light_on() {   // STRATA_DS4_NO_LIGHT=1: every set through the GEMM tiles
     static const bool on = [] {
@@ -1274,10 +1582,61 @@ bool light_set(const SetArgs& a, bool gu, cudaStream_t s) {
     return true;
 }
 
+// mv2's schedule: rows a wave and waves a block by the call's widest job (columns) and rows; iq::mv_sched's test hook overrides
+std::atomic<int> g_sched_r{0}, g_sched_w{0};
+template <int T, int NC, int R, int W>
+void mv2_go(const Jobs& J, int nj, int max_n, bool vec, cudaStream_t s) {
+    const dim3 grid((unsigned) ((max_n + W * R - 1) / (W * R)), (unsigned) nj);
+    if (vec) strata_ds4_launch((mv2_kernel<T, NC, R, W, true>), grid, W * 32, 0, s, J);
+    else strata_ds4_launch((mv2_kernel<T, NC, R, W, false>), grid, W * 32, 0, s, J);
+}
+template <int T, int NC>
+void mv2_nc(const Jobs& J, int nj, int max_n, int r, int w, bool vec, cudaStream_t s) {
+    if (w <= 4) {
+        if (r >= 4) mv2_go<T, NC, 4, 4>(J, nj, max_n, vec, s);
+        else if (r == 2) mv2_go<T, NC, 2, 4>(J, nj, max_n, vec, s);
+        else mv2_go<T, NC, 1, 4>(J, nj, max_n, vec, s);
+    } else {
+        if (r >= 4) mv2_go<T, NC, 4, 8>(J, nj, max_n, vec, s);
+        else if (r == 2) mv2_go<T, NC, 2, 8>(J, nj, max_n, vec, s);
+        else mv2_go<T, NC, 1, 8>(J, nj, max_n, vec, s);
+    }
+}
+// rows a wave for a call of max_c columns over max_n rows (V620, ds4_mm_bench: REPORT.md of lane dsv41-mm)
+void mv2_pick(int max_c, int max_n, int& r, int& w) {
+    r = max_c <= 1 ? 1 : max_c <= 4 ? 2 : 2;
+    w = 8;
+    if (max_n < 4096) r = 1;
+    const int fr = g_sched_r.load(std::memory_order_relaxed), fw = g_sched_w.load(std::memory_order_relaxed);
+    if (fr > 0) r = fr;
+    if (fw > 0) w = fw;
+}
+template <int T>
+bool mv2(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s) {
+    if (max_c > 8 || !mv_new()) return false;
+    bool vec = true;
+    for (int i = 0; i < nj; ++i) vec = vec && ((uintptr_t) J.j[i].w & 15u) == 0 && J.j[i].ld % 16 == 0;
+    int r, w;
+    mv2_pick(max_c, max_n, r, w);
+    switch (max_c) {
+        case 1: mv2_nc<T, 1>(J, nj, max_n, r, w, vec, s); break;
+        case 2: mv2_nc<T, 2>(J, nj, max_n, r, w, vec, s); break;
+        case 3: mv2_nc<T, 3>(J, nj, max_n, r, w, vec, s); break;
+        case 4: mv2_nc<T, 4>(J, nj, max_n, r, w, vec, s); break;
+        case 5: mv2_nc<T, 5>(J, nj, max_n, r, w, vec, s); break;
+        case 6: mv2_nc<T, 6>(J, nj, max_n, r, w, vec, s); break;
+        case 7: mv2_nc<T, 7>(J, nj, max_n, r, w, vec, s); break;
+        default: mv2_nc<T, 8>(J, nj, max_n, r, w, vec, s); break;
+    }
+    return true;
+}
+
 template <int T>
 void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s) {
     const dim3 grid((unsigned) ((max_n + kWarps - 1) / kWarps), (unsigned) nj);
 #if defined(STRATA_USE_HIP)
+    if constexpr (T == kQ5_K)   // (the dense matrices' type in the packs measured; the other types keep mv_kernel)
+        if (mv2<T>(J, nj, max_n, max_c, s)) return;
     // gfx12 (HIP), Q2_K: the 1-column and the 4/16-column instantiations of this GEMV round a column one ulp apart on some outputs
     // (ds4_gguf_test --rows on p620 and r9700: about 0.4% of the outputs on random data; it depends on the call's column count class
     // only - not on the neighbours, the column's place, nor the int8 rounding of the activations; cause not found).  Every Q2_K call
@@ -1729,6 +2088,13 @@ void gather_f16(const uint16_t* x, int ldx, const int* idx, int n, int k, uint16
 }
 void swiglu_f16(const float* gu, int ld, int n, int ff, float limit, uint16_t* h, int ldh, cudaStream_t s) {
     strata_ds4_launch(swiglu_f16_kernel, grid_for((long long) n * ff), kThreads, 0, s, gu, ld, n, ff, limit, h, ldh);
+}
+
+void mv_mode(int mode) { g_mv_mode.store(mode, std::memory_order_relaxed); }
+void q8_tiles_force(int mode) { g_q8_force.store(mode, std::memory_order_relaxed); }
+void mv_sched(int r, int w) {
+    g_sched_r.store(r, std::memory_order_relaxed);
+    g_sched_w.store(w, std::memory_order_relaxed);
 }
 
 bool mv(const MvJob* jobs, int n, cudaStream_t s) {

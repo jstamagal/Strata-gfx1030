@@ -4180,7 +4180,7 @@ struct Model::Impl {
         if (rows <= 0) return true;
 #if defined(STRATA_USE_HIP)   // (wmma_gemm.cu is part of the AMD builds only: a CUDA build has no such kernel and keeps cuBLAS)
         static const bool pf = strata::ds4::dense_pfgemm_default(env_tri("STRATA_DENSE_PFGEMM"), defaults_026());
-        const bool hh = hgemm::on(d.id);
+        const bool hh = m.n <= 65536 && hgemm::on(d.id);   // (not the head: a run of every row's logits keeps them FP32)
 #endif
         const int cols = std::max(128, (int) std::min<size_t>((size_t) m.n, c.w16_elems / (size_t) m.k) / 128 * 128);
         for (int c0 = 0; c0 < m.n; c0 += cols) {
@@ -4987,6 +4987,7 @@ struct Model::Impl {
                 sa.bounds = d_bounds + i0;
                 sa.row0 = a;
                 sa.max_rows = max_rows;
+                sa.nrows = nrows;
 #if defined(STRATA_METAL)
                 sa.hbounds = b + i0;
                 sa.total_rows = nrows;

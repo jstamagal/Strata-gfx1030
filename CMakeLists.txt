@@ -1072,6 +1072,18 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       target_link_libraries(ds4_gguf_test PRIVATE strata_kernels_cpu)
       target_compile_definitions(ds4_gguf_test PRIVATE STRATA_DSV41_TQ_CPU=1)
     endif()
+    # the decode GEMVs and routed experts on a pack's real tensors at T = 1..8 (GB/s; --check: old vs new kernels bit for bit);
+    # needs a GPU and the pack's files; built by name
+    add_executable(ds4_mm_bench EXCLUDE_FROM_ALL tests/dsv41/ds4_mm_bench.cu src/dsv41/ds4_gguf.cu src/dsv41/ds4_gguf_cpu.cpp
+                   src/dsv41/ds4_iq.cu src/dsv41/ds4_iq_cpu.cpp src/dsv41/ds4_kernels.cu src/dsv41/ds4_tq.cu
+                   src/dsv41/ds4_tq_cpu.cpp src/dsv41/ds4_gg_cpu.cpp)
+    target_include_directories(ds4_mm_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories}
+                               ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill)
+    target_link_libraries(ds4_mm_bench PRIVATE strata_prefill strata_dsv41_kernels ${_strata_gpu_runtime_target} Threads::Threads)
+    if(STRATA_NATIVE_EXPERTS)
+      target_link_libraries(ds4_mm_bench PRIVATE strata_kernels_cpu)
+      target_compile_definitions(ds4_mm_bench PRIVATE STRATA_DSV41_TQ_CPU=1)
+    endif()
     # the router on a non-finite gate input (valid, distinct picks; the same picks as the host's top-k when finite) and its
     # launch times; needs a GPU, no model; built by name
     add_executable(ds4_route_guard_test EXCLUDE_FROM_ALL tests/dsv41/ds4_route_guard_test.cu src/dsv41/ds4_kernels.cu)

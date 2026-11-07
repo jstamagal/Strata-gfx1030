@@ -96,6 +96,7 @@ struct SetArgs {
     int tg = 0, td = 0;
     int skip_le = 0;   // (the tiles) the experts of at most this many rows are left out: the light kernels took them
     int skip_ge = 0;   // (the tiles) > 0: the experts of at least this many rows are left out - the caller's GEMMs
+    int nrows = 0;     // the set's rows in all (0: not given; the gfx103x int8 tiles need it)
 #if defined(STRATA_METAL)   // (only on Metal: the CUDA and HIP kernels take this struct by value, so its size is part of their ABI)
     const int* hbounds = nullptr;   // the bounds on the host: [n_exp + 1], absolute rows
     int total_rows = 0;             // the set's rows in all
@@ -137,6 +138,13 @@ struct MvJob {
     float alpha = 1.0f;
 };
 bool mv(const MvJob* jobs, int n, cudaStream_t s);
+/// Test hook (tests/dsv41/ds4_mm_bench.cu --check): -1 the default kernels, 0 the generic ones every arch had before the
+/// gfx103x schedules (DS4_MV_OLD=1 is 0 for the engine), 1 the new ones where they exist.
+void mv_mode(int mode);
+/// Test hook: the gfx103x GEMV's rows a wave (1, 2, 4) and waves a block (4, 8); 0: its table.
+void mv_sched(int r, int w);
+/// Test hook: the prompt sets' gfx103x int8 tiles forced off (0) / on (1), -1 the default rule.
+void q8_tiles_force(int mode);
 
 /// n rows of k values of a matrix of the type (ld bytes a row) as BF16 (bf16) or F16 bits, dst[n][k]: the chunked prompt path's
 /// dense GEMM operand.  false: a type not covered.
