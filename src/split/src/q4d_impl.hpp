@@ -69,6 +69,10 @@ struct CardBuf {
     float *qkvz = nullptr, *ab = nullptr, *gdn_scratch = nullptr;
     float* qkv = nullptr;   // [T][S27_QKV]: the card's q | gate heads, K heads, V heads
     float *att = nullptr, *apart = nullptr;
+    // the indexer (q4d_qsa.cuh): its projection's rows, the normed rotated queries, the block scores ([T][max_ctx / 4 + 1]),
+    // each row's selected positions ([T][Q4Q_MAXSEL]) and their count (-1: every position)
+    float *qsa_y = nullptr, *qsa_q = nullptr, *qsa_scores = nullptr;
+    int *qsa_cells = nullptr, *qsa_ncells = nullptr;
     float* gu = nullptr;
     float* head_logits = nullptr;
     int *tk_pen_tok = nullptr, *tk_pen_cnt = nullptr, *tk_pen_n = nullptr, *tk_i = nullptr;   // top_tokens()

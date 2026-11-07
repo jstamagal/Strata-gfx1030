@@ -154,13 +154,15 @@ def split_logs(run_path, logs_path, out_prefix):
     import struct
     import numpy as np
     res = json.load(open(run_path))
-    tok_lens = []   # each request's prompt length, in request order (greedy runs, then the teacher-forced ones)
+    tok_lens, emitted = [], []   # each request's prompt length and first emitted token, in request order (greedy, then teacher-forced)
     for r in res["runs"]:
         tok_lens.append(r["n_prompt"])
+        emitted.append(r["tokens"][0] if r["tokens"] else None)
     for m in res.get("tf_map", [])[len(res["runs"]):]:
         tok_lens.append(res["runs"][m["prompt"]]["n_prompt"] + m["pos"])
+        emitted.append(m.get("got"))
     f = open(logs_path, "rb")
-    n = 0
+    n, bad = 0, 0
     while n < len(tok_lens):
         hdr = f.read(24)
         if len(hdr) < 24:
@@ -171,12 +173,14 @@ def split_logs(run_path, logs_path, out_prefix):
         rows = np.frombuffer(f.read(4 * T * nv), dtype=np.float32)
         if pos0 == tok_lens[n] - 1:
             rows[:nv].tofile(f"{out_prefix}.{n}")
+            bad += emitted[n] is not None and int(rows[:nv].argmax()) != emitted[n]
             n += 1
     if n != len(tok_lens):
         raise SystemExit(f"{logs_path}: found {n} of {len(tok_lens)} requests' windows")
     res["dump"] = out_prefix
     json.dump(res, open(run_path, "w"), indent=1)
-    print(f"{n} requests' first logits written to {out_prefix}.*")
+    # the check that each file is its request's window: the row's argmax is the token the engine sent for it
+    print(f"{n} requests' first logits written to {out_prefix}.*; argmax != emitted token in {bad}")
 
 
 def kl(a_path, b_path):

@@ -26,11 +26,19 @@ constexpr int S27_ASPLIT = 32;   // position splits of a row's attention
 
 constexpr int S27_SLOTS = NL / 4 + 1;   // the attention layers, then the draft layer
 constexpr size_t S27_ROWH = (size_t) S27_NKV * HD;              // halves a position takes in K (or V)
+#if FNX_Q4D
+// q4d (q4d_qsa.cuh): a slot's K rows and V rows, then each position's raw indexer key, then each complete block's pooled key
+constexpr size_t S27_QSA_RAW = (size_t) 2 * S27_PP * S27_ROWH;
+constexpr size_t S27_QSA_POOLED = S27_QSA_RAW + (size_t) S27_PP * QSA_KEY;
+constexpr size_t S27_SLOT = S27_QSA_POOLED + (size_t) S27_PP / 4 * QSA_KEY;   // halves of a layer's slot in a page
+#else
 constexpr size_t S27_SLOT = (size_t) 2 * S27_PP * S27_ROWH;     // halves of a layer's slot in a page
+#endif
 constexpr size_t S27_PAGE = (size_t) S27_SLOTS * S27_SLOT;      // halves a page
 // the attention and the prompt path read K/V rows as 16-byte uint4s (8 halves) from the pool's base
 static_assert(S27_ROWH % 8 == 0 && HD % 8 == 0 && S27_SLOT % 8 == 0 && S27_PAGE % 8 == 0, "K/V rows start on 16 bytes");
 static_assert(NQH % NCARD == 0, "query heads split evenly");
+static_assert(HD == 256, "k_s27_attn: a warp's 32 lanes take 8 values of a head each, scaled by 1 / sqrt(256)");
 // every card's K/V the same size (the pool's page layout is one for all); six cards would put one KV head on some, two
 // on others
 static_assert(NQH % NCARD == 0 && s27_nkv_even(0), "the 27B's query heads split evenly, every card reading as many KV heads");
@@ -92,12 +100,17 @@ static __global__ void __launch_bounds__(HD) k_s27_prep(float* qkv, int row_stri
     else pool[s27_k(pt, slot, pos) + (h - S27_NQ) * HD + i] = __float2half_rn(x[i]);
 }
 
-// per (split, row, head): the split's share of the row's positions [0, pos], four warps over them, each lane 8 values
-// of the head; the split's max, sum and weighted values into part ([T][NQ][S27_ASPLIT] of HD + 2)
+// per (split, row, head): the split's share of the row's positions [0, pos] (or of its n_cells[t] selected positions cells[t]
+// when cells is given and n_cells[t] >= 0: q4d's QSA, cells_stride a row), four warps over them, each lane 8 values of the head;
+// the split's max, sum and weighted values into part ([T][NQ][S27_ASPLIT] of HD + 2)
 static __global__ void __launch_bounds__(128) k_s27_attn(const float* qkv, int row_stride, const __half* pool, int slot, const int* pos0p,
-                                                  const int* pt0, LaneRows lr, int kvh0, int q0, float* part) {
+                                                  const int* pt0, LaneRows lr, int kvh0, int q0, float* part, const int* cells = nullptr,
+                                                  const int* n_cells = nullptr, int cells_stride = 0) {
     const int s = blockIdx.x, t = blockIdx.y, h = blockIdx.z, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int len = s27_row_pos(lr, pos0p, t) + 1, chunk = (len + S27_ASPLIT - 1) / S27_ASPLIT;
+    int len = s27_row_pos(lr, pos0p, t) + 1;
+    const int* cl = nullptr;
+    if (cells && n_cells[t] >= 0) len = n_cells[t], cl = cells + (size_t) t * cells_stride;
+    const int chunk = (len + S27_ASPLIT - 1) / S27_ASPLIT;
     const int* pt = s27_row_pt(lr, pt0, t);
     const int p0 = s * chunk, p1 = min(len, p0 + chunk);
     const int kvh = (q0 + h) / (NQH / NKVH) - kvh0;
@@ -106,7 +119,8 @@ static __global__ void __launch_bounds__(128) k_s27_attn(const float* qkv, int r
 #pragma unroll
     for (int j = 0; j < 8; ++j) qv[j] = q[j] * 0.0625f;   // 1 / sqrt(HD)
     float m = -INFINITY, l = 0.f, acc[8] = {};
-    for (int p = p0 + warp; p < p1; p += 4) {
+    for (int i = p0 + warp; i < p1; i += 4) {
+        const int p = cl ? cl[i] : i;
         const size_t at = s27_k(pt, slot, p) + kvh * HD + lane * 8;
         const uint4 kr = *reinterpret_cast<const uint4*>(pool + at);
         const __half2* k2 = reinterpret_cast<const __half2*>(&kr);

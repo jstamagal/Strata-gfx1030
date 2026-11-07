@@ -1,9 +1,9 @@
 // The Engine (engine.hpp) for a dense qwen4exp model (FNX_MODEL=q4d, shapes from q4d_shapes.hpp): the 27B's engine (s27_engine.cu,
 // upstream sFNX) with Flash-Next's layer design: the residual as HC streams read and written by the hyper-connection mixes (hc.cuh)
 // around each half, the PLE block at PLE_LAYER, the recurrent core's sigmoid gate, the final mixer before the head. The attention
-// is split by heads (s27_attn.cuh) over every position: exact for a row that sees QSA_TOP blocks or fewer (QSA_TOP_K positions),
-// where the indexer keeps every block; past that the indexer's selection is not applied yet (the engine says so once). No draft
-// layer yet; the prompt runs through decode windows of MAXT rows (q4d_prefill.cu).
+// is split by heads (s27_attn.cuh) over the positions the indexer selects (q4d_qsa.cuh: every card the same selection, each over
+// its own KV heads; every position while a row sees QSA_TOP_K or fewer). No draft layer yet; the prompt runs through decode
+// windows of MAXT rows (q4d_prefill.cu).
 // What follows is the 27B's header comment:
 // The Engine (engine.hpp) for Qwen3.8-27B (make FNX_MODEL=27b): dense, split across the cards as Flash-Next is. Every
 // layer on every card: the recurrent heads, the FFN by FF width (ffd_lo), the attention by heads (s27_attn.cuh: each
@@ -15,6 +15,7 @@
 #include "engine.hpp"
 #include "engine_parts.hpp"
 #include "env.hpp"
+#include "q4d_qsa.cuh"
 
 #include <cuda_runtime.h>
 
@@ -79,14 +80,25 @@ struct Rows {
 // and their share of the KV heads projected, the window's K/V stored, attention over every position, the card's heads through
 // wo, summed across the cards into b.bo (folded into R by the next half)
 void attn_half(CardBuf& b, const LayerW& L, float* R, bool pend, int slot, const Rows& rows, int q0, int kv0, int call, int T, float eps,
-               const Rope& rope) {
+               const Rope& rope, int max_pools, bool qsa_dense) {
     // the hc read: R' = R + the FFN half's sum folded in with its inject (pend), mixed = the attention's input, its q8_1 rows in xq
     hc_read(R, pend ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed, b.inj_a, b.hcs, b.err, T, b.st,
             b.xq);
+    // the indexer (q4d_qsa.cuh): this window's raw keys and complete blocks into the pages, then each row's selection (the
+    // rows past QSA_TOP_K positions'; FNX_QSA_DENSE=1: none, every row attends every position)
+    qsa_proj(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, T, b.st);
+    k_q4q_prep<<<dim3(T, QSA_HEADS + 1), Q4Q_DIM, 0, b.st>>>(b.qsa_y, L.idx_qn, b.pool, slot, rows.ctl, b.pt, rows.lr, rows.tabs, eps, rope, b.qsa_q);
+    k_q4q_pool<<<T, Q4Q_DIM, 0, b.st>>>(b.pool, slot, rows.ctl, b.pt, rows.lr, rows.tabs, L.idx_kn, eps, rope);
+    if (!qsa_dense) {
+        k_q4q_score<<<dim3((max_pools + 255) / 256, T), 256, 0, b.st>>>(b.qsa_q, b.pool, slot, rows.ctl, b.pt, rows.lr, b.qsa_scores, max_pools);
+        k_q4q_select<<<T, Q4Q_SEL_THREADS, 0, b.st>>>(b.qsa_scores, b.qsa_cells, b.qsa_ncells, max_pools, rows.ctl, rows.lr);
+    }
+    ck(cudaGetLastError(), "qsa");
     mv(b, L.wq, b.xq, b.qkv, T);
     k_s27_prep<<<dim3(S27_NQ + 2 * S27_NKV, T), HD, 0, b.st>>>(b.qkv, S27_QKV, L.q_norm, L.k_norm, b.pool, slot, rows.ctl, b.pt, rows.lr,
                                                                 rows.tabs, eps, rope);
-    k_s27_attn<<<dim3(S27_ASPLIT, T, S27_NQ), 128, 0, b.st>>>(b.qkv, S27_QKV, b.pool, slot, rows.ctl, b.pt, rows.lr, kv0, q0, b.apart);
+    k_s27_attn<<<dim3(S27_ASPLIT, T, S27_NQ), 128, 0, b.st>>>(b.qkv, S27_QKV, b.pool, slot, rows.ctl, b.pt, rows.lr, kv0, q0, b.apart,
+                                                               qsa_dense ? nullptr : b.qsa_cells, b.qsa_ncells, Q4Q_MAXSEL);
     k_s27_merge<<<dim3(T, S27_NQ), HD, 0, b.st>>>(b.qkv, S27_QKV, b.apart, b.att);
     ck(cudaGetLastError(), "attention");
     quantize_q8_1(b.att, b.xq, S27_NQ * HD, T, b.st);
@@ -138,12 +150,12 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
                           "FNX_ARENA_CHURN", "FNX_NO_TWIN", "FNX_RING_TAG_START", "FNX_PF_OVERLAP",
                           "FNX_PF_PASS", "FNX_PF_STAGE_ROWS", "FNX_PF_STAGE_MIB", "FNX_PF_RING_SM", "FNX_PF_ATT_PIECES", "FNX_PF_QSA_ROWS",
                           "FNX_PF_ATTN_DEC", "FNX_PF_F16ACC", "FNX_PF_MOE_Q8", "FNX_PF_DRAFT8", "FNX_ROUTE_COUNT", "FNX_ROUTE_TRACE",
-                          "FNX_PREFETCH_PROBE", "FNX_PF_SEQ_START", "FNX_QSA_DENSE", "FNX_MTP_EXPERTS", "FNX_PF_GEMM_LOG",
+                          "FNX_PREFETCH_PROBE", "FNX_PF_SEQ_START", "FNX_MTP_EXPERTS", "FNX_PF_GEMM_LOG",
                           "FNX_PF_HC_CHECK"})
         if (std::getenv(k)) throw std::runtime_error(std::string(k) + " is Flash-Next's engine's: the dense engine has nothing it sets");
-    if (max_ctx > QSA_TOP_K)
-        std::fprintf(stderr, "q4d: the indexer's block selection is not applied yet: rows past position %d attend every position (the model keeps %d of them)\n",
-                     QSA_TOP_K, QSA_TOP_K);
+    if (env_flag("FNX_QSA_DENSE"))
+        std::fprintf(stderr, "q4d: FNX_QSA_DENSE=1: the indexer's selection is off, every row attends every position (not the model past %d)\n",
+                     QSA_TOP_K);
     const long long pf_rows = env_int("FNX_PF_ROWS", pf_c_);
     if (pf_rows < MAXT || pf_rows > 8192 || pf_rows % MAXT)
         throw std::runtime_error("FNX_PF_ROWS: a multiple of " + std::to_string(MAXT) + " from " + std::to_string(MAXT) + " to 8192, got " +
@@ -192,6 +204,11 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->qkv = dalloc<float>((size_t) MAXT * S27_QKV);
         b->att = dalloc<float>((size_t) MAXT * S27_NQ * HD);
         b->apart = dalloc<float>((size_t) MAXT * S27_NQ * S27_ASPLIT * (HD + 2));
+        b->qsa_y = dalloc<float>((size_t) MAXT * Q4Q_ROWS);
+        b->qsa_q = dalloc<float>((size_t) MAXT * QSA_HEADS * Q4Q_DIM);
+        b->qsa_scores = dalloc<float>((size_t) MAXT * (max_ctx / Q4Q_POOL + 1));
+        b->qsa_cells = dalloc<int>((size_t) MAXT * Q4Q_MAXSEL);
+        b->qsa_ncells = dalloc<int>(MAXT);
         b->gu = dalloc<float>((size_t) MAXT * 2 * ffs);
         b->head_logits = dalloc<float>((size_t) MAXT * (w.v1 - w.v0));
         b->best_v = dalloc<float>(MAXT);
@@ -529,6 +546,7 @@ std::vector<std::pair<char*, size_t>> state_pieces(CardBuf& b, const CardW& w, b
 // layer), this card's vocabulary, its argmax
 void Engine::enqueue_layers(int T, bool lanes, const GdnFn& gdn, bool dumps) {
     const float eps = m_.eps;
+    static const bool qsa_dense = env_flag("FNX_QSA_DENSE");
     int call = 0;
     auto each = [&](auto&& f) {
         for (int c = 0; c < NCARD; ++c) {
@@ -567,7 +585,8 @@ void Engine::enqueue_layers(int T, bool lanes, const GdnFn& gdn, bool dumps) {
                 mv(b, L.ssm_out, b.xq, b.bo_a, T);
                 sum_cards(b, b.bo_a, T, b.ctl, call);
             } else {
-                attn_half(b, L, b.R, pend, s27_slot(l), rows_of(b), w.q0, w.kv0, call, T, eps, rope_of(lanes ? nullptr : b.mrope));
+                attn_half(b, L, b.R, pend, s27_slot(l), rows_of(b), w.q0, w.kv0, call, T, eps, rope_of(lanes ? nullptr : b.mrope),
+                          max_ctx_ / Q4Q_POOL + 1, qsa_dense);
             }
         });
         ++call;
