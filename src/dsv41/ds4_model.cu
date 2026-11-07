@@ -21,6 +21,7 @@
 #include "ds4_engram_io.hpp"
 
 #include "ds4_gguf.cuh"
+#include "ds4_hgemm.cuh"   // the chunk GEMMs as rocBLAS FP16 in / out on RDNA2
 #include "ds4_iq.cuh"
 #include "ds4_gguf_cpu.hpp"
 #include "ds4_kernels.cuh"
@@ -724,6 +725,7 @@ struct Chunk {
     size_t stage_stride = 0;
     std::unique_ptr<Pool> readers;
     cublasHandle_t blas = nullptr;
+    void* rb = nullptr;   // RDNA2: the rocBLAS handle of gemm()'s FP16-out route (ds4_hgemm.cuh)
     // the busy experts' path (run_set, DS4_FAT_ROWS): one expert's weights as FP16 (gate and up, then down), the rows
     // gathered for its GEMM, the GEMM's gate | up output - fat_r rows a piece; allocated at the first use
     uint16_t *fat_w = nullptr, *fat_x = nullptr;
@@ -1902,6 +1904,7 @@ struct Model::Impl {
             if (chunks[i] && chunks[i]->blas) {
                 cudaSetDevice(devs[i].id);
                 cublasDestroy(chunks[i]->blas);
+                hgemm::release(chunks[i]->rb);
             }
         quit.store(true);
         if (service.joinable()) service.join();
@@ -3527,6 +3530,7 @@ struct Model::Impl {
                     cudaDeviceSynchronize();
                     if (di < chunks.size() && chunks[di]) {
                         if (chunks[di]->blas) cublasDestroy(chunks[di]->blas);
+                        hgemm::release(chunks[di]->rb);
                         if (chunks[di]->cs) cudaStreamDestroy(chunks[di]->cs);
                     }
                     while (d.allocs.size() > na0[di]) {
@@ -4176,6 +4180,7 @@ struct Model::Impl {
         if (rows <= 0) return true;
 #if defined(STRATA_USE_HIP)   // (wmma_gemm.cu is part of the AMD builds only: a CUDA build has no such kernel and keeps cuBLAS)
         static const bool pf = strata::ds4::dense_pfgemm_default(env_tri("STRATA_DENSE_PFGEMM"), defaults_026());
+        const bool hh = hgemm::on(d.id);
 #endif
         const int cols = std::max(128, (int) std::min<size_t>((size_t) m.n, c.w16_elems / (size_t) m.k) / 128 * 128);
         for (int c0 = 0; c0 < m.n; c0 += cols) {
@@ -4183,6 +4188,8 @@ struct Model::Impl {
             if (m.fmt != 0) gg::rows(nc == m.n ? m : gg::view(m, c0, nc), c.w16, false, d.st);   // (a GGUF's)
             else x3::reconstruct_rows(nc == m.n ? m : x3::view(m, c0, nc), c.w16, false, d.st);
 #if defined(STRATA_USE_HIP)
+            // RDNA2: FP16 in / out at the solution table's kernel, widened in place (ds4_hgemm.cuh; DS4_RDNA2_GEMM=0: the call below)
+            if (beta == 0.0f && hh && hgemm::run(&c.rb, d.id, c.w16, nc, m.k, x16, ldx, rows, y + c0, ldy, d.st)) continue;
             if (pf && rows >= 64 && ((uintptr_t) x16 & 15u) == 0 &&
                 strata_pf_gemm_f16_ld(x16, ldx, c.w16, m.k, y + c0, rows, nc, m.k, ldy, beta, d.st))
                 continue;
@@ -13070,6 +13077,18 @@ struct Model::Impl {
         const double th = now_ms();
         CK(cudaStreamSynchronize(d.st));
         st.head_ms += now_ms() - th;
+        if (std::getenv("DS4_F16_RANGE") != nullptr) {   // the FP16-out GEMMs' outputs this run (ds4_hgemm.cuh)
+            for (Dev& dv : devs) {
+                cudaSetDevice(dv.id);
+                CK(cudaStreamSynchronize(dv.st));
+                float mx = 0;
+                unsigned long long over = 0, calls = 0;
+                if (hgemm::range(dv.id, mx, over, calls))
+                    std::fprintf(stderr, "ds4 f16 range: CUDA%d, %d tokens: %llu FP16-out GEMMs, largest |y| %.1f, %llu past 65504 or not finite\n",
+                                 dv.id, n, calls, mx, over);
+            }
+            cudaSetDevice(d.id);
+        }
         if (prof_chunk) {   // DS4_PROF: the run's GPU time by stage, every device's summed
             for (Dev& dv : devs) {
                 cudaSetDevice(dv.id);
