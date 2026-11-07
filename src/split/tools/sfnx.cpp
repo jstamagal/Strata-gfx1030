@@ -49,6 +49,11 @@
 
 namespace {
 
+long long env_int_or(const char* k, long long d) {
+    const char* v = std::getenv(k);
+    return v && *v ? std::atoll(v) : d;
+}
+
 using sfnx::Input;
 using sfnx::MAX_SLOTS;
 using sfnx::Running;
@@ -1121,12 +1126,13 @@ int main(int argc, char** argv) {
         if (a.draft == "dflash2") {
             df2.emplace();
             load_dflash2(*df2, *m, a);   // before the Engine: it sizes its K/V pool from what is left on the cards
-        } else {
+        } else if (a.mtp_dir != "none") {   // --mtp none: no draft layer (the q4d build has none yet; FNX_SPECULATE=0 then)
             mtp.emplace(*m, a.mtp_dir, a.draft_vocab);
         }
         e.emplace(*m, a.max_ctx, a.batch);
         if (mtp) e->mtp_attach(*mtp);
-        else e->df2_attach(*df2);
+        else if (df2) e->df2_attach(*df2);
+        else if (env_int_or("FNX_SPECULATE", 1) != 0) throw std::runtime_error("--mtp none: no draft layer, so FNX_SPECULATE=0 (one row a window) is required");
     } catch (const std::exception& ex) {
         fail(ex);
     }
@@ -1140,7 +1146,7 @@ int main(int argc, char** argv) {
                      "(%s) %d positions free; VRAM free %s MiB\n",
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load).count(), a.max_ctx, a.K, a.lookup, a.batch,
                      fnx::NCARD, fnx::ring_f32() ? "fp32" : "fp16",
-#if FNX_27B
+#if FNX_27B || FNX_Q4D
                      "f16", e->free_pages() * fnx::S27_PP, vfree.c_str());
 #else
                      fnx::kv_q8() ? "int8" : "f16", e->free_pages() * fnx::KVP_POS, vfree.c_str());

@@ -1,8 +1,14 @@
 #!/usr/bin/env python3
 """Greedy text of an engine process over Strata's line protocol (GEN <max_new> <ids>), for engine-vs-engine agreement.
 
-  gen_compare.py run  --tok TOKENIZER_DIR --prompts PROMPTS.txt --max-new N --out OUT.json -- EXE ARGS...
-  gen_compare.py diff A.json B.json [--tok TOKENIZER_DIR]
+  gen_compare.py run  --tok TOKENIZER_DIR --prompts PROMPTS.txt --max-new N --out OUT.json [--tf REF.json|self --tf-n M] -- EXE ARGS...
+  gen_compare.py diff A.json B.json
+  gen_compare.py kl   A.json B.json        (both runs made with --tf on the same reference and a first-logits dump)
+
+--tf: after the greedy runs, teacher-forced requests (GEN 1) of each prompt plus the first i tokens of REF's greedy
+continuation (or this run's own, "self"), i = 0 .. M-1. Run the engine with its first-logits dump on (main engine
+STRATA_DUMP_FIRST_LOGITS=PATH, sFNX FNX_DUMP_FIRST_LOGITS=PATH): request n's logits land in PATH.n, and the JSON records
+which request is which (prompt, position). kl: per position KL(A || B) over the full vocabulary and top-1 agreement.
 
 run: starts EXE ARGS (env from the caller), waits for READY, sends one GEN per prompt (a chat turn, thinking off),
 records the generated token ids, the DONE line's prompt/decode ms and wall time, then closes stdin.
@@ -62,7 +68,8 @@ def run(args):
         if ln.startswith("READY"):
             break
     load_s = time.time() - t_load
-    res = {"cmd": cmd, "load_s": load_s, "info": info, "runs": []}
+    res = {"cmd": cmd, "load_s": load_s, "info": info, "runs": [],
+           "dump": os.environ.get("FNX_DUMP_FIRST_LOGITS") or os.environ.get("STRATA_DUMP_FIRST_LOGITS")}
     for text in prompts:
         ids = tok.encode(chat(text), add_special_tokens=False).ids
         t0 = time.time()
@@ -88,6 +95,29 @@ def run(args):
                             "wall_s": t1 - t0, "ttft_s": (t_first - t0) if t_first else None,
                             "decode_tok_s": (len(out) - 1) / (t1 - t_first) if t_first and len(out) > 1 and t1 > t_first else None})
         print(f"[{len(res['runs'])}/{len(prompts)}] {len(out)} tok, {done}", file=sys.stderr)
+    req = len(prompts)   # requests so far: the dump index of the next one
+    if args.get("tf"):
+        ref = res if args["tf"] == "self" else json.load(open(args["tf"]))
+        M = int(args.get("tf_n", 32))
+        res["tf_map"] = [{"req": i, "prompt": i, "pos": 0} for i in range(len(prompts))]   # the greedy runs' first logits
+        for pi, text in enumerate(prompts):
+            ids = tok.encode(chat(text), add_special_tokens=False).ids
+            cont = ref["runs"][pi]["tokens"]
+            for i in range(1, min(M, len(cont))):
+                p.stdin.write("GEN 1 " + ",".join(map(str, ids + cont[:i])) + "\n")
+                p.stdin.flush()
+                got = None
+                while True:
+                    ln = nxt()
+                    if ln is None:
+                        raise RuntimeError("engine exited mid-request")
+                    if ln.startswith("T "):
+                        got = int(ln.split()[1])
+                    elif ln.startswith("DONE") or ln.startswith("ERR"):
+                        break
+                res["tf_map"].append({"req": req, "prompt": pi, "pos": i, "ref_tok": cont[i], "got": got})
+                req += 1
+            print(f"tf prompt {pi}: done", file=sys.stderr)
     p.stdin.close()
     try:
         p.wait(timeout=120)
@@ -116,9 +146,41 @@ def diff(a_path, b_path):
     print(f"all: common prefix {tot_pref}/{tot_n} ({100.0 * tot_pref / max(tot_n, 1):.1f}%)")
 
 
+def kl(a_path, b_path):
+    import numpy as np
+    a, b = json.load(open(a_path)), json.load(open(b_path))
+    da, db = a["dump"], b["dump"]
+    ka = {(m["prompt"], m["pos"]): m["req"] for m in a["tf_map"]}
+    kb = {(m["prompt"], m["pos"]): m["req"] for m in b["tf_map"]}
+    kls, top1, n = [], 0, 0
+    per = {}
+    for key in sorted(set(ka) & set(kb)):
+        la = np.fromfile(f"{da}.{ka[key]}", dtype=np.float32).astype(np.float64)
+        lb = np.fromfile(f"{db}.{kb[key]}", dtype=np.float32).astype(np.float64)
+        if la.size != lb.size or la.size == 0:
+            continue
+        pa = la - la.max(); pa = pa - np.log(np.exp(pa).sum())
+        pb = lb - lb.max(); pb = pb - np.log(np.exp(pb).sum())
+        k = float((np.exp(pa) * (pa - pb)).sum())
+        kls.append(k)
+        t1 = int(la.argmax() == lb.argmax())
+        top1 += t1
+        n += 1
+        per.setdefault(key[0], []).append((k, t1))
+    for pi, v in sorted(per.items()):
+        print(f"prompt {pi}: {len(v)} positions, mean KL {sum(x for x, _ in v) / len(v):.3e}, top-1 {sum(t for _, t in v)}/{len(v)}")
+    kls.sort()
+    if n:
+        print(f"all: {n} positions, KL mean {sum(kls) / n:.3e} median {kls[n // 2]:.3e} p99 {kls[min(n - 1, int(0.99 * n))]:.3e} max {kls[-1]:.3e}, "
+              f"top-1 agreement {top1}/{n} ({100.0 * top1 / n:.1f}%)")
+
+
 if __name__ == "__main__":
     if len(sys.argv) < 2:
         sys.exit(__doc__)
+    if sys.argv[1] == "kl":
+        kl(sys.argv[2], sys.argv[3])
+        sys.exit(0)
     if sys.argv[1] == "diff":
         diff(sys.argv[2], sys.argv[3])
         sys.exit(0)

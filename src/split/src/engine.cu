@@ -971,6 +971,10 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     else moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st);
     moe_down(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, b.gu, b.part, b.st);
     if (!sh_in) ck(cudaStreamWaitEvent(b.st, b.join, 0), "join wait");
+    // FNX_NO_ROUTED=1 (a check): the routed experts' weights zeroed, so the FFN half is the gated shared expert alone, the dense
+    // qwen4exp model the q4d engine runs on this file (q4d_shapes.hpp, flashnext); with FNX_PF_WINDOWS=1 the prompt takes this path too
+    static const bool no_routed = env_flag("FNX_NO_ROUTED");
+    if (no_routed) ck(cudaMemsetAsync(b.topw, 0, (size_t) T * TOPK * sizeof(float), b.st), "no routed");
     RingMoe m;
     m.part = b.part;
     m.topw = b.topw;

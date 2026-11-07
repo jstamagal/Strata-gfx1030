@@ -18,6 +18,8 @@
 #include "engine.hpp"
 #if FNX_27B
 #include "s27_impl.hpp"
+#elif FNX_Q4D
+#include "q4d_impl.hpp"
 #else
 #include "engine_impl.hpp"
 #endif

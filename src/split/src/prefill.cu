@@ -1300,6 +1300,25 @@ void Engine::prefill_draft(int C, int set) {
 void Engine::prefill(const std::vector<int>& tokens, int after) {
     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("prefill: a window is not committed");
     if (mtp_ && after < 0) throw std::runtime_error("prefill: the draft layer needs the token after the last row");
+    // FNX_PF_WINDOWS=1 (a check, as the 27B's): the prompt through decode windows of MAXT rows, the draft layer over each, instead of the
+    // batched path (FNX_NO_ROUTED's comparison with the q4d engine runs every row through the decode kernels this way)
+    if (env_flag("FNX_PF_WINDOWS")) {
+        const size_t nt = tokens.size();
+        if (pos_ + (int) nt > max_ctx_) throw Refused("prefill: context full");
+        for (size_t i = 0; i < nt; i += MAXT) {
+            const size_t e = std::min(nt, i + MAXT);
+            const int T = (int) (e - i), p0 = pos_;
+            verify(std::vector<int>(tokens.begin() + (long) i, tokens.begin() + (long) e));
+            commit(T);
+            if (mtp_) {
+                std::vector<int> next(tokens.begin() + (long) i + 1, tokens.begin() + (long) e);
+                next.push_back(e < nt ? tokens[e] : after);
+                draft(T, true, 0, next, p0);
+            }
+            if (on_prefill_chunk && (e % (size_t) pf_c_ == 0 || e == nt)) on_prefill_chunk((int) e);
+        }
+        return;
+    }
     if (pf_[0]->seq >= PF_SEQ_RESET) {
         std::fprintf(stderr, "fnx: prompt ring sequence numbers at %u: flags zeroed, numbers from 0 again\n", pf_[0]->seq);
         pf_seq_reset(0);

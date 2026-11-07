@@ -34,6 +34,14 @@ constexpr int FFD = 17408;                             // the dense FFN's width
 constexpr int ffd_lo(int n, int c) { return 32 * (c * (FFD / 32 / n) + (c < FFD / 32 % n ? c : FFD / 32 % n)); }
 constexpr int FFD_CARD_MAX = (FFD + 32 * NCARD - 1) / (32 * NCARD) * 32;
 constexpr int S27_PP = 256;                            // K/V positions a page (s27_attn.cuh)
+#elif FNX_Q4D
+}  // namespace fnx
+#include "q4d_shapes.hpp"   // the dense qwen4exp model (FNX_MODEL=q4d): every shape from one header
+namespace fnx {
+// a card's dense FF slice: whole 32-value blocks, the first cards one block wider (as the 27B's)
+constexpr int ffd_lo(int n, int c) { return 32 * (c * (FFD / 32 / n) + (c < FFD / 32 % n ? c : FFD / 32 % n)); }
+constexpr int FFD_CARD_MAX = (FFD + 32 * NCARD - 1) / (32 * NCARD) * 32;
+constexpr int S27_PP = 256;                            // K/V positions a page (s27_attn.cuh, the head-split attention q4d runs)
 #else
 constexpr int N = 2560, HC = 4, D = N * HC, LR = 320;
 constexpr int NL = 48, NEXP = 512, TOPK = 10, FF = 640, FF_SH = 640;
@@ -41,6 +49,7 @@ constexpr int NKH = 16, NVH = 48, HS = 128;            // recurrent: key heads, 
 constexpr int NQH = 24, NKVH = 2, HD = 256, NROT = 64; // attention
 #endif
 constexpr int MAXT = 16;                               // rows per window
+#if !FNX_Q4D
 // the indexer's key width: qsa.cuh's QSA_DIM is defined from this, tying the loader's checks to what k_idx_proj and
 // the pooled rows read (kernels.hpp holds the same 128 in its ring and pooled rows). The draft layer's loader is
 // shared code, so these stand outside the model block even though only Flash-Next has an indexer
@@ -48,6 +57,8 @@ constexpr int QSA_KEY = 128;
 constexpr int QSA_HEADS = 4;                             // indexer query heads: the qk projection is QSA_HEADS + 1 of these
 constexpr int QSA_TOP_K = 2048;                          // indexer positions kept (metadata top_k): qsa.cuh's QSA_TOP is this over the pool
 constexpr int PLE_LAYER = 1, PLE_ORDERS = 3, PLE_HEADS = 16, PLE_DIM = 160;
+constexpr int PLE_HPN = PLE_HEADS / (PLE_ORDERS - 1);  // PLE heads per n-gram order
+#endif
 
 }  // namespace fnx
 
@@ -152,6 +163,12 @@ struct LayerW {
     const float* ffn_norm = nullptr;
     DW ffn_gu, ffn_down;
 #endif
+#if FNX_Q4D
+    // the dense FFN's slice [fd0, fd1) (gate rows then up rows; down's input columns), and the f32 row of its output gate
+    // (Q4D_FFN_GATED: sigmoid(row . x) scales the FFN's sum, Flash-Next's shared-expert gate)
+    DW ffn_gu, ffn_down;
+    float* ffn_out_gate = nullptr;
+#endif
 };
 
 struct CardW {
@@ -167,6 +184,9 @@ struct CardW {
     int kv0 = 0, nkv = 0;              // KV heads [kv0, kv0 + nkv)
     // ff split
     int ff0 = 0, ff1 = 0;
+#if FNX_Q4D
+    int fd0 = 0, fd1 = 0;              // the dense FFN's
+#endif
 #if FNX_27B
     int fd0 = 0, fd1 = 0;              // the dense FFN's
     const float* out_norm = nullptr;

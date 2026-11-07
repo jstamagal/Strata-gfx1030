@@ -792,9 +792,10 @@ __global__ void __launch_bounds__(1024) k_ple_gate(const float* R, const float* 
                                                    const float* nq, const float* nc, float* gated, float* normd, float eps) {
     const int t = blockIdx.y, c = blockIdx.x;
     __shared__ float sh[32];
-    float kk[3], qq[3], vv[3];
+    constexpr int PR = (N + 1023) / 1024;   // values a thread holds (3 at N 2560, 5 at 5120)
+    float kk[PR], qq[PR], vv[PR];
     float sk = 0.f, sq = 0.f;
-    for (int r = 0; r < 3; ++r) {
+    for (int r = 0; r < PR; ++r) {
         const int i = threadIdx.x + r * 1024;
         kk[r] = i < N ? key[(size_t) t * D + c * N + i] : 0.f;
         qq[r] = i < N ? R[(size_t) t * D + c * N + i] : 0.f;
@@ -805,19 +806,19 @@ __global__ void __launch_bounds__(1024) k_ple_gate(const float* R, const float* 
     const float rk = rsqrtf(block_sum(sk, sh) / (float) N + eps);
     const float rq = rsqrtf(block_sum(sq, sh) / (float) N + eps);
     float dot = 0.f;
-    for (int r = 0; r < 3; ++r) {
+    for (int r = 0; r < PR; ++r) {
         const int i = threadIdx.x + r * 1024;
         if (i < N) dot += (kk[r] * rk * nk[c * N + i]) * (qq[r] * rq * nq[c * N + i]);
     }
     const float s = block_sum(dot, sh) / sqrtf((float) N);
     const float gate = sigm((s > 0.f ? 1.f : (s < 0.f ? -1.f : 0.f)) * sqrtf(fmaxf(fabsf(s), 1e-6f)));
     float sg = 0.f;
-    for (int r = 0; r < 3; ++r) {
+    for (int r = 0; r < PR; ++r) {
         vv[r] *= gate;
         sg += vv[r] * vv[r];
     }
     const float rg = rsqrtf(block_sum(sg, sh) / (float) N + eps);
-    for (int r = 0; r < 3; ++r) {
+    for (int r = 0; r < PR; ++r) {
         const int i = threadIdx.x + r * 1024;
         if (i < N) {
             gated[(size_t) t * D + c * N + i] = vv[r];
