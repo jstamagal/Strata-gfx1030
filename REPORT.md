@@ -21,7 +21,8 @@ kernels for a 9.35 s prompt):
 | rest | ~570 | 7% |
 
 So at 1K tokens the expert tiles are the biggest piece, then the dense GEMM. Step 3 (expert tiles) matters more than step 1 at this
-size; step 1 grows with prompt length.
+size; step 1 grows with prompt length. At 8K tokens (53.4 s of kernels for a 55.0 s prompt): expert tiles 21.8 s (41%), HSS GEMM
+15.4 s (29%), `sparse_attn_packed_kernel` 10.4 s (19%), Q5_K dequant 1.2 s, `moe_combine` 1.0 s.
 
 ## 1. Prompt dense GEMM: rocBLAS FP16 in / FP16 out at a tuned solution (commit 9f096cd1b + table)
 
@@ -65,3 +66,39 @@ Engine, one-shot `--ids` run on the live args (`prompt.sh`), prompt read:
 Range check (`DS4_F16_RANGE=1`, 8K prompt): 13251 + 13368 FP16-out GEMMs on the two cards, largest |y| 224.2 (card 0, layers
 0-18) and 2886.0 (card 1, layers 19-39), 0 outputs past 65504 or not finite: 22x headroom. GPU kernel time of the 1K prompt
 8.24 -> 7.01 s; the HH kernels are ~0.5 s of it where HSS was 1.9 s (rocprofv3).
+
+## 3. Prompt expert tiles on v_dot4 (commit e1ae79ec6, TM=1 variant later)
+
+`set_q8_kernel<T, GATE_UP, TM>` (ds4_iq.cu): the gfx103x replacement for the WMMA tiles. Activations int8 with an F32 scale a 32
+values (`q8_rows_kernel`, the light sets' and the decode path's rounding, into the light sets' scratch), weights as their
+`decode<T>` int8 codes in LDS, each 32-value product an exact `v_dot4_i32_i8` sum scaled as `sub_dot<T>` scales it. Block 256
+threads, 16 TM rows x 64 outputs (gate and up together), 4 sub-blocks a K step. Any non-K-quant low-bit type (IQ1_M, IQ2_XXS,
+IQ2_XS, ...). gfx103x only by default (`DS4_Q8_TILES=0` off, `=all` any HIP device without matrix-core tiles). The light kernels keep
+the experts of <= 16 rows (faster at 8 rows, equal at 16). Output-changing against the F32 FMA tiles: the activations are rounded to
+int8 the way decode rounds them.
+
+Microbench (`ds4_mm_bench --only sets`, 32 real experts of the layer, R rows each, gate/up + down, GPU 0):
+
+| set | experts x rows | F32 tiles ms | TFLOPS | int8 tiles ms | TFLOPS | speedup | h rel L2 | y rel L2 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| L0 IQ1_M | 32 x 24 | 16.73 | 3.2 | 3.37 | 16.1 | 4.96x | 7.3e-03 | 1.2e-02 |
+| L0 IQ1_M | 32 x 48 | 17.48 | 6.2 | 5.59 | 19.4 | 3.13x | 7.3e-03 | 1.2e-02 |
+| L0 IQ1_M | 32 x 128 | 35.98 | 8.1 | 11.55 | 25.1 | 3.12x | 7.3e-03 | 1.2e-02 |
+| L0 IQ1_M | 32 x 256 | 74.42 | 7.8 | 22.86 | 25.4 | 3.26x | 7.3e-03 | 1.2e-02 |
+| L39 IQ2_XS | 32 x 24 | 16.78 | 3.2 | 3.56 | 15.3 | 4.72x | 7.5e-03 | 1.1e-02 |
+| L39 IQ2_XS | 32 x 128 | 36.06 | 8.0 | 11.86 | 24.4 | 3.04x | 7.4e-03 | 1.1e-02 |
+| L39 IQ2_XS | 32 x 256 | 74.43 | 7.8 | 23.48 | 24.7 | 3.17x | 7.4e-03 | 1.1e-02 |
+| L25 IQ2_XXS | 32 x 24 | 16.83 | 3.2 | 3.51 | 15.5 | 4.80x | 7.7e-03 | 1.2e-02 |
+| L25 IQ2_XXS | 32 x 128 | 36.09 | 8.0 | 11.83 | 24.5 | 3.05x | 7.7e-03 | 1.2e-02 |
+| L25 IQ2_XXS | 32 x 256 | 74.44 | 7.8 | 23.43 | 24.7 | 3.18x | 7.6e-03 | 1.2e-02 |
+
+(rel L2 against the F32 tiles' outputs: the int8 rounding of the activations; the light path, which already rounds to int8, matches
+the int8 tiles to 1e-5 at 8 and 16 rows.)
+
+Engine, one-shot prompt read (`prompt.sh`, live args), bin-new = HH + int8 tiles + mv2, table via `DS4_ROCBLAS_TUNING`:
+
+| build | 1K tokens | 8K tokens |
+|---|---:|---:|
+| base (02b78edc3) | 9350 ms, 109.5 tok/s | 55225 ms, 148.3 tok/s |
+| HH + table (step 1 only) | 8152 ms, 125.6 tok/s | 44723 ms, 183.2 tok/s |
+| HH + table + int8 tiles + mv2 (e1ae79ec6) | 5662 ms, 180.8 tok/s (+65%) | 30138 ms, 271.8 tok/s (+83%) |
