@@ -102,3 +102,12 @@ Engine, one-shot prompt read (`prompt.sh`, live args), bin-new = HH + int8 tiles
 | base (02b78edc3) | 9350 ms, 109.5 tok/s | 55225 ms, 148.3 tok/s |
 | HH + table (step 1 only) | 8152 ms, 125.6 tok/s | 44723 ms, 183.2 tok/s |
 | HH + table + int8 tiles + mv2 (e1ae79ec6) | 5662 ms, 180.8 tok/s (+65%) | 30138 ms, 271.8 tok/s (+83%) |
+
+## Incident: the pack's expert-profile.bin was updated by my runs
+
+My one-shot `--ids` runs (06:05-07:10) did not pass `--profile-readonly`, so each run wrote its routing counts back into
+`/home/ronald_rump/Strata-data/packs/deepseek-v4.1-flash-ista-das-coder/expert-profile.bin` (33 KB of counts; mtime 07:10:50). That is
+the engine's default (the lane bench `run.sh` and the live server do the same on every run), but it is a shared input of the other
+lanes' measurements, and I have no copy of the file before my first run. It also made my first KL check invalid (expert placement
+moved between runs: base vs the new build with every switch off was not bit-identical). From 07:15 every run of mine passes
+`--profile-readonly`.
