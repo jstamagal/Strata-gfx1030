@@ -245,9 +245,10 @@ inline uint32_t wanted_type(const std::string& name) {
     static const char* q8[] = {".attn_gate.weight", ".attn_k.weight", ".attn_output.weight", ".attn_q.weight", ".attn_qkv.weight", ".attn_v.weight",
                                ".ffn_gate_shexp.weight", ".ffn_up_shexp.weight", ".ffn_down_shexp.weight", ".hc_attn_down.weight",
                                ".hc_attn_up.weight", ".hc_ffn_down.weight", ".hc_ffn_up.weight", ".ple_key.weight", ".ple_value.weight",
-                               ".ssm_out.weight"};
+                               ".ssm_out.weight", ".ffn_gate.weight", ".ffn_up.weight", ".ffn_down.weight"};
     static const char* f32[] = {".ffn_gate_inp.weight", ".ffn_gate_inp_shexp.weight", ".hc_attn_inject.weight", ".hc_ffn_inject.weight",
-                                ".ssm_alpha.weight", ".ssm_beta.weight", ".ple_conv1d.weight"};
+                                ".ssm_alpha.weight", ".ssm_beta.weight", ".ple_conv1d.weight", ".indexer.q_proj.weight",
+                                ".indexer.k_proj.weight"};
     for (const char* s : q8)
         if (ends(s)) return T_Q8_0;
     for (const char* s : f32)

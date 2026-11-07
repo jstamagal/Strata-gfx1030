@@ -1386,7 +1386,10 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         g.i(p + "ssm.inner_size") != NVH * HS || g.i(p + "ssm.conv_kernel") != 4 || g.i(p + "rope.dimension_count") != NROT)
         throw std::runtime_error("27b: this GGUF's geometry is not Qwen3.8-27B's");
 #elif FNX_Q4D
-    const std::string p = "qwen4exp.";
+    const std::string p = std::string(Q4D_ARCH) + ".";
+    if (!g.has("general.architecture") || g.s("general.architecture") != Q4D_ARCH)
+        throw std::runtime_error("q4d: this GGUF's general.architecture is '" + (g.has("general.architecture") ? g.s("general.architecture") : std::string()) +
+                                 "', the build reads '" + Q4D_ARCH + "' (q4d_shapes.hpp Q4D_ARCH)");
     {   // every shape q4d_shapes.hpp compiled in, against the file's key (a dense model: no expert keys)
         std::string bad;
         auto want = [&](const std::string& k, int64_t v) {
@@ -1413,8 +1416,11 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         want(p + "ple.heads_per_ngram", PLE_HPN);
         want(p + "embedding_length_per_layer_input", PLE_DIM);
         want(Q4D_FFN_KEY, FFD);
-        const int64_t bc = g.i(p + "block_count");
-        if (bc != NL) bad += (bad.empty() ? "" : ", ") + p + "block_count " + std::to_string(bc) + " (built for " + std::to_string(NL) + ")";
+        // block_count counts the draft layers after the trunk (nextn_predict_layers of them; the engine runs the trunk's NL)
+        const int64_t bc = g.i(p + "block_count"), nn = g.has(p + "nextn_predict_layers") ? g.i(p + "nextn_predict_layers") : 0;
+        if (bc - nn != NL)
+            bad += (bad.empty() ? "" : ", ") + p + "block_count " + std::to_string(bc) + " less " + std::to_string(nn) + " draft layers (built for " +
+                   std::to_string(NL) + ")";
         const std::vector<int64_t> pl = g.ia(p + "ple.layers");
         if (pl.size() != 1 || pl[0] != PLE_LAYER) bad += (bad.empty() ? "" : ", ") + p + "ple.layers (built for one, layer " + std::to_string(PLE_LAYER) + ")";
         if (!bad.empty()) throw std::runtime_error("q4d: this GGUF is not the model q4d_shapes.hpp was built for: " + bad);
@@ -1465,8 +1471,18 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
 #else
     ple_table = &g.t("per_layer_token_embd.weight");
     if (tok_embd->type != T_Q8_0) throw std::runtime_error("fnx: token_embd.weight is not Q8_0 (the host's embedding reads Q8_0)");
+#if FNX_Q4D
+    {   // the host's PLE rows: IQ4_NL and Q8_0 decoded inline, any other type the converter reads in whole blocks of a row
+        const TypeInfo ti = type_info(ple_table->type);
+        std::vector<float> probe((size_t) ple_table->ne[0]);
+        if (ple_table->ne[0] != PLE_DIM || PLE_DIM % ti.block)
+            throw std::runtime_error("q4d: per_layer_token_embd.weight's rows are not " + std::to_string(PLE_DIM) + " values in whole blocks");
+        if (ple_table->type != T_IQ4_NL && ple_table->type != T_Q8_0) conv::dequantize(ple_table->type, ple_table->data, (size_t) PLE_DIM, probe.data());
+    }
+#else
     if (ple_table->type != T_IQ4_NL && ple_table->type != T_Q8_0)
         throw std::runtime_error("fnx: per_layer_token_embd.weight is neither IQ4_NL nor Q8_0 (the host's PLE rows read those)");
+#endif
     vocab = (int) tok_embd->ne[1];
     // the host gathers rows of these two every window: a row read from the disk costs milliseconds, so keep them in RAM
     {
@@ -1614,6 +1630,9 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     if (cache < 0.05 * (disk + cache)) std::snprintf(rate, sizeof rate, " at %.2f GB/s", disk / st.read_seconds());
     std::fprintf(stderr, "fnx: weights read in %.1f s of reading (%.1f GB from the disk%s, %.1f GB from the page cache), placed in %.1f s\n",
                  st.read_seconds(), disk, rate, cache, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+#if FNX_Q4D
+    g.drop_converted({"token_embd.weight", "per_layer_token_embd.weight"});   // the host's gathers read these two every window
+#endif
 }
 
 void Model::choose_residency() {

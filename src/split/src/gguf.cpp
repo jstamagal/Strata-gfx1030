@@ -6,6 +6,9 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <thread>
+#include <mutex>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -108,7 +111,59 @@ Gguf::Gguf(const std::string& first) {
     } else {
         load_shard(first, true);
     }
+    split_merged();
     convert_small_tensors();
+}
+
+// llama.cpp's qwen4exp converter writes the matrices that read one input as one weight [a | b] (conversion/qwen4exp.py
+// _SHARED_INPUT_MERGES): hc_*_down_inject = [hc_*_down | hc_*_inject], attn_qkv_gate = [attn_qkv | attn_gate], ssm_beta_alpha =
+// [ssm_beta | ssm_alpha]. The loaders read the halves by name, so each merged weight becomes its two halves here: row ranges of
+// the same bytes in the file (a view each, read as any tensor is), and the merged name goes, so nothing reads it twice. Each half
+// then converts as its own name says (convert_small_tensors). b's rows: hyper_connection.count, ssm.inner_size, half of the rows.
+void Gguf::split_merged() {
+    if (!strs_.count("general.architecture")) return;
+    const std::string p = strs_.at("general.architecture") + ".";
+    auto key = [&](const std::string& k) -> int64_t { return ints_.count(p + k) ? ints_.at(p + k) : -1; };
+    struct Rule { const char* merged; const char* a; const char* b; int64_t b_rows; };
+    const int64_t hc = key("hyper_connection.count"), inner = key("ssm.inner_size");
+    const Rule rules[] = {{".hc_attn_down_inject.weight", ".hc_attn_down.weight", ".hc_attn_inject.weight", hc},
+                          {".hc_ffn_down_inject.weight", ".hc_ffn_down.weight", ".hc_ffn_inject.weight", hc},
+                          {".attn_qkv_gate.weight", ".attn_qkv.weight", ".attn_gate.weight", inner},
+                          {".ssm_beta_alpha.weight", ".ssm_beta.weight", ".ssm_alpha.weight", 0}};
+    int n = 0;
+    std::vector<std::string> names;
+    for (const auto& kv : tensors_) names.push_back(kv.first);
+    for (const std::string& name : names) {
+        for (const Rule& r : rules) {
+            const size_t ml = std::strlen(r.merged);
+            if (name.size() <= ml || name.compare(name.size() - ml, ml, r.merged) != 0) continue;
+            const std::string stem = name.substr(0, name.size() - ml);
+            const Tensor m = tensors_.at(name);
+            const int64_t rows = m.ne[1], b_rows = r.b_rows ? r.b_rows : rows / 2;
+            if (m.ne[2] != 1 || m.ne[3] != 1 || b_rows <= 0 || b_rows >= rows || (!r.b_rows && rows % 2))
+                throw std::runtime_error("gguf: " + name + " (" + std::to_string(rows) + " rows) does not split into its two halves (" +
+                                         std::to_string(b_rows) + " rows for " + stem + r.b + ")");
+            if (tensors_.count(stem + r.a) || tensors_.count(stem + r.b))
+                throw std::runtime_error("gguf: " + name + " and its halves are both in the file");
+            const size_t rb = m.row_bytes();
+            auto half = [&](const char* suf, int64_t r0, int64_t nr) {
+                Tensor t = m;
+                t.name = stem + suf;
+                t.ne[1] = nr;
+                t.n_dims = 2;
+                t.data = m.data ? m.data + (size_t) r0 * rb : nullptr;
+                t.offset = m.offset + (uint64_t) r0 * rb;
+                t.nbytes = (size_t) nr * rb;
+                tensors_[t.name] = t;
+            };
+            half(r.a, 0, rows - b_rows);
+            half(r.b, rows - b_rows, b_rows);
+            tensors_.erase(name);
+            ++n;
+            break;
+        }
+    }
+    if (n) std::fprintf(stderr, "gguf: %d merged weights read as their two halves (hc down | inject, qkv | gate, beta | alpha)\n", n);
 }
 
 // A file with routed experts in the IQ types or Strata's 2-bit type (the ISTA IQ3_S set) also keeps its dense matrices, routers,
@@ -120,22 +175,69 @@ void Gguf::convert_small_tensors() {
     for (const auto& kv : tensors_)
         mixed |= kv.second.type == T_IQ2_S || kv.second.type == T_IQ3_XXS || kv.second.type == T_IQ3_S || kv.second.type == T_Q2_0;
     iq_experts_ = mixed;
+#if FNX_Q4D
+    // the dense engine's matvecs read Q8_0 only: every dense matrix of any file converts (a K-quant file's too)
+    mixed = true;
+#endif
     if (!mixed) return;
+    // the jobs first (owned_ sized once: the threads write their own entries), then every thread takes the next job; a
+    // dense 27B's matrices are tens of GB of K-quant blocks to re-read as Q8_0
+    struct Job { Tensor* t; uint32_t want; };
+    std::vector<Job> jobs;
     for (auto& kv : tensors_) {
         Tensor& t = kv.second;
-        if (t.type == T_Q2_0) {   // the routed down experts of some layers: the same values as Q4_0 blocks
-            owned_.emplace_back();
-            conv::repack_q2_0_to_q4_0(t, owned_.back());
-            ++converted_;
-            continue;
-        }
+        if (t.type == T_Q2_0) { jobs.push_back({&t, T_Q2_0}); continue; }   // the routed down experts of some layers: as Q4_0 blocks
         const uint32_t want = conv::wanted_type(t.name);
         if (want == 0xFFFFFFFFu || want == t.type) continue;
-        owned_.emplace_back();
-        conv::convert(t, want, owned_.back());
-        ++converted_;
+        // the indexer's projections: the loader reads F32, BF16 and Q8_0 as they are
+        if (t.name.find(".indexer.") != std::string::npos && (t.type == T_BF16 || t.type == T_Q8_0)) continue;
+        jobs.push_back({&t, want});
     }
-    std::fprintf(stderr, "gguf: %d dense/small tensors converted to Q8_0/F32 at load (the file's routed experts keep their types)\n", converted_);
+    const size_t first = owned_.size();
+    owned_.resize(first + jobs.size());
+    std::atomic<size_t> next{0};
+    std::string fail;
+    std::mutex fail_mu;
+    auto work = [&] {
+        for (size_t j; (j = next.fetch_add(1)) < jobs.size();) {
+            try {
+                if (jobs[j].want == T_Q2_0) conv::repack_q2_0_to_q4_0(*jobs[j].t, owned_[first + j]);
+                else conv::convert(*jobs[j].t, jobs[j].want, owned_[first + j]);
+            } catch (const std::exception& e) {
+                std::lock_guard<std::mutex> g(fail_mu);
+                if (fail.empty()) fail = e.what();
+            }
+        }
+    };
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<std::thread> th;
+    const unsigned nt = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+    for (unsigned i = 0; i < nt; ++i) th.emplace_back(work);
+    for (std::thread& x : th) x.join();
+    if (!fail.empty()) throw std::runtime_error("gguf: " + fail);
+    converted_ += (int) jobs.size();
+    size_t bytes = 0;
+    for (size_t j = first; j < owned_.size(); ++j) bytes += owned_[j].size();
+    std::fprintf(stderr, "gguf: %d dense/small tensors converted to Q8_0/F32 at load (%.1f GB, %.1f s; the file's routed experts keep their types)\n",
+                 converted_, bytes / 1e9, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+}
+
+// the converted bytes of every tensor but `keep`'s, freed once the cards hold their copies (a dense model's converted matrices
+// are as big as the model); their Tensors keep their shapes and lose their data
+void Gguf::drop_converted(const std::set<std::string>& keep) {
+    size_t freed = 0;
+    for (auto& kv : tensors_) {
+        Tensor& t = kv.second;
+        if (t.shard >= 0 || !t.data || keep.count(kv.first)) continue;
+        for (auto& o : owned_)
+            if (o.data() == t.data) {
+                freed += o.size();
+                std::vector<uint8_t>().swap(o);
+                break;
+            }
+        t.data = nullptr;
+    }
+    if (freed) std::fprintf(stderr, "gguf: %.1f GB of converted tensors freed after the load\n", freed / 1e9);
 }
 
 Gguf::~Gguf() {

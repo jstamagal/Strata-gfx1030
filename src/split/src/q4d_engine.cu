@@ -16,6 +16,7 @@
 #include "engine_parts.hpp"
 #include "env.hpp"
 #include "q4d_qsa.cuh"
+#include "tensor_convert.hpp"
 
 #include <cuda_runtime.h>
 
@@ -486,6 +487,10 @@ void Engine::embed_rows(int p0, int T, const std::function<int(int)>& tok_at_cel
                 const int h = (n - 2) * PLE_HPN + gi;
                 const uint64_t r = mixed % m_.ple_vocab[h] + m_.ple_off[h];
                 const uint8_t* src = pt.data + r * prb;
+                if (pt.type != T_Q8_0 && pt.type != T_IQ4_NL) {   // any other type: the converter's reader (model.cpp checked it)
+                    conv::dequantize(pt.type, src, (size_t) PLE_DIM, &ple[(size_t) t * N + h * PLE_DIM]);
+                    continue;
+                }
                 for (int bb = 0; bb < PLE_DIM / 32; ++bb) {
                     float* dst = &ple[(size_t) t * N + h * PLE_DIM + bb * 32];
                     uint16_t dh;

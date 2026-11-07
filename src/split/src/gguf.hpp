@@ -67,7 +67,8 @@ public:
     const std::map<std::string, Tensor>& tensors() const { return tensors_; }
     int shards() const { return (int) maps_.size(); }
     bool iq_experts() const { return iq_experts_; }   // routed experts in the IQ types or Strata's 2-bit type (the ISTA IQ3_S set)
-    int converted() const { return converted_; }   // tensors re-quantized at load (0 for every file the engine reads as it is)
+    int converted() const { return converted_; }
+    void drop_converted(const std::set<std::string>& keep);   // after the load: converted bytes the host no longer reads   // tensors re-quantized at load (0 for every file the engine reads as it is)
     const std::string& shard_path(int s) const { return maps_[(size_t) s].path; }
     size_t shard_size(int s) const { return maps_[(size_t) s].size; }
     const uint8_t* shard_base(int s) const { return (const uint8_t*) maps_[(size_t) s].base; }
@@ -89,6 +90,7 @@ private:
     bool iq_experts_ = false;
     void load_shard(const std::string& path, bool meta);
     void convert_small_tensors();
+    void split_merged();
 };
 
 // Reads groups of tensors (a layer's, say) into host buffers ahead of the threads that slice them, in the order they

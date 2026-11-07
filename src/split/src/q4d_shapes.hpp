@@ -13,6 +13,7 @@
 //
 // GGUF key (qwen4exp.*)             constant
 //   embedding_length                N
+//   general.architecture            Q4D_ARCH (the keys' prefix; "qwen4exp" unless the build defines another)
 //   block_count                     NL (+ nextn_predict_layers when the file carries a draft layer)
 //   feed_forward_length             FFD            (the dense FFN's width)
 //   hyper_connection.count          HC
@@ -32,6 +33,11 @@ namespace fnx {
 #endif
 #define FNX_Q4D_FLASHNEXT 0
 #define FNX_Q4D_QWEN4_27B 1
+
+// the GGUF's general.architecture (its keys' prefix)
+#ifndef Q4D_ARCH
+#define Q4D_ARCH "qwen4exp"
+#endif
 
 #if FNX_Q4D_SHAPES == FNX_Q4D_FLASHNEXT
 constexpr int N = 2560, HC = 4, D = N * HC, LR = 320;
