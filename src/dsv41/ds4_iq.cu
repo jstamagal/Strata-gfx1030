@@ -519,16 +519,13 @@ __device__ __forceinline__ void deq8(const uint8_t* __restrict__ row, int kb, in
 // The token kernels (gate_up_kernel / down_kernel) are bound by instructions per weight, not by memory, so on CUDA a type may
 // decode through a larger shared-memory table that folds more of the work into one lookup.  The arithmetic is unchanged
 // (the same integer codes into the same dp4a sums, the same F32 scales in the same order), so the results are the same bits.
-#if !defined(STRATA_USE_HIP)
+// (HIP too since lane dsv41-mm: the token kernels take it there by DS4_IQ1M_FAST, the light / set kernels keep decode<T>)
 template <int T> struct Fast { static constexpr int WORDS = 0; };   // 0: this type decodes as decode<T>
 // IQ1_M: the 12-bit (neg, 11-bit grid index) -> its 8 int8 codes (iq1_codes with the sub-block delta's sign), 2 words
 template <> struct Fast<kIQ1_M> { static constexpr int WORDS = 8192; };
 __device__ __align__(16) const uint2 kIq1mCodes[4096] = {
 #include "ds4_iq1m_codes.inc"
 };
-#else
-template <int T> struct Fast { static constexpr int WORDS = 0; };
-#endif
 // F: whether the fast form is wanted (the kernels of many rows a pass are bound by the dot products and their registers, and the
 // larger codebook's shared memory costs them occupancy: they keep decode<T>)
 template <int T, bool F = true> constexpr int kTabWords = F && Fast<T>::WORDS > 0 ? Fast<T>::WORDS : (Ty<T>::TAB > 0 ? Ty<T>::TAB : 1);
@@ -547,12 +544,10 @@ template <int T, bool F = true>
 __device__ __forceinline__ void load_tab_fast(uint32_t* tab) {
     if constexpr (!F || Fast<T>::WORDS == 0) {
         load_tab<T>(tab);
-#if !defined(STRATA_USE_HIP)
     } else if constexpr (T == kIQ1_M) {   // a copy of the generated table (ds4_iq1m_codes.inc): 2048 x 16 bytes
         const uint4* src = (const uint4*) kIq1mCodes;
         uint4* dst = (uint4*) tab;
         for (int j = threadIdx.x; j < 2048; j += blockDim.x) dst[j] = src[j];
-#endif
     }
 }
 template <int T, bool F = true>
@@ -620,12 +615,12 @@ constexpr int kGuRW = 1, kDnRW = 2;   // rows a warp: gate / up (n_embd 5120: 10
 
 // grid (n_ff / (8 RW), groups): RW rows of the gate and of the up a warp, NE of the group's entries a pass (each
 // sub-block decoded once for them) -> h = the clamped swiglu
-template <int T, int NE, int RW = kGuRW>
+template <int T, int NE, int RW = kGuRW, bool F = true>
 __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int groups) {
     constexpr int LPR = 32 / RW;
     constexpr int kBPS = kQK<T> == 32 ? 1 : 8, kStep = LPR / kBPS;   // sub-blocks a block; blocks a lane steps
     static_assert(LPR % kBPS == 0, "a lane keeps one sub-block position");
-    __shared__ __align__(16) uint32_t tab[kTabWords<T>];
+    __shared__ __align__(16) uint32_t tab[kTabWords<T, F>];
     __shared__ int es[NE], xr[NE];
     bool loaded = false;   // (the codebook once a block, when its first live item comes: a block of empty groups leaves at once)
     const int lane32 = threadIdx.x & 31;
@@ -637,7 +632,7 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int gro
     const uint8_t* blob;
     int m0, m1;
     if (!group(a, grp, blob, m0, m1)) continue;   // (uniform)
-    if (!loaded) { load_tab_fast<T>(tab); loaded = true; }
+    if (!loaded) { load_tab_fast<T, F>(tab); loaded = true; }
     for (int mm = m0; mm < m1; mm += NE) {
         const int ne = min(NE, m1 - mm);
         __syncthreads();
@@ -659,8 +654,8 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int gro
             for (int blk = blk0; blk < nblk; blk += kStep) {
                 const int kb = blk * kBPS + ib0;
                 Sub sg, su;
-                decode_fast_b<T>(g + (size_t) blk * Ty<T>::B, ib0, tab, sg);
-                decode_fast_b<T>(u + (size_t) blk * Ty<T>::B, ib0, tab, su);
+                decode_fast_b<T, F>(g + (size_t) blk * Ty<T>::B, ib0, tab, sg);
+                decode_fast_b<T, F>(u + (size_t) blk * Ty<T>::B, ib0, tab, su);
 #pragma unroll
                 for (int i = 0; i < NE; ++i)
                     if (i < ne) {
@@ -683,12 +678,12 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int gro
 }
 
 // grid (n_embd / (8 RW), groups): RW rows of the down a warp for NE entries a pass, against their int8 h -> part
-template <int T, int NE, int RW = kDnRW>
+template <int T, int NE, int RW = kDnRW, bool F = true>
 __global__ void __launch_bounds__(kThreads) down_kernel(const Args a, int groups) {
     constexpr int LPR = 32 / RW;
     constexpr int kBPS = kQK<T> == 32 ? 1 : 8, kStep = LPR / kBPS;   // sub-blocks a block; blocks a lane steps
     static_assert(LPR % kBPS == 0, "a lane keeps one sub-block position");
-    __shared__ __align__(16) uint32_t tab[kTabWords<T>];
+    __shared__ __align__(16) uint32_t tab[kTabWords<T, F>];
     __shared__ int es[NE];
     bool loaded = false;
     const int lane32 = threadIdx.x & 31;
@@ -699,7 +694,7 @@ __global__ void __launch_bounds__(kThreads) down_kernel(const Args a, int groups
     const uint8_t* blob;
     int m0, m1;
     if (!group(a, grp, blob, m0, m1)) continue;
-    if (!loaded) { load_tab_fast<T>(tab); loaded = true; }
+    if (!loaded) { load_tab_fast<T, F>(tab); loaded = true; }
     for (int mm = m0; mm < m1; mm += NE) {
         const int ne = min(NE, m1 - mm);
         __syncthreads();
@@ -715,7 +710,7 @@ __global__ void __launch_bounds__(kThreads) down_kernel(const Args a, int groups
             for (int blk = blk0; blk < nblk; blk += kStep) {
                 const int kb = blk * kBPS + ib0;
                 Sub sd;
-                decode_fast_b<T>(d + (size_t) blk * Ty<T>::B, ib0, tab, sd);
+                decode_fast_b<T, F>(d + (size_t) blk * Ty<T>::B, ib0, tab, sd);
 #pragma unroll
                 for (int i = 0; i < NE; ++i)
                     if (i < ne) {
@@ -1404,21 +1399,46 @@ int resident_ctas() {   // (a static a kernel: the occupancy differs by the code
 // they share all the blocks, and a block loads its codebook once.  HIP: a block an item (the full grid).
 template <int T>
 inline int items_grid(int items, int resident) { return std::max(1, std::min(items, resident)); }
+// HIP: the token kernels' IQ1_M decode through the 32 KB code table (Fast<kIQ1_M>; the same bits): DS4_IQ1M_FAST=1 on, 0 off,
+// iq::iq1m_fast_force's test hook
+std::atomic<int> g_iq1m_force{-1};
+bool iq1m_fast() {
+    if (const int f = g_iq1m_force.load(std::memory_order_relaxed); f >= 0) return f == 1;
+    static const bool on = [] {
+        const char* v = std::getenv("DS4_IQ1M_FAST");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
 template <int T, int NE>
 void launch_gu(const Args& a, int groups, cudaStream_t s) {
     const int tiles = a.n_ff / (kWarps * kGuRW);
     if constexpr (kPersist<T>)
         strata_ds4_launch(gate_up_kernel<T, NE>, items_grid<T>(groups * tiles, resident_ctas<gate_up_kernel<T, NE, kGuRW>>()), kThreads, 0, s, a, groups);
+#if defined(STRATA_USE_HIP)
+    else if (Fast<T>::WORDS > 0 && iq1m_fast())
+        strata_ds4_launch((gate_up_kernel<T, NE, kGuRW, true>), dim3((unsigned) tiles, (unsigned) groups), kThreads, 0, s, a, groups);
+    else
+        strata_ds4_launch((gate_up_kernel<T, NE, kGuRW, false>), dim3((unsigned) tiles, (unsigned) groups), kThreads, 0, s, a, groups);
+#else
     else
         strata_ds4_launch(gate_up_kernel<T, NE>, dim3((unsigned) tiles, (unsigned) groups), kThreads, 0, s, a, groups);
+#endif
 }
 template <int T, int NE>
 void launch_dn(const Args& a, int groups, cudaStream_t s) {
     const int tiles = a.n_embd / (kWarps * kDnRW);
     if constexpr (kPersist<T>)
         strata_ds4_launch(down_kernel<T, NE>, items_grid<T>(groups * tiles, resident_ctas<down_kernel<T, NE, kDnRW>>()), kThreads, 0, s, a, groups);
+#if defined(STRATA_USE_HIP)
+    else if (Fast<T>::WORDS > 0 && iq1m_fast())
+        strata_ds4_launch((down_kernel<T, NE, kDnRW, true>), dim3((unsigned) tiles, (unsigned) groups), kThreads, 0, s, a, groups);
+    else
+        strata_ds4_launch((down_kernel<T, NE, kDnRW, false>), dim3((unsigned) tiles, (unsigned) groups), kThreads, 0, s, a, groups);
+#else
     else
         strata_ds4_launch(down_kernel<T, NE>, dim3((unsigned) tiles, (unsigned) groups), kThreads, 0, s, a, groups);
+#endif
 }
 template <int T>
 void gu_ne(const Args& a, int groups, int ne, cudaStream_t s) {
@@ -2092,6 +2112,7 @@ void swiglu_f16(const float* gu, int ld, int n, int ff, float limit, uint16_t* h
 
 void mv_mode(int mode) { g_mv_mode.store(mode, std::memory_order_relaxed); }
 void q8_tiles_force(int mode) { g_q8_force.store(mode, std::memory_order_relaxed); }
+void iq1m_fast_force(int mode) { g_iq1m_force.store(mode, std::memory_order_relaxed); }
 void mv_sched(int r, int w) {
     g_sched_r.store(r, std::memory_order_relaxed);
     g_sched_w.store(w, std::memory_order_relaxed);

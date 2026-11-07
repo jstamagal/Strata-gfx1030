@@ -264,8 +264,13 @@ void bench_experts(const Pack& p, int layer, const std::vector<int>& Ts, cudaStr
             const int ne_max = share ? T : 1;
             const double wbytes = (double) ng * (2 * gb + db);
             iq::mv_mode(-1);
+            iq::iq1m_fast_force(0);
             const float mg = timed([&] { iq::gate_up(a, ng, ne_max, s); }, s);
             const float md = timed([&] { iq::down(a, ng, ne_max, s); }, s);
+            iq::iq1m_fast_force(1);   // (the IQ1_M code table: the IQ1_M roles only)
+            const float fg = timed([&] { iq::gate_up(a, ng, ne_max, s); }, s);
+            const float fd = timed([&] { iq::down(a, ng, ne_max, s); }, s);
+            iq::iq1m_fast_force(-1);
             if (do_check) {
                 auto outs = [&](std::vector<float>& h, std::vector<float>& pt) {
                     CU(cudaMemsetAsync(dh, 0, (size_t) maxT * 8 * F * 4, s));
@@ -278,19 +283,20 @@ void bench_experts(const Pack& p, int layer, const std::vector<int>& Ts, cudaStr
                     CU(cudaMemcpy(pt.data(), dpart, pt.size() * 4, cudaMemcpyDeviceToHost));
                 };
                 std::vector<float> h1, p1, h0, p0;
+                iq::iq1m_fast_force(1);
                 outs(h1, p1);
-                iq::mv_mode(0);
+                iq::iq1m_fast_force(0);
                 outs(h0, p0);
-                iq::mv_mode(-1);
+                iq::iq1m_fast_force(-1);
                 if (std::memcmp(h1.data(), h0.data(), h1.size() * 4) || std::memcmp(p1.data(), p0.data(), p1.size() * 4)) {
                     ++fails;
                     std::printf("CHECK FAIL experts layer %d T=%d share %d\n", layer, T, share);
                 }
             }
-            std::printf("| L%d %s/%s/%s %s | %d | %d | %.1f | %.1f | %.1f | %.0f | %.0f%% |\n", layer, tg.type.c_str(),
+            std::printf("| L%d %s/%s/%s %s | %d | %d | %.1f | %.1f | %.1f | %.0f | %.0f%% | %.1f | %.1f | %.0f |\n", layer, tg.type.c_str(),
                         p.t.at(pre + "0.w3.weight").type.c_str(), td.type.c_str(), share ? "shared 6" : "distinct", T, ng,
                         wbytes / 1e6, mg * 1e3, md * 1e3, wbytes / ((mg + md) * 1e-3) / 1e9,
-                        100.0 * wbytes / ((mg + md) * 1e-3) / 1e9 / bw_peak);
+                        100.0 * wbytes / ((mg + md) * 1e-3) / 1e9 / bw_peak, fg * 1e3, fd * 1e3, wbytes / ((fg + fd) * 1e-3) / 1e9);
             std::fflush(stdout);
             cudaFree(dgp), cudaFree(dgs), cudaFree(dge), cudaFree(dng);
         }
@@ -428,7 +434,7 @@ int main(int argc, char** argv) {
         bench_dense(p, "head", "head.weight", Ts, s);
     }
     if (only.empty() || only == "experts") {
-        std::printf("| experts (gate/up/down) | T | groups | MB | gate/up us | down us | GB/s | of peak |\n|---|---:|---:|---:|---:|---:|---:|---:|\n");
+        std::printf("| experts (gate/up/down) | T | groups | MB | gate/up us | down us | GB/s | of peak | IQ1_M table: gate/up us | down us | GB/s |\n|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
         bench_experts(p, 0, Ts, s);    // IQ1_M
         bench_experts(p, 39, Ts, s);   // IQ2_XS
         bench_experts(p, 25, Ts, s);   // IQ2_XXS

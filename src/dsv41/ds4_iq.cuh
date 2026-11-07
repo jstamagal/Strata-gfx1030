@@ -145,6 +145,8 @@ void mv_mode(int mode);
 void mv_sched(int r, int w);
 /// Test hook: the prompt sets' gfx103x int8 tiles forced off (0) / on (1), -1 the default rule.
 void q8_tiles_force(int mode);
+/// Test hook: the HIP token kernels' IQ1_M code table off (0) / on (1), -1 DS4_IQ1M_FAST.
+void iq1m_fast_force(int mode);
 
 /// n rows of k values of a matrix of the type (ld bytes a row) as BF16 (bf16) or F16 bits, dst[n][k]: the chunked prompt path's
 /// dense GEMM operand.  false: a type not covered.
