@@ -1118,13 +1118,31 @@ __device__ __forceinline__ void decode_v(const uint8_t* __restrict__ row, int kb
 template <int T, int NC, int R, int W, bool VEC>
 __global__ void __launch_bounds__(W * 32) mv2_kernel(const Jobs J) {
     __shared__ uint32_t tab[Ty<T>::TAB > 0 ? Ty<T>::TAB : 1];
+    // the K-quants (MIN): each column's sums of its sub-blocks' two halves of activations, [c nsb + kb] - they do not
+    // depend on the row, so the block adds them once (the same exact integer sums sub_dot<T> adds per row)
+    extern __shared__ int2 xsum[];
     load_tab<T>(tab);
-    __syncthreads();
     const MvJob& b = J.j[blockIdx.y];
+    const int nsb = b.k / 32, ncol = b.ncol;
+    if constexpr (Ty<T>::MIN) {
+        for (int i = (int) threadIdx.x; i < ncol * nsb; i += W * 32) {
+            const int4* xp = (const int4*) (b.xq + (size_t) i * 32);   // column i / nsb, sub-block i % nsb (k = 32 nsb)
+            const int4 xa = xp[0], xb = xp[1];
+            int l = __dp4a(0x01010101, xa.x, 0);
+            l = __dp4a(0x01010101, xa.y, l);
+            l = __dp4a(0x01010101, xa.z, l);
+            l = __dp4a(0x01010101, xa.w, l);
+            int h = __dp4a(0x01010101, xb.x, 0);
+            h = __dp4a(0x01010101, xb.y, h);
+            h = __dp4a(0x01010101, xb.z, h);
+            h = __dp4a(0x01010101, xb.w, h);
+            xsum[i] = make_int2(l, h);
+        }
+    }
+    __syncthreads();
     const int row0 = ((int) blockIdx.x * W + (int) (threadIdx.x >> 5)) * R, lane = threadIdx.x & 31;
     if (row0 >= b.n) return;
     const uint8_t* w = b.w + (size_t) row0 * b.ld;
-    const int nsb = b.k / 32, ncol = b.ncol;
     float acc[R][NC];
 #pragma unroll
     for (int r = 0; r < R; ++r)
@@ -1145,14 +1163,9 @@ __global__ void __launch_bounds__(W * 32) mv2_kernel(const Jobs J) {
                 const float dx = b.xd[(size_t) c * nsb + kb];
                 int sl = 0, shi = 0;
                 if constexpr (Ty<T>::MIN) {
-                    int l = __dp4a(0x01010101, xa.x, 0);
-                    l = __dp4a(0x01010101, xa.y, l);
-                    l = __dp4a(0x01010101, xa.z, l);
-                    sl = __dp4a(0x01010101, xa.w, l);
-                    int h = __dp4a(0x01010101, xb.x, 0);
-                    h = __dp4a(0x01010101, xb.y, h);
-                    h = __dp4a(0x01010101, xb.z, h);
-                    shi = __dp4a(0x01010101, xb.w, h);
+                    const int2 ss = xsum[c * nsb + kb];
+                    sl = ss.x;
+                    shi = ss.y;
                 }
 #pragma unroll
                 for (int r = 0; r < R; ++r)
@@ -1607,21 +1620,21 @@ bool light_set(const SetArgs& a, bool gu, cudaStream_t s) {
 // mv2's schedule: rows a wave and waves a block by the call's widest job (columns) and rows; iq::mv_sched's test hook overrides
 std::atomic<int> g_sched_r{0}, g_sched_w{0};
 template <int T, int NC, int R, int W>
-void mv2_go(const Jobs& J, int nj, int max_n, bool vec, cudaStream_t s) {
+void mv2_go(const Jobs& J, int nj, int max_n, bool vec, size_t shm, cudaStream_t s) {
     const dim3 grid((unsigned) ((max_n + W * R - 1) / (W * R)), (unsigned) nj);
-    if (vec) strata_ds4_launch((mv2_kernel<T, NC, R, W, true>), grid, W * 32, 0, s, J);
-    else strata_ds4_launch((mv2_kernel<T, NC, R, W, false>), grid, W * 32, 0, s, J);
+    if (vec) strata_ds4_launch((mv2_kernel<T, NC, R, W, true>), grid, W * 32, shm, s, J);
+    else strata_ds4_launch((mv2_kernel<T, NC, R, W, false>), grid, W * 32, shm, s, J);
 }
 template <int T, int NC>
-void mv2_nc(const Jobs& J, int nj, int max_n, int r, int w, bool vec, cudaStream_t s) {
+void mv2_nc(const Jobs& J, int nj, int max_n, int r, int w, bool vec, size_t shm, cudaStream_t s) {
     if (w <= 4) {
-        if (r >= 4) mv2_go<T, NC, 4, 4>(J, nj, max_n, vec, s);
-        else if (r == 2) mv2_go<T, NC, 2, 4>(J, nj, max_n, vec, s);
-        else mv2_go<T, NC, 1, 4>(J, nj, max_n, vec, s);
+        if (r >= 4) mv2_go<T, NC, 4, 4>(J, nj, max_n, vec, shm, s);
+        else if (r == 2) mv2_go<T, NC, 2, 4>(J, nj, max_n, vec, shm, s);
+        else mv2_go<T, NC, 1, 4>(J, nj, max_n, vec, shm, s);
     } else {
-        if (r >= 4) mv2_go<T, NC, 4, 8>(J, nj, max_n, vec, s);
-        else if (r == 2) mv2_go<T, NC, 2, 8>(J, nj, max_n, vec, s);
-        else mv2_go<T, NC, 1, 8>(J, nj, max_n, vec, s);
+        if (r >= 4) mv2_go<T, NC, 4, 8>(J, nj, max_n, vec, shm, s);
+        else if (r == 2) mv2_go<T, NC, 2, 8>(J, nj, max_n, vec, shm, s);
+        else mv2_go<T, NC, 1, 8>(J, nj, max_n, vec, shm, s);
     }
 }
 // rows a wave for a call of max_c columns over max_n rows (V620, ds4_mm_bench: REPORT.md of lane dsv41-mm)
@@ -1637,18 +1650,23 @@ template <int T>
 bool mv2(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s) {
     if (max_c > 8 || !mv_new()) return false;
     bool vec = true;
-    for (int i = 0; i < nj; ++i) vec = vec && ((uintptr_t) J.j[i].w & 15u) == 0 && J.j[i].ld % 16 == 0;
+    size_t shm = 0;   // the column sums (MIN types): the widest job's columns x sub-blocks
+    for (int i = 0; i < nj; ++i) {
+        vec = vec && ((uintptr_t) J.j[i].w & 15u) == 0 && J.j[i].ld % 16 == 0;
+        if (Ty<T>::MIN) shm = std::max(shm, (size_t) J.j[i].ncol * (size_t) (J.j[i].k / 32) * sizeof(int2));
+    }
+    if (shm > 32768) return false;
     int r, w;
     mv2_pick(max_c, max_n, r, w);
     switch (max_c) {
-        case 1: mv2_nc<T, 1>(J, nj, max_n, r, w, vec, s); break;
-        case 2: mv2_nc<T, 2>(J, nj, max_n, r, w, vec, s); break;
-        case 3: mv2_nc<T, 3>(J, nj, max_n, r, w, vec, s); break;
-        case 4: mv2_nc<T, 4>(J, nj, max_n, r, w, vec, s); break;
-        case 5: mv2_nc<T, 5>(J, nj, max_n, r, w, vec, s); break;
-        case 6: mv2_nc<T, 6>(J, nj, max_n, r, w, vec, s); break;
-        case 7: mv2_nc<T, 7>(J, nj, max_n, r, w, vec, s); break;
-        default: mv2_nc<T, 8>(J, nj, max_n, r, w, vec, s); break;
+        case 1: mv2_nc<T, 1>(J, nj, max_n, r, w, vec, shm, s); break;
+        case 2: mv2_nc<T, 2>(J, nj, max_n, r, w, vec, shm, s); break;
+        case 3: mv2_nc<T, 3>(J, nj, max_n, r, w, vec, shm, s); break;
+        case 4: mv2_nc<T, 4>(J, nj, max_n, r, w, vec, shm, s); break;
+        case 5: mv2_nc<T, 5>(J, nj, max_n, r, w, vec, shm, s); break;
+        case 6: mv2_nc<T, 6>(J, nj, max_n, r, w, vec, shm, s); break;
+        case 7: mv2_nc<T, 7>(J, nj, max_n, r, w, vec, shm, s); break;
+        default: mv2_nc<T, 8>(J, nj, max_n, r, w, vec, shm, s); break;
     }
     return true;
 }
