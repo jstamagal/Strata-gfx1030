@@ -184,6 +184,10 @@ void Gguf::convert_small_tensors() {
     // dense 27B's matrices are tens of GB of K-quant blocks to re-read as Q8_0
     struct Job { Tensor* t; uint32_t want; };
     std::vector<Job> jobs;
+#if FNX_Q4D
+    const char* q8e = std::getenv("FNX_Q4D_Q8");
+    const bool q4d_q8 = q8e && std::strcmp(q8e, "0") != 0;
+#endif
     for (auto& kv : tensors_) {
         Tensor& t = kv.second;
         if (t.type == T_Q2_0) { jobs.push_back({&t, T_Q2_0}); continue; }   // the routed down experts of some layers: as Q4_0 blocks
@@ -191,6 +195,13 @@ void Gguf::convert_small_tensors() {
         if (want == 0xFFFFFFFFu || want == t.type) continue;
         // the indexer's projections: the loader reads F32, BF16 and Q8_0 as they are
         if (t.name.find(".indexer.") != std::string::npos && (t.type == T_BF16 || t.type == T_Q8_0)) continue;
+#if FNX_Q4D
+        // the matrices q4d's matvec reads (not the hc mixes' q8split, not the host's token rows) stay in the types mmvq reads
+        // (FNX_Q4D_Q8=1: every one as Q8_0, the split kernel's)
+        if (want == T_Q8_0 && !q4d_q8 && (t.type == T_Q4_K || t.type == T_Q5_K || t.type == T_Q6_K || t.type == T_Q5_1) &&
+            t.name.find(".hc_") == std::string::npos && t.name.rfind("output_hc_", 0) != 0 && t.name != "token_embd.weight")
+            continue;
+#endif
         jobs.push_back({&t, want});
     }
     const size_t first = owned_.size();

@@ -68,7 +68,11 @@ void sum_cards(CardBuf& b, float* x, int T, const int* ctl, int call) {
 // matrices, and stayed there as one persistent launch with a grid barrier between matrices (13.8 ms), with each block
 // prefetching its next rows into L2 before the barrier (15.1), with an L2 prefetch on a second stream (14.8 to 15.7)
 // and with capped persistent grids (13.2 to 16.8)
-void mv(CardBuf& b, const DW& w, const void* y, float* out, int T) { q8s_gemv(w.s, w.n_out, w.n_in, y, out, w.n_out, T, b.st); }
+// A matrix in a K-quant type or Q5_1 (a file's own, kept: gguf.cpp leaves them unconverted) goes through mmvq instead, one job of T rows.
+void mv(CardBuf& b, const DW& w, const void* y, float* out, int T) {
+    if (w.s.q) q8s_gemv(w.s, w.n_out, w.n_in, y, out, w.n_out, T, b.st);
+    else mmvq(w, 0, b.dense[T], nullptr, 1, y, out, w.n_out, b.st);
+}
 
 // the rows of a window: one sequence's at *ctl + t on the current lane's pages (lr empty), or a batched window's
 struct Rows {
@@ -205,6 +209,14 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->qkv = dalloc<float>((size_t) MAXT * S27_QKV);
         b->att = dalloc<float>((size_t) MAXT * S27_NQ * HD);
         b->apart = dalloc<float>((size_t) MAXT * S27_NQ * S27_ASPLIT * (HD + 2));
+        for (int t = 1; t <= MAXT; ++t) {
+            Job j{};
+            j.w = 0;
+            j.n = t;
+            for (int r = 0; r < t; ++r) j.y[r] = r, j.out[r] = r;
+            b->dense[t] = dalloc<Job>(1);
+            ck(cudaMemcpy(b->dense[t], &j, sizeof j, cudaMemcpyHostToDevice), "dense job");
+        }
         b->qsa_y = dalloc<float>((size_t) MAXT * Q4Q_ROWS);
         b->qsa_q = dalloc<float>((size_t) MAXT * QSA_HEADS * Q4Q_DIM);
         b->qsa_scores = dalloc<float>((size_t) MAXT * (max_ctx / Q4Q_POOL + 1));
@@ -585,7 +597,15 @@ void Engine::enqueue_layers(int T, bool lanes, const GdnFn& gdn, bool dumps) {
                 const int nv = w.nv();
                 hc_read(b.R, pend ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed, b.inj_a, b.hcs,
                         b.err, T, b.st, b.xq);
-                q8s_gemv_f32(L.qkvz.s, L.qkvz.n_out, L.qkvz.n_in, b.xq, b.qkvz, L.ab, b.mixed, b.ab, 2 * nv, T, b.st);
+                // ab beside qkvz in one launch where kernels.cu compiled it (the 27B's shapes: any Q8_0 qkvz of 4096 rows or more;
+                // Flash-Next's: 4096..8191), else one after the other
+#if FNX_Q4D_SHAPES == FNX_Q4D_QWEN4_27B
+                const bool fused = L.qkvz.s.q && 2 * nv <= 160 && L.qkvz.n_out >= 4096;
+#else
+                const bool fused = L.qkvz.s.q && 2 * nv <= 160 && L.qkvz.n_out >= 4096 && L.qkvz.n_out < 8192;
+#endif
+                if (fused) q8s_gemv_f32(L.qkvz.s, L.qkvz.n_out, L.qkvz.n_in, b.xq, b.qkvz, L.ab, b.mixed, b.ab, 2 * nv, T, b.st);
+                else mv(b, L.qkvz, b.xq, b.qkvz, T), gemv_f32(L.ab, b.mixed, b.ab, 2 * nv, N, T, b.st);
                 gdn(b, w, L, l);
                 mv(b, L.ssm_out, b.xq, b.bo_a, T);
                 sum_cards(b, b.bo_a, T, b.ctl, call);

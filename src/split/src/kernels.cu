@@ -2347,7 +2347,7 @@ void q8s_run(const Q8Segs& g, int rows, int cols, const void* y, int T, void* st
         if (rows < 8192) throw std::runtime_error("q8s_gemv_segs: compiled for 8192 rows or more (q, k and v)");
         q8s_launch<4, SEG>(g, rows, cols, yq, T, s);
     } else {
-#if FNX_27B
+#if FNX_27B || (FNX_Q4D && FNX_Q4D_SHAPES == 1)   // the 27B's shapes (q4d's qwen4_27b set too)
         // up to 4 rows by the window (the 27B's windows, bin/s27_run S27_BENCH=1: 1 row 19.4 -> 18.3 ms, 4 rows
         // 24.5 -> 22.3), past that by the matrix (5 to 16 rows: choosing by the window was no faster)
         if (T <= 2) q8s_launch<2, SEG>(g, rows, cols, yq, T, s);
@@ -2432,7 +2432,7 @@ void q8s_gemv_f32(const Q8S& w, int rows, int cols, const void* y, float* out, c
     cudaStream_t s = (cudaStream_t) st;
     // compiled for its one use, qkvz, as q8s_gemv alone would run them: 4096 to 8191 rows two a warp; the 27B's 8192
     // and more (on two cards) four
-#if FNX_27B
+#if FNX_27B || (FNX_Q4D && FNX_Q4D_SHAPES == 1)
     if (rows < 4096) throw std::runtime_error("q8s_gemv_f32: compiled for 4096 rows or more (qkvz)");
     if (rows >= 8192) q8s_ab_launch<4>(g, rows, cols, yq, W, x, yf, rf, T, s);
     else q8s_ab_launch<2>(g, rows, cols, yq, W, x, yf, rf, T, s);

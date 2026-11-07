@@ -69,6 +69,7 @@ struct CardBuf {
     float *qkvz = nullptr, *ab = nullptr, *gdn_scratch = nullptr;
     float* qkv = nullptr;   // [T][S27_QKV]: the card's q | gate heads, K heads, V heads
     float *att = nullptr, *apart = nullptr;
+    Job* dense[MAXT + 1] = {};        // mmvq's job for a window of T rows (row t of y into row t of out): the non-Q8_0 matrices
     // the indexer (q4d_qsa.cuh): its projection's rows, the normed rotated queries, the block scores ([T][max_ctx / 4 + 1]),
     // each row's selected positions ([T][Q4Q_MAXSEL]) and their count (-1: every position)
     float *qsa_y = nullptr, *qsa_q = nullptr, *qsa_scores = nullptr;

@@ -575,7 +575,40 @@ struct Up {
     }
     // every row, keeping input blocks `blocks` (block indices along ne0) of each: a column slice
     DW cols(const Tensor& t, const std::vector<int>& blocks) {
-        const TypeInfo ti = block32(t);
+        const TypeInfo t0 = type_info(t.type);
+        if (t0.block != 32) {   // 256-value blocks (the K-quants): whole blocks when the 32-value runs line up, else this slice as Q8_0
+            const int per = t0.block / 32;
+            bool whole = blocks.size() % (size_t) per == 0;
+            for (size_t i = 0; whole && i < blocks.size(); i += (size_t) per)
+                for (int k = 0; k < per; ++k) whole = whole && blocks[i + (size_t) k] == blocks[i] + k && blocks[i] % per == 0;
+            if (whole) {
+                std::vector<int> big;
+                for (size_t i = 0; i < blocks.size(); i += (size_t) per) big.push_back(blocks[i] / per);
+                return cols_blocks(t, big, t0);
+            }
+            DW w;
+            w.type = T_Q8_0;
+            w.n_in = (int) blocks.size() * 32;
+            w.n_out = (int) t.ne[1];
+            w.row_bytes = blocks.size() * 34;
+            const size_t src_row = t.row_bytes();
+            std::vector<float> f((size_t) t.ne[0]);
+            std::vector<uint8_t> h((size_t) w.n_out * w.row_bytes);
+            for (int r = 0; r < w.n_out; ++r) {
+                conv::dequantize(t.type, t.data + (size_t) r * src_row, (size_t) t.ne[0], f.data());
+                for (size_t b = 0; b < blocks.size(); ++b) {
+                    if (blocks[b] < 0 || (size_t) (blocks[b] + 1) * 32 > (size_t) t.ne[0])
+                        throw std::runtime_error(t.name + ": block " + std::to_string(blocks[b]) + " asked for");
+                    conv::quantize_q8_0(&f[(size_t) blocks[b] * 32], 32, &h[(size_t) r * w.row_bytes + b * 34]);
+                }
+            }
+            w.p = put<uint8_t>(h.data(), h.size());
+            return w;
+        }
+        return cols_blocks(t, blocks, t0);
+    }
+    // the columns of t in its own blocks `blocks`
+    DW cols_blocks(const Tensor& t, const std::vector<int>& blocks, const TypeInfo& ti) {
         DW w;
         w.type = t.type;
         w.n_in = (int) blocks.size() * ti.block;
@@ -772,8 +805,10 @@ void load_layers_q4d(Stager& st, CardW& c, Up& up, const std::vector<int>& conv_
                      const std::vector<int>& woblocks) {
     auto L = [&](int l, const std::string& s) -> const Tensor& { return st.t(l, "blk." + std::to_string(l) + "." + s); };
     const std::vector<int>& vheads = c.vheads;
+    // what q4d's matvec reads (q4d_engine.cu mv): Q8_0 in the split layout, or a type mmvq reads
     auto q8 = [](const DW& d, const std::string& what) {
-        if (!d.s.q) throw std::runtime_error("q4d: " + what + " is not Q8_0 (the dense engine's matvecs read Q8_0 only)");
+        if (!d.s.q && d.type != T_Q4_K && d.type != T_Q5_K && d.type != T_Q6_K && d.type != T_Q5_1)
+            throw std::runtime_error("q4d: " + what + " is type " + std::to_string(d.type) + ": the matvecs read Q8_0, Q4_K, Q5_K, Q6_K and Q5_1");
     };
     auto shape = [](const DW& d, int out, int in, const std::string& what) {
         if (d.n_out != out || d.n_in != in)
