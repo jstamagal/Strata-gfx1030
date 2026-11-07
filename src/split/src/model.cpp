@@ -108,11 +108,11 @@ void check_cards() {
         // compute capability. Any other card would find no kernels
         {
             bool built = false;
-            for (const char* a : {"gfx1201", "gfx1200", "gfx1100", "gfx1101", "gfx1102", "gfx1103"})
+            for (const char* a : {"gfx1201", "gfx1200", "gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1030"})
                 if (std::strncmp(prop.gcnArchName, a, 7) == 0) built = true;
             if (!built)
                 throw std::runtime_error("card " + std::to_string(dev) + " (" + prop.name + ") is " + prop.gcnArchName +
-                                         " and this build has kernels for gfx1201, gfx1200 and gfx1100..gfx1103 only");
+                                         " and this build has kernels for gfx1201, gfx1200, gfx1100..gfx1103 and gfx1030 only");
         }
         (void) FNX_ARCH;
 #else

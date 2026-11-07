@@ -257,6 +257,8 @@ __device__ __forceinline__ mm_f8 mma_wmma12(const mm_h8& a, const mm_h8& b, cons
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
 #elif defined(__GFX12__) || defined(__gfx1200__) || defined(__gfx1201__)
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+#elif FNX_MMA_SW
+    return nvcuda::wmma::fnx_mma_sw(a, b, c);   // gfx103x: gfx12's layout, dot2 products (hip/mma.h)
 #else
     (void) a; (void) b;
     __builtin_trap();   // not a gfx12 device pass: the launcher never selects it
