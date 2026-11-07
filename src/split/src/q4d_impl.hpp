@@ -139,6 +139,7 @@ struct CardBuf {
     float *mtp_emb = nullptr, *mtp_src = nullptr, *mtp_cat = nullptr, *mtp_R = nullptr, *mtp_out = nullptr,
           *mtp_logits = nullptr, *mtp_bv = nullptr;
     int *mtp_bi = nullptr, *mtp_ctl = nullptr;
+    void* mtp_xq = nullptr;           // the draft layer's [enorm(e) | hnorm(h_s)] rows as q8_1 (HC MAXT rows of 2N, stream-major), with a twin
     int* mtp_pen = nullptr;           // the last row's penalties (penalize_row's pen, this card's draft-vocabulary indexes)
     float* mtp_pen_par = nullptr;
     float* mtp_tk_v = nullptr;
@@ -170,7 +171,9 @@ inline int hist_jobs(CopyJob* jobs, const CardBuf& b, const LaneDev* L, size_t a
     jobs[0] = {L ? L->ple_hist : b.ple_hist, b.ple_hsnap + at * 9 * D, (size_t) 9 * D * 4};
     return 1;
 }
-inline const float* draft_src(const CardBuf& b, bool from_main) { return from_main ? b.hfin : b.mtp_out; }
+// the draft layer reads the HC-wide residual before the final mixer (llama.cpp t_h_nextn): the window's R once its head read folded
+// the last FFN sum in, or its own last pass's
+inline const float* draft_src(const CardBuf& b, bool from_main) { return from_main ? b.R : b.mtp_R; }
 constexpr bool MTP_HEAD_EVERY_ROW = false;   // mtp_enqueue: the last row through the head
 inline unsigned* err_word(CardBuf& b) { return b.err; }
 inline const char* window_error(unsigned err, bool draft) {

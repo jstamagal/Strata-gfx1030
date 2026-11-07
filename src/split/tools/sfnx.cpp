@@ -1126,7 +1126,7 @@ int main(int argc, char** argv) {
         if (a.draft == "dflash2") {
             df2.emplace();
             load_dflash2(*df2, *m, a);   // before the Engine: it sizes its K/V pool from what is left on the cards
-        } else if (a.mtp_dir != "none") {   // --mtp none: no draft layer (the q4d build has none yet; FNX_SPECULATE=0 then)
+        } else if (a.mtp_dir != "none") {   // --mtp none: no draft layer (FNX_SPECULATE=0 then); q4d and the 27B: --mtp nextn, the GGUF's own
             mtp.emplace(*m, a.mtp_dir, a.draft_vocab);
         }
         e.emplace(*m, a.max_ctx, a.batch);

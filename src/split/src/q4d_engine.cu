@@ -2,8 +2,8 @@
 // upstream sFNX) with Flash-Next's layer design: the residual as HC streams read and written by the hyper-connection mixes (hc.cuh)
 // around each half, the PLE block at PLE_LAYER, the recurrent core's sigmoid gate, the final mixer before the head. The attention
 // is split by heads (s27_attn.cuh) over the positions the indexer selects (q4d_qsa.cuh: every card the same selection, each over
-// its own KV heads; every position while a row sees QSA_TOP_K or fewer). No draft layer yet; the prompt runs through decode
-// windows of MAXT rows (q4d_prefill.cu).
+// its own KV heads; every position while a row sees QSA_TOP_K or fewer). The draft layer is the GGUF's blk.NL when it has one
+// (--mtp nextn: mtp_enqueue, llama.cpp graph_mtp's); the prompt runs through decode windows of MAXT rows (q4d_prefill.cu).
 // What follows is the 27B's header comment:
 // The Engine (engine.hpp) for Qwen3.8-27B (make FNX_MODEL=27b): dense, split across the cards as Flash-Next is. Every
 // layer on every card: the recurrent heads, the FFN by FF width (ffd_lo), the attention by heads (s27_attn.cuh: each
@@ -683,7 +683,118 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
         false);
 }
 
-void Engine::mtp_attach(const Mtp&) { throw std::runtime_error("q4d: no draft layer yet (start with --mtp none)"); }
-void Engine::mtp_enqueue(int) { throw std::runtime_error("q4d: no draft layer yet"); }
+void Engine::mtp_attach(const Mtp& mtp) {
+    if (mtp.cards.size() != (size_t) NCARD) throw std::runtime_error("mtp_attach: the draft layer is not on every card");
+    if (!m_.cards[0].has_mtp) throw std::runtime_error("q4d: this GGUF has no draft layer (start with --mtp none)");
+    mtp_ = &mtp;
+    for (int c = 0; c < NCARD; ++c) {
+        CardBuf& b = *cb_[c];
+        const MtpCard& mc = mtp.cards[c];
+        ck(cudaSetDevice(b.dev), "set");
+        b.mtp_emb = dalloc<float>((size_t) MAXT * N);
+        b.mtp_src = dalloc<float>((size_t) MAXT * D);
+        b.mtp_cat = dalloc<float>((size_t) HC * MAXT * 2 * N);
+        const size_t xb = (size_t) HC * MAXT * q8_1_bytes(2 * N);
+        b.mtp_xq = dalloc<uint8_t>(xb);
+        q8_twin(b.mtp_xq, xb, dalloc<int8_t>((size_t) HC * MAXT * 2 * N), dalloc<float>((size_t) HC * MAXT * 2 * N / 32));
+        own([q = (const void*) b.mtp_xq] { q8_untwin(q); });
+        b.mtp_R = dalloc<float>((size_t) MAXT * D);
+        b.mtp_out = dalloc<float>((size_t) MAXT * N);
+        b.mtp_logits = dalloc<float>((size_t) std::max(1, mc.dv1 - mc.dv0));
+        b.mtp_bv = dalloc<float>(1);
+        b.mtp_bi = dalloc<int>(1);
+        b.mtp_ctl = dalloc<int>(2);
+        b.mtp_pen = dalloc<int>(1 + 2 * PEN_CAP);
+        b.mtp_pen_par = dalloc<float>(3);
+        b.mtp_tk_v = dalloc<float>(TOPK_N);
+        b.mtp_tk_i = dalloc<int>(TOPK_N);
+        b.mtp_tk_err = dalloc<unsigned>(1);
+        b.mtp_zero = dalloc<int>(1);
+    }
+    if (!h_.mtp_emb) {
+        h_.mtp_emb = halloc<float>((size_t) MAXT * N);
+        h_.mtp_ctl = halloc<int>(2);
+        h_.mtp_pen = halloc<int>((size_t) NCARD * (1 + 2 * PEN_CAP));
+        h_.mtp_pen_par = halloc<float>(3);
+        h_.mtp_tk_v = halloc<float>((size_t) NCARD * TOPK_N);
+        h_.mtp_tk_i = halloc<int>((size_t) NCARD * TOPK_N);
+        h_.mtp_tk_err = halloc<unsigned>(NCARD);
+    }
+    draft_index_.assign((size_t) m_.vocab, -1);
+    for (size_t i = 0; i < mtp.vocab.size(); ++i) draft_index_[(size_t) mtp.vocab[i]] = (int) i;
+    if (!h_.bv) {
+        h_.bv = halloc<float>(NCARD * MAXT);
+        h_.bi = halloc<int>(NCARD * MAXT);
+        h_.err = halloc<unsigned>(NCARD);
+    }
+}
+
+namespace {
+// the draft layer's input rows (llama.cpp graph_mtp): block (t, s): [enorm(e_t) | hnorm(h_t stream s)] into cat row s T + t (each
+// stream's rows together: one matvec a stream). hnorm per stream with its own gamma, or with all = 1 one RMS over the row's D
+// values (sFNX's Flash-Next draft layer) with the same gammas
+__global__ void __launch_bounds__(1024) k_q4d_mtp_cat(const float* __restrict__ e, const float* __restrict__ h, const float* __restrict__ en_w,
+                                                      const float* __restrict__ hn_w, float* __restrict__ cat, float eps, int all, int T) {
+    __shared__ float sh[32];
+    const int t = blockIdx.x, s = blockIdx.y;
+    const float* et = e + (size_t) t * N;
+    const float* ht = h + (size_t) t * D;
+    float se = 0.f, shh = 0.f;
+    for (int i = threadIdx.x; i < N; i += blockDim.x) se += et[i] * et[i];
+    const int h0 = all ? 0 : s * N, h1 = all ? D : (s + 1) * N;
+    for (int i = h0 + threadIdx.x; i < h1; i += blockDim.x) shh += ht[i] * ht[i];
+    const float re = rsqrtf(s27_block_sum(se, sh) / (float) N + eps);
+    const float rh = rsqrtf(s27_block_sum(shh, sh) / (float) (h1 - h0) + eps);
+    float* out = cat + ((size_t) s * T + t) * 2 * N;
+    for (int i = threadIdx.x; i < N; i += blockDim.x) {
+        out[i] = et[i] * re * en_w[i];
+        out[N + i] = ht[s * N + i] * rh * hn_w[s * N + i];
+    }
+}
+}  // namespace
+
+// one draft-layer window of T rows of (token embedding mtp_emb, source mtp_src: the HC-wide residual) at cells mtp_ctl[0]..
+// (llama.cpp graph_mtp): R_s = eh_proj [enorm(e) | hnorm(h_s)] for each stream, the layer as a trunk attention layer (the draft
+// layer's slot of the pages) and the FFN, its own final mixer (mtp_R stays the residual: a chained pass reads it), then the last
+// row through this card's rows of the draft head, its penalties, its argmax. FNX_MTP_HNORM_ALL=1: one RMS over the D values
+void Engine::mtp_enqueue(int T) {
+    const float eps = m_.eps;
+    static const bool hn_all = env_flag("FNX_MTP_HNORM_ALL");
+    static const bool qsa_dense = env_flag("FNX_QSA_DENSE");
+    for (int c = 0; c < NCARD; ++c) {
+        CardBuf& b = *cb_[c];
+        const CardW& w = m_.cards[c];
+        ck(cudaSetDevice(b.dev), "set");
+        k_q4d_mtp_cat<<<dim3(T, HC), 1024, 0, b.st>>>(b.mtp_emb, b.mtp_src, w.mtp_enorm, w.mtp_hnorm, b.mtp_cat, eps, hn_all ? 1 : 0, T);
+        ck(cudaGetLastError(), "draft cat");
+        quantize_q8_1(b.mtp_cat, b.mtp_xq, 2 * N, HC * T, b.st);
+        for (int s = 0; s < HC; ++s) {   // stream s's T rows into R's stream s
+            const void* y = (const uint8_t*) b.mtp_xq + (size_t) s * T * q8_1_bytes(2 * N);
+            if (w.mtp_eh.s.q) q8s_gemv(w.mtp_eh.s, N, 2 * N, y, b.mtp_R + (size_t) s * N, D, T, b.st);
+            else mmvq(w.mtp_eh, 0, b.dense[T], nullptr, 1, y, b.mtp_R + (size_t) s * N, D, b.st);
+        }
+        attn_half(b, w.mtp, b.mtp_R, false, S27_SLOTS - 1, Rows{b.mtp_ctl, LaneRows{}, nullptr}, w.q0, w.kv0, 0, T, eps, rope_of(b.mrope),
+                  max_ctx_ / Q4Q_POOL + 1, qsa_dense);
+    }
+    for (int c = 0; c < NCARD; ++c) {
+        CardBuf& b = *cb_[c];
+        const CardW& w = m_.cards[c];
+        ck(cudaSetDevice(b.dev), "set");
+        ffn_q4d(b, w, w.mtp, b.mtp_R, b.mtp_ctl, 1, T, eps);
+    }
+    for (int c = 0; c < NCARD; ++c) {
+        CardBuf& b = *cb_[c];
+        const CardW& w = m_.cards[c];
+        const MtpCard& mc = mtp_->cards[c];
+        const int nv = mc.dv1 - mc.dv0;
+        ck(cudaSetDevice(b.dev), "set");
+        // the draft layer's own final mixer, the FFN sum folded into mtp_R (the next pass's source); its q8_1 rows in xq
+        hc_read(b.mtp_R, b.bo_f, b.inj_f, w.mtp_head_norm, w.mtp_head_down, w.mtp_head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.err, T,
+                b.st, b.xq);
+        mv(b, mc.head, (const uint8_t*) b.xq + (size_t) (T - 1) * q8_1_bytes(N), b.mtp_logits, 1);
+        penalize_row(b.mtp_logits, nv, b.mtp_pen, b.mtp_pen_par, b.st);
+        argmax(b.mtp_logits, nv, 1, mc.dv0, b.mtp_bv, b.mtp_bi, b.am_keys, b.err, b.st);
+    }
+}
 
 }  // namespace fnx

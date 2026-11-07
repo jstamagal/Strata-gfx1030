@@ -186,6 +186,16 @@ struct CardW {
     int ff0 = 0, ff1 = 0;
 #if FNX_Q4D
     int fd0 = 0, fd1 = 0;              // the dense FFN's
+    // the draft layer (the GGUF's blk.NL, llama.cpp graph_mtp) when the file has one: a full-attention QSA layer split as the
+    // trunk's, its input projection [enorm(e) | hnorm(h_s)] -> N for each stream s (every card the whole of it), its own final
+    // mixer. Its head (rows of output.weight for the draft vocabulary) is the Mtp's
+    bool has_mtp = false;
+    LayerW mtp;
+    DW mtp_eh;
+    const float* mtp_enorm = nullptr;      // [N]
+    const float* mtp_hnorm = nullptr;      // [D]: a gamma a stream
+    const float* mtp_head_norm = nullptr;  // [D]
+    Q8S mtp_head_down, mtp_head_up;
 #endif
 #if FNX_27B
     int fd0 = 0, fd1 = 0;              // the dense FFN's

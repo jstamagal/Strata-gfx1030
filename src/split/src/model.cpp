@@ -237,6 +237,15 @@ void lock_in_ram(const Tensor& t) {
                                      "; run with RLIMIT_MEMLOCK raised (systemd-run -p LimitMEMLOCK=infinity)");
 }
 
+#if FNX_Q4D
+// the file carries a draft layer the q4d engine runs: blk.NL with its nextn projection (nextn_predict_layers 1)
+bool q4d_has_mtp(const Gguf& g) {
+    const std::string p = std::string(Q4D_ARCH) + ".";
+    return g.has(p + "nextn_predict_layers") && g.i(p + "nextn_predict_layers") == 1 &&
+           g.find("blk." + std::to_string(NL) + ".nextn.eh_proj.weight") != nullptr;
+}
+#endif
+
 // the stager's groups for load_card: group l every tensor of layer l, group NL the output head's. The head is read
 // through the page cache: the draft layer (Mtp) takes its rows of output.weight from the mapping after the load
 std::vector<Stager::Group> stage_groups(const Gguf& g) {
@@ -250,11 +259,19 @@ std::vector<Stager::Group> stage_groups(const Gguf& g) {
     }
     gs[NL].names = {"output_norm.weight", "output.weight"};
 #else
+#if FNX_Q4D   // and group NL + 1 the draft layer blk.NL when the file has one (q4d_has_mtp)
+    std::vector<Stager::Group> gs(NL + 1 + (q4d_has_mtp(g) ? 1 : 0));
+#else
     std::vector<Stager::Group> gs(NL + 1);
+#endif
     for (const auto& kv : g.tensors()) {
         int l = -1, n = 0;
 #if FNX_Q4D   // the dense engine reads no routed experts (a Flash-Next file's are left on the disk)
         if (kv.first.find("_exps.") != std::string::npos || kv.first.find("ffn_gate_inp.weight") != std::string::npos) continue;
+        if (q4d_has_mtp(g) && std::sscanf(kv.first.c_str(), "blk.%d.%n", &l, &n) == 1 && n > 0 && l == NL) {
+            gs[(size_t) NL + 1].names.push_back(kv.first);
+            continue;
+        }
 #endif
         if (std::sscanf(kv.first.c_str(), "blk.%d.%n", &l, &n) == 1 && n > 0 && l >= 0 && l < NL) gs[(size_t) l].names.push_back(kv.first);
     }
@@ -816,54 +833,54 @@ void load_layers_q4d(Stager& st, CardW& c, Up& up, const std::vector<int>& conv_
                                      std::to_string(out) + " x " + std::to_string(in));
     };
     const int ffs = c.fd1 - c.fd0, qkv = c.nq * 2 * HD + 2 * c.nkv * HD;
-    c.L.resize(NL);
-    for (int l = 0; l < NL; ++l) {
-        LayerW& w = c.L[(size_t) l];
+    // layer l (group grp of the stager: the trunk's own, or NL + 1 for the draft layer blk.NL) into w; attn: its mixer is the attention
+    auto one = [&](LayerW& w, int grp, int l, bool attn) {
+        auto Lx = [&](const std::string& s) -> const Tensor& { return st.t(grp, "blk." + std::to_string(l) + "." + s); };
         const std::string ls = "layer " + std::to_string(l) + "'s ";
         const char* hp[2] = {"hc_attn_", "hc_ffn_"};
         for (int h = 0; h < 2; ++h) {
-            w.hc_norm[h] = up.f32(L(l, std::string(hp[h]) + "norm.weight"), D);
-            w.hc_down[h] = up.q8split(L(l, std::string(hp[h]) + "down.weight"));
-            w.hc_up[h] = up.q8split(L(l, std::string(hp[h]) + "up.weight"));
-            w.hc_inj[h] = up.bf16(L(l, std::string(hp[h]) + "inject.weight"));
+            w.hc_norm[h] = up.f32(Lx(std::string(hp[h]) + "norm.weight"), D);
+            w.hc_down[h] = up.q8split(Lx(std::string(hp[h]) + "down.weight"));
+            w.hc_up[h] = up.q8split(Lx(std::string(hp[h]) + "up.weight"));
+            w.hc_inj[h] = up.bf16(Lx(std::string(hp[h]) + "inject.weight"));
         }
-        if (!is_attn(l)) {
-            w.qkvz = up.dense(up.rows2(L(l, "attn_qkv.weight"), conv_rows, L(l, "attn_gate.weight"), zrows));
-            w.ab = up.f32_rows2(L(l, "ssm_alpha.weight"), L(l, "ssm_beta.weight"), vheads, N);
-            w.ssm_out = up.dense(up.cols(L(l, "ssm_out.weight"), vblocks));
-            w.conv = up.f32_rows(L(l, "ssm_conv1d.weight"), conv_rows, 4);
+        if (!attn) {
+            w.qkvz = up.dense(up.rows2(Lx("attn_qkv.weight"), conv_rows, Lx("attn_gate.weight"), zrows));
+            w.ab = up.f32_rows2(Lx("ssm_alpha.weight"), Lx("ssm_beta.weight"), vheads, N);
+            w.ssm_out = up.dense(up.cols(Lx("ssm_out.weight"), vblocks));
+            w.conv = up.f32_rows(Lx("ssm_conv1d.weight"), conv_rows, 4);
             std::vector<float> a, dt;
             const size_t nh = (size_t) *std::max_element(vheads.begin(), vheads.end()) + 1;
-            const float* af = f32_data(L(l, "ssm_a"), nh);
-            const float* df = f32_data(L(l, "ssm_dt.bias"), nh);
+            const float* af = f32_data(Lx("ssm_a"), nh);
+            const float* df = f32_data(Lx("ssm_dt.bias"), nh);
             for (int h : vheads) { a.push_back(af[h]); dt.push_back(df[h]); }
             w.ssm_a = up.put<float>(a.data(), a.size() * 4);
             w.dt_bias = up.put<float>(dt.data(), dt.size() * 4);
-            w.ssm_norm = up.f32(L(l, "ssm_norm.weight"), HS);
+            w.ssm_norm = up.f32(Lx("ssm_norm.weight"), HS);
             q8(w.qkvz, ls + "qkv | gate"), q8(w.ssm_out, ls + "ssm_out");
             shape(w.qkvz, c.conv_ch() + c.nv() * HS, N, ls + "qkv | gate");
             shape(w.ssm_out, N, c.nv() * HS, ls + "ssm_out");
         } else {
-            w.wq = up.dense(up.rows3(L(l, "attn_q.weight"), qrows, L(l, "attn_k.weight"), kvrows, L(l, "attn_v.weight"), kvrows));
-            w.wo = up.dense(up.cols(L(l, "attn_output.weight"), woblocks));
-            w.q_norm = up.f32(L(l, "attn_q_norm.weight"), HD);
-            w.k_norm = up.f32(L(l, "attn_k_norm.weight"), HD);
-            const Tensor& iq = L(l, "indexer.q_proj.weight");
-            const Tensor& ik = L(l, "indexer.k_proj.weight");
+            w.wq = up.dense(up.rows3(Lx("attn_q.weight"), qrows, Lx("attn_k.weight"), kvrows, Lx("attn_v.weight"), kvrows));
+            w.wo = up.dense(up.cols(Lx("attn_output.weight"), woblocks));
+            w.q_norm = up.f32(Lx("attn_q_norm.weight"), HD);
+            w.k_norm = up.f32(Lx("attn_k_norm.weight"), HD);
+            const Tensor& iq = Lx("indexer.q_proj.weight");
+            const Tensor& ik = Lx("indexer.k_proj.weight");
             if (iq.ne[1] != QSA_HEADS * QSA_KEY || iq.ne[0] != N || ik.ne[1] != QSA_KEY || ik.ne[0] != N)
                 throw std::runtime_error("q4d: " + ls + "indexer is not " + std::to_string(QSA_HEADS) + " x " + std::to_string(QSA_KEY) + " over " + std::to_string(N));
             w.idx_wq = up.bf16(iq);
             w.idx_wk = up.bf16(ik);
-            w.idx_qn = up.f32(L(l, "indexer.q_norm.weight"), QSA_KEY);
-            w.idx_kn = up.f32(L(l, "indexer.k_norm.weight"), QSA_KEY);
+            w.idx_qn = up.f32(Lx("indexer.q_norm.weight"), QSA_KEY);
+            w.idx_kn = up.f32(Lx("indexer.k_norm.weight"), QSA_KEY);
             q8(w.wq, ls + "q | k | v"), q8(w.wo, ls + "attn_output");
             shape(w.wq, qkv, N, ls + "q | k | v");
             shape(w.wo, N, c.nq * HD, ls + "attn_output");
         }
-        w.ffn_gu = up.dense(up.rows2(L(l, Q4D_FFN_GATE), range(c.fd0, c.fd1), L(l, Q4D_FFN_UP), range(c.fd0, c.fd1)));
-        w.ffn_down = up.dense(up.cols(L(l, Q4D_FFN_DOWN), range(c.fd0 / 32, c.fd1 / 32)));
+        w.ffn_gu = up.dense(up.rows2(Lx(Q4D_FFN_GATE), range(c.fd0, c.fd1), Lx(Q4D_FFN_UP), range(c.fd0, c.fd1)));
+        w.ffn_down = up.dense(up.cols(Lx(Q4D_FFN_DOWN), range(c.fd0 / 32, c.fd1 / 32)));
         if (Q4D_FFN_GATED) {
-            const Tensor& og = L(l, Q4D_FFN_OUT_GATE);
+            const Tensor& og = Lx(Q4D_FFN_OUT_GATE);
             if (og.ne[0] != N || (og.n_dims > 1 && og.ne[1] != 1)) throw std::runtime_error("q4d: " + og.name + " is not one row of " + std::to_string(N));
             std::vector<float> row((size_t) N);
             conv::dequantize(og.type, og.data, (size_t) N, row.data());
@@ -872,21 +889,25 @@ void load_layers_q4d(Stager& st, CardW& c, Up& up, const std::vector<int>& conv_
         q8(w.ffn_gu, ls + "gate | up"), q8(w.ffn_down, ls + "down");
         shape(w.ffn_gu, 2 * ffs, N, ls + "gate | up");
         shape(w.ffn_down, N, ffs, ls + "down");
-        if (l == PLE_LAYER) {
-            const Tensor& pk = L(l, "ple_key.weight");
-            const Tensor& pv = L(l, "ple_value.weight");
+        if (l == PLE_LAYER && grp == l) {
+            const Tensor& pk = Lx("ple_key.weight");
+            const Tensor& pv = Lx("ple_value.weight");
             if (pk.ne[0] != N || pk.ne[1] != D || pv.ne[0] != N || pv.ne[1] != N)
                 throw std::runtime_error("q4d: the PLE layer's key / value are not " + std::to_string(N) + " -> " + std::to_string(D) + " / " + std::to_string(N));
             c.ple_key = up.dense(up.rows(pk, range(0, (int) pk.ne[1])));
             c.ple_value = up.dense(up.rows(pv, range(0, (int) pv.ne[1])));
-            c.ple_norm_key = up.f32(L(l, "ple_norm_key.weight"), D);
-            c.ple_norm_query = up.f32(L(l, "ple_norm_query.weight"), D);
-            c.ple_norm_conv = up.f32(L(l, "ple_norm_conv.weight"), D);
-            const Tensor& pc = L(l, "ple_conv1d.weight");
+            c.ple_norm_key = up.f32(Lx("ple_norm_key.weight"), D);
+            c.ple_norm_query = up.f32(Lx("ple_norm_query.weight"), D);
+            c.ple_norm_conv = up.f32(Lx("ple_norm_conv.weight"), D);
+            const Tensor& pc = Lx("ple_conv1d.weight");
             if (pc.ne[0] != 4 || pc.ne[1] != D) throw std::runtime_error("q4d: " + pc.name + " is not 4 by " + std::to_string(D));
             c.ple_conv = up.f32(pc, 4 * D);
             q8(c.ple_key, "ple_key"), q8(c.ple_value, "ple_value");
         }
+    };
+    c.L.resize(NL);
+    for (int l = 0; l < NL; ++l) {
+        one(c.L[(size_t) l], l, l, is_attn(l));
         st.done(l);
     }
     c.head_norm = up.f32(st.t(NL, "output_hc_norm.weight"), D);
@@ -896,6 +917,19 @@ void load_layers_q4d(Stager& st, CardW& c, Up& up, const std::vector<int>& conv_
     q8(c.out, "output.weight");
     shape(c.out, c.v1 - c.v0, N, "output.weight's rows");
     st.done(NL);
+    if (c.has_mtp) {   // the draft layer (llama.cpp graph_mtp): a full-attention QSA layer and the FFN as the trunk's, its input
+        auto T = [&](const std::string& s) -> const Tensor& { return st.t(NL + 1, "blk." + std::to_string(NL) + "." + s); };
+        one(c.mtp, NL + 1, NL, true);
+        c.mtp_eh = up.dense(up.rows(T("nextn.eh_proj.weight"), range(0, N)));   // every card the whole of it: [N][2N], e then h columns
+        c.mtp_enorm = up.f32(T("nextn.enorm.weight"), N);
+        c.mtp_hnorm = up.f32(T("nextn.hnorm.weight"), D);       // [N][HC]: a gamma a stream
+        c.mtp_head_norm = up.f32(T("nextn.hc_head_norm.weight"), D);
+        c.mtp_head_down = up.q8split(T("nextn.hc_head_down.weight"));
+        c.mtp_head_up = up.q8split(T("nextn.hc_head_up.weight"));
+        q8(c.mtp_eh, "the draft layer's eh_proj");
+        shape(c.mtp_eh, N, 2 * N, "the draft layer's eh_proj");
+        st.done(NL + 1);
+    }
 }
 #endif
 
@@ -1285,11 +1319,14 @@ void load_mtp_card(const Model& m, const MtpFiles& f, const CardW& c, const std:
 
 }  // namespace
 
-#if FNX_27B
-// the 27B's draft head: this card's rows of output.weight for its share of the draft vocabulary (the layer itself came
+#if FNX_27B || FNX_Q4D
+// the 27B's (and q4d's) draft head: this card's rows of output.weight for its share of the draft vocabulary (the layer itself came
 // with the model). dir names where the layer comes from, so a Flash-Next runtime directory in a 27B config fails here
 Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file) {
     if (dir != "nextn") throw std::runtime_error("mtp: the 27B's draft layer is the GGUF's own: its directory is \"nextn\", not \"" + dir + "\"");
+#if FNX_Q4D
+    if (!m.cards[0].has_mtp) throw std::runtime_error("mtp: this GGUF has no draft layer (blk." + std::to_string(NL) + ".nextn.*): start with --mtp none");
+#endif
     if (vocab_file.empty()) throw std::runtime_error("mtp: the 27B needs a draft vocabulary file");
     {
         std::FILE* f = std::fopen(vocab_file.c_str(), "rb");
@@ -1325,7 +1362,12 @@ Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file) 
                 sink.dev = mc.dev = m.cards[c].dev;
                 Up up{sink, nullptr, &mc.allocs};
                 mc.head = up.dense(up.rows(*m.g.find("output.weight"), std::vector<int>(vocab.begin() + mc.dv0, vocab.begin() + mc.dv1)));
+#if FNX_Q4D
+                if (!mc.head.s.q && mc.head.type != T_Q4_K && mc.head.type != T_Q5_K && mc.head.type != T_Q6_K && mc.head.type != T_Q5_1)
+                    throw std::runtime_error("mtp: output.weight's type is not one the matvecs read");
+#else
                 if (!mc.head.s.q) throw std::runtime_error("mtp: output.weight is not Q8_0");
+#endif
             } catch (const std::exception& e) { errs[c] = e.what(); }
         });
     }
@@ -1629,6 +1671,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
 #if FNX_Q4D
     for (int c = 0; c < NCARD; ++c) cards[c].fd0 = ffd_lo(NCARD, c), cards[c].fd1 = ffd_lo(NCARD, c + 1);
     if (cards[NCARD - 1].fd1 != FFD) throw std::runtime_error("q4d: the cards' dense FF slices do not cover its width");
+    for (int c = 0; c < NCARD; ++c) cards[c].has_mtp = q4d_has_mtp(g);
     if (how != Load::PLAIN) throw std::runtime_error("q4d: plain loads only");
 #endif
     if (how == Load::ATTACH) {   // a lab worker: the holder's weights are mapped already; take its tables, place the experts
@@ -1666,7 +1709,8 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     std::fprintf(stderr, "fnx: weights read in %.1f s of reading (%.1f GB from the disk%s, %.1f GB from the page cache), placed in %.1f s\n",
                  st.read_seconds(), disk, rate, cache, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
 #if FNX_Q4D
-    g.drop_converted({"token_embd.weight", "per_layer_token_embd.weight"});   // the host's gathers read these two every window
+    // the host's gathers read the first two every window; the draft head takes its rows of the third after the load (Mtp)
+    g.drop_converted({"token_embd.weight", "per_layer_token_embd.weight", "output.weight"});
 #endif
 }
 
