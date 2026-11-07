@@ -4,6 +4,7 @@
   gen_compare.py run  --tok TOKENIZER_DIR --prompts PROMPTS.txt --max-new N --out OUT.json [--tf REF.json|self --tf-n M] -- EXE ARGS...
   gen_compare.py diff A.json B.json
   gen_compare.py kl   A.json B.json        (both runs made with --tf on the same reference and a first-logits dump)
+  gen_compare.py split-logs RUN.json LOGS.bin PREFIX   (the main engine's STRATA_LOGITS_DUMP as one first-logits file a request)
 
 --tf: after the greedy runs, teacher-forced requests (GEN 1) of each prompt plus the first i tokens of REF's greedy
 continuation (or this run's own, "self"), i = 0 .. M-1. Run the engine with its first-logits dump on (main engine
@@ -146,6 +147,38 @@ def diff(a_path, b_path):
     print(f"all: common prefix {tot_pref}/{tot_n} ({100.0 * tot_pref / max(tot_n, 1):.1f}%)")
 
 
+def split_logs(run_path, logs_path, out_prefix):
+    """The main engine's STRATA_LOGITS_DUMP (every window: {magic, T, n_vocab, record, int64 pos0} then T rows) as one first-logits
+    file a request (out_prefix.<n>, as FNX_DUMP_FIRST_LOGITS writes them): request n's is row 0 of the first window after its
+    request began whose pos0 is the request's prompt length - 1 (its last prompt row's window). Sets the run's "dump"."""
+    import struct
+    import numpy as np
+    res = json.load(open(run_path))
+    tok_lens = []   # each request's prompt length, in request order (greedy runs, then the teacher-forced ones)
+    for r in res["runs"]:
+        tok_lens.append(r["n_prompt"])
+    for m in res.get("tf_map", [])[len(res["runs"]):]:
+        tok_lens.append(res["runs"][m["prompt"]]["n_prompt"] + m["pos"])
+    f = open(logs_path, "rb")
+    n = 0
+    while n < len(tok_lens):
+        hdr = f.read(24)
+        if len(hdr) < 24:
+            break
+        magic, T, nv, rec, pos0 = struct.unpack("<iiiiq", hdr)
+        if magic != 0x53474F4C:
+            raise SystemExit(f"{logs_path}: bad record magic at record {rec}")
+        rows = np.frombuffer(f.read(4 * T * nv), dtype=np.float32)
+        if pos0 == tok_lens[n] - 1:
+            rows[:nv].tofile(f"{out_prefix}.{n}")
+            n += 1
+    if n != len(tok_lens):
+        raise SystemExit(f"{logs_path}: found {n} of {len(tok_lens)} requests' windows")
+    res["dump"] = out_prefix
+    json.dump(res, open(run_path, "w"), indent=1)
+    print(f"{n} requests' first logits written to {out_prefix}.*")
+
+
 def kl(a_path, b_path):
     import numpy as np
     a, b = json.load(open(a_path)), json.load(open(b_path))
@@ -180,6 +213,9 @@ if __name__ == "__main__":
         sys.exit(__doc__)
     if sys.argv[1] == "kl":
         kl(sys.argv[2], sys.argv[3])
+        sys.exit(0)
+    if sys.argv[1] == "split-logs":
+        split_logs(sys.argv[2], sys.argv[3], sys.argv[4])
         sys.exit(0)
     if sys.argv[1] == "diff":
         diff(sys.argv[2], sys.argv[3])
