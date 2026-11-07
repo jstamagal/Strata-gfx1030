@@ -238,6 +238,8 @@ void lock_in_ram(const Tensor& t) {
 }
 
 #if FNX_Q4D
+// FNX_MTP_GGUF's file (Model::mtp_g) while the cards load: its draft layer's tensors, one stager group
+Stager* q4d_mtp_stager = nullptr;
 // the file carries a draft layer the q4d engine runs: blk.NL with its nextn projection (nextn_predict_layers 1)
 bool q4d_has_mtp(const Gguf& g) {
     const std::string p = std::string(Q4D_ARCH) + ".";
@@ -834,8 +836,8 @@ void load_layers_q4d(Stager& st, CardW& c, Up& up, const std::vector<int>& conv_
     };
     const int ffs = c.fd1 - c.fd0, qkv = c.nq * 2 * HD + 2 * c.nkv * HD;
     // layer l (group grp of the stager: the trunk's own, or NL + 1 for the draft layer blk.NL) into w; attn: its mixer is the attention
-    auto one = [&](LayerW& w, int grp, int l, bool attn) {
-        auto Lx = [&](const std::string& s) -> const Tensor& { return st.t(grp, "blk." + std::to_string(l) + "." + s); };
+    auto one = [&](LayerW& w, int grp, int l, bool attn, Stager& sg) {
+        auto Lx = [&](const std::string& s) -> const Tensor& { return sg.t(grp, "blk." + std::to_string(l) + "." + s); };
         const std::string ls = "layer " + std::to_string(l) + "'s ";
         const char* hp[2] = {"hc_attn_", "hc_ffn_"};
         for (int h = 0; h < 2; ++h) {
@@ -907,7 +909,7 @@ void load_layers_q4d(Stager& st, CardW& c, Up& up, const std::vector<int>& conv_
     };
     c.L.resize(NL);
     for (int l = 0; l < NL; ++l) {
-        one(c.L[(size_t) l], l, l, is_attn(l));
+        one(c.L[(size_t) l], l, l, is_attn(l), st);
         st.done(l);
     }
     c.head_norm = up.f32(st.t(NL, "output_hc_norm.weight"), D);
@@ -918,8 +920,11 @@ void load_layers_q4d(Stager& st, CardW& c, Up& up, const std::vector<int>& conv_
     shape(c.out, c.v1 - c.v0, N, "output.weight's rows");
     st.done(NL);
     if (c.has_mtp) {   // the draft layer (llama.cpp graph_mtp): a full-attention QSA layer and the FFN as the trunk's, its input
-        auto T = [&](const std::string& s) -> const Tensor& { return st.t(NL + 1, "blk." + std::to_string(NL) + "." + s); };
-        one(c.mtp, NL + 1, NL, true);
+        // projection, its final mixer; from this file's group NL + 1, or FNX_MTP_GGUF's group 0
+        Stager& ms = q4d_mtp_stager ? *q4d_mtp_stager : st;
+        const int mg = q4d_mtp_stager ? 0 : NL + 1;
+        auto T = [&](const std::string& s) -> const Tensor& { return ms.t(mg, "blk." + std::to_string(NL) + "." + s); };
+        one(c.mtp, mg, NL, true, ms);
         c.mtp_eh = up.dense(up.rows(T("nextn.eh_proj.weight"), range(0, N)));   // every card the whole of it: [N][2N], e then h columns
         c.mtp_enorm = up.f32(T("nextn.enorm.weight"), N);
         c.mtp_hnorm = up.f32(T("nextn.hnorm.weight"), D);       // [N][HC]: a gamma a stream
@@ -928,7 +933,7 @@ void load_layers_q4d(Stager& st, CardW& c, Up& up, const std::vector<int>& conv_
         c.mtp_head_up = up.q8split(T("nextn.hc_head_up.weight"));
         q8(c.mtp_eh, "the draft layer's eh_proj");
         shape(c.mtp_eh, N, 2 * N, "the draft layer's eh_proj");
-        st.done(NL + 1);
+        ms.done(mg);
     }
 }
 #endif
@@ -1671,7 +1676,15 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
 #if FNX_Q4D
     for (int c = 0; c < NCARD; ++c) cards[c].fd0 = ffd_lo(NCARD, c), cards[c].fd1 = ffd_lo(NCARD, c + 1);
     if (cards[NCARD - 1].fd1 != FFD) throw std::runtime_error("q4d: the cards' dense FF slices do not cover its width");
-    for (int c = 0; c < NCARD; ++c) cards[c].has_mtp = q4d_has_mtp(g);
+    bool q4d_mtp = q4d_has_mtp(g);
+    if (const char* mp = std::getenv("FNX_MTP_GGUF"); mp && *mp) {   // the draft layer from its own file
+        mtp_g = std::make_unique<Gguf>(mp);
+        if (!q4d_has_mtp(*mtp_g)) throw std::runtime_error(std::string("FNX_MTP_GGUF ") + mp + ": no draft layer blk." + std::to_string(NL) + ".nextn.* in it");
+        if (mtp_g->i(std::string(Q4D_ARCH) + ".embedding_length") != N)
+            throw std::runtime_error(std::string("FNX_MTP_GGUF ") + mp + ": not this model's width");
+        q4d_mtp = true;
+    }
+    for (int c = 0; c < NCARD; ++c) cards[c].has_mtp = q4d_mtp;
     if (how != Load::PLAIN) throw std::runtime_error("q4d: plain loads only");
 #endif
     if (how == Load::ATTACH) {   // a lab worker: the holder's weights are mapped already; take its tables, place the experts
@@ -1687,6 +1700,18 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
 #endif
     const auto t0 = std::chrono::steady_clock::now();
     Stager st(g, stage_groups(g), NCARD);
+#if FNX_Q4D
+    std::unique_ptr<Stager> mst;
+    if (mtp_g) {   // FNX_MTP_GGUF: its blk.NL tensors, the routed experts left on the disk
+        Stager::Group grp;
+        for (const auto& kv : mtp_g->tensors())
+            if (kv.first.rfind("blk." + std::to_string(NL) + ".", 0) == 0 && kv.first.find("_exps.") == std::string::npos &&
+                kv.first.find("ffn_gate_inp.weight") == std::string::npos)
+                grp.names.push_back(kv.first);
+        mst = std::make_unique<Stager>(*mtp_g, std::vector<Stager::Group>{grp}, NCARD);
+        q4d_mtp_stager = mst.get();
+    }
+#endif
     std::vector<std::thread> th;
     std::vector<std::string> errs(NCARD);
     for (int c = 0; c < NCARD; ++c)
@@ -1711,6 +1736,8 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
 #if FNX_Q4D
     // the host's gathers read the first two every window; the draft head takes its rows of the third after the load (Mtp)
     g.drop_converted({"token_embd.weight", "per_layer_token_embd.weight", "output.weight"});
+    q4d_mtp_stager = nullptr;
+    if (mtp_g) mtp_g->drop_converted({});
 #endif
 }
 

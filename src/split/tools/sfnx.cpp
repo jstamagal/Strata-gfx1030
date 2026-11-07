@@ -1168,5 +1168,7 @@ int main(int argc, char** argv) {
         fail(ex);
     }
     std::fflush(stdout);
+    // FNX_EXIT_CLEAN=1: exit() with the atexit handlers (a profiler's flush: rocprofv3 writes its trace there), not _Exit
+    if (env_int_or("FNX_EXIT_CLEAN", 0) != 0) std::exit(0);
     std::_Exit(0);
 }

@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -266,6 +267,9 @@ struct Store;
 enum class Load { PLAIN, HOLD, ATTACH };
 struct Model {
     Gguf g;
+#if FNX_Q4D
+    std::unique_ptr<Gguf> mtp_g;       // FNX_MTP_GGUF: the draft layer's own file (llama.cpp's mtp-*.gguf), else the draft layer is g's
+#endif
     std::vector<CardW> cards;
     const Tensor* tok_embd = nullptr;  // stays in the mapping: rows are gathered on the host
     const Tensor* ple_table = nullptr;

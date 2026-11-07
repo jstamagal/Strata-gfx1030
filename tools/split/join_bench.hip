@@ -36,8 +36,16 @@
 
 typedef unsigned long long u64;
 
+// volatile 64-bit words, as sFNX's rings move them (s27_ring3.cuh r3_put / r3_take); JOIN_ATOMIC=1 builds the system-scope atomic forms
+#ifdef JOIN_ATOMIC
 __device__ __forceinline__ u64 ld_sys(const u64* p) { return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM); }
 __device__ __forceinline__ void st_sys(u64* p, u64 v) { __hip_atomic_store(p, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM); }
+#else
+__device__ __forceinline__ u64 ld_sys(const u64* p) { return *(const volatile u64*) p; }
+__device__ __forceinline__ void st_sys(u64* p, u64 v) { *(volatile u64*) p = v; }
+#endif
+// a poll gives up after this many clock64 ticks (and sets err): a join that never completes shows as err, not as a hang
+#define JOIN_SPIN 200000000LL
 
 // one hop, fp32 LL words. mine: this card's mailbox (host or the peer's device memory: where the PEER reads), theirs: where this card reads
 __global__ void k_ll32(const float* x, float* out, int n, u64* mine, const u64* theirs, unsigned tag, int rank, unsigned* err) {
@@ -48,7 +56,7 @@ __global__ void k_ll32(const float* x, float* out, int n, u64* mine, const u64* 
     u64 w;
     long long t0 = clock64();
     while ((unsigned) ((w = ld_sys(theirs + i)) >> 32) != tag) {
-        if (clock64() - t0 > 2000000000LL) { atomicOr(err, 1u); break; }
+        if (clock64() - t0 > JOIN_SPIN) { atomicOr(err, 1u); break; }
     }
     const float p = __uint_as_float((unsigned) w);
     out[i] = rank == 0 ? v + p : p + v;
@@ -63,7 +71,7 @@ __global__ void k_ll16(const float* x, float* out, int n2, u64* mine, const u64*
     u64 w;
     long long t0 = clock64();
     while ((unsigned) ((w = ld_sys(theirs + i)) >> 32) != tag) {
-        if (clock64() - t0 > 2000000000LL) { atomicOr(err, 1u); break; }
+        if (clock64() - t0 > JOIN_SPIN) { atomicOr(err, 1u); break; }
     }
     const unsigned lo = (unsigned) w;
     const float2 p = __half22float2(*reinterpret_cast<const __half2*>(&lo));
@@ -81,7 +89,7 @@ __global__ void k_ring16(const float* x, float* out, int n2, u64* peer_in, const
         u64 w;
         long long t0 = clock64();
         while ((unsigned) ((w = ld_sys(p)) >> 32) != tag) {
-            if (clock64() - t0 > 2000000000LL) { atomicOr(err, 1u); break; }
+            if (clock64() - t0 > JOIN_SPIN) { atomicOr(err, 1u); break; }
         }
         const unsigned lo = (unsigned) w;
         return __half22float2(*reinterpret_cast<const __half2*>(&lo));
@@ -114,6 +122,7 @@ struct Card {
 int main(int argc, char** argv) {
     const int N = argc > 1 ? std::atoi(argv[1]) : 5120, T = argc > 2 ? std::atoi(argv[2]) : 1, iters = argc > 3 ? std::atoi(argv[3]) : 2000;
     const int n = N * T;
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);   // a line at a time into a log
     int ndev = 0;
     CK(hipGetDeviceCount(&ndev));
     if (ndev < 2) { std::fprintf(stderr, "join_bench: needs two cards, %d visible\n", ndev); return 2; }
@@ -184,6 +193,16 @@ int main(int argc, char** argv) {
             tag += (unsigned) count;
         };
         go(50);
+        {   // the warm-up's joins timed out: the transport does not work here, skip its timed run
+            unsigned e0 = 0, e1 = 0;
+            CK(hipSetDevice(0)); CK(hipMemcpy(&e0, c[0].err, 4, hipMemcpyDeviceToHost));
+            CK(hipSetDevice(1)); CK(hipMemcpy(&e1, c[1].err, 4, hipMemcpyDeviceToHost));
+            if (e0 || e1) {
+                std::printf("%-12s polls timed out in the warm-up (err %u %u): skipped\n", name, e0, e1);
+                for (int d = 0; d < 2; ++d) { CK(hipSetDevice(d)); CK(hipMemset(c[d].err, 0, 4)); }
+                return;
+            }
+        }
         const auto a = std::chrono::steady_clock::now();
         go(iters);
         const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - a).count() / iters;
