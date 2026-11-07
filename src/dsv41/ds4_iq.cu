@@ -534,7 +534,7 @@ template <int T, bool F = true> constexpr int kTabWords = F && Fast<T>::WORDS > 
 // more); the others run a block (tile, group) as before - their blocks leave at once when the group is empty.
 #if defined(STRATA_USE_HIP)
 template <int T>
-constexpr bool kPersist = false;   // (HIP keeps the release grids)
+constexpr bool kPersist = false;   // (HIP: the full grid unless DS4_IQ_PERSIST / iq::persist_force asks the token kernels for it)
 #else
 template <int T>
 constexpr bool kPersist = kTabWords<T> * 4 >= 8192;
@@ -615,7 +615,7 @@ constexpr int kGuRW = 1, kDnRW = 2;   // rows a warp: gate / up (n_embd 5120: 10
 
 // grid (n_ff / (8 RW), groups): RW rows of the gate and of the up a warp, NE of the group's entries a pass (each
 // sub-block decoded once for them) -> h = the clamped swiglu
-template <int T, int NE, int RW = kGuRW, bool F = true>
+template <int T, int NE, int RW = kGuRW, bool F = true, bool P = kPersist<T>>
 __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int groups) {
     constexpr int LPR = 32 / RW;
     constexpr int kBPS = kQK<T> == 32 ? 1 : 8, kStep = LPR / kBPS;   // sub-blocks a block; blocks a lane steps
@@ -627,8 +627,8 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int gro
     const size_t rb = row_bytes_t<T>(a.n_embd);
     const int nsb = a.n_embd / 32, nblk = nsb / kBPS;
     const int ntile = a.n_ff / (kWarps * RW);
-    for (int item = kPersist<T> ? blockIdx.x : 0; item < (kPersist<T> ? groups * ntile : 1); item += kPersist<T> ? gridDim.x : 1) {
-    const int grp = kPersist<T> ? item / ntile : blockIdx.y, tile = kPersist<T> ? item % ntile : blockIdx.x;
+    for (int item = P ? blockIdx.x : 0; item < (P ? groups * ntile : 1); item += P ? gridDim.x : 1) {
+    const int grp = P ? item / ntile : blockIdx.y, tile = P ? item % ntile : blockIdx.x;
     const uint8_t* blob;
     int m0, m1;
     if (!group(a, grp, blob, m0, m1)) continue;   // (uniform)
@@ -678,7 +678,7 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int gro
 }
 
 // grid (n_embd / (8 RW), groups): RW rows of the down a warp for NE entries a pass, against their int8 h -> part
-template <int T, int NE, int RW = kDnRW, bool F = true>
+template <int T, int NE, int RW = kDnRW, bool F = true, bool P = kPersist<T>>
 __global__ void __launch_bounds__(kThreads) down_kernel(const Args a, int groups) {
     constexpr int LPR = 32 / RW;
     constexpr int kBPS = kQK<T> == 32 ? 1 : 8, kStep = LPR / kBPS;   // sub-blocks a block; blocks a lane steps
@@ -689,8 +689,8 @@ __global__ void __launch_bounds__(kThreads) down_kernel(const Args a, int groups
     const int lane32 = threadIdx.x & 31;
     const int nsb = a.n_ff / 32, nblk = nsb / kBPS;
     const int ntile = a.n_embd / (kWarps * RW);
-    for (int item = kPersist<T> ? blockIdx.x : 0; item < (kPersist<T> ? groups * ntile : 1); item += kPersist<T> ? gridDim.x : 1) {
-    const int grp = kPersist<T> ? item / ntile : blockIdx.y, tile = kPersist<T> ? item % ntile : blockIdx.x;
+    for (int item = P ? blockIdx.x : 0; item < (P ? groups * ntile : 1); item += P ? gridDim.x : 1) {
+    const int grp = P ? item / ntile : blockIdx.y, tile = P ? item % ntile : blockIdx.x;
     const uint8_t* blob;
     int m0, m1;
     if (!group(a, grp, blob, m0, m1)) continue;
@@ -1382,9 +1382,10 @@ bool tc_ok() {   // as ds4_gguf.cu's: sm_70 and later, STRATA_DS4_NO_TC=1 keeps 
 
 // CUDA: a persistent grid (the resident blocks of the device, split over the groups), each block looping over row tiles with
 // its codebook loaded once; HIP keeps the full grid (one tile a block)
+std::atomic<int> g_cta_force{0};   // iq::persist_force's blocks a multiprocessor (0: the occupancy's)
 template <auto Kernel>
 int resident_ctas() {   // (a static a kernel: the occupancy differs by the codebook's shared memory)
-#if defined(STRATA_USE_HIP) || defined(STRATA_METAL)
+#if defined(STRATA_METAL)
     return 1 << 30;
 #else
     static std::atomic<int> cache[16];
@@ -1395,11 +1396,20 @@ int resident_ctas() {   // (a static a kernel: the occupancy differs by the code
     if (v == 0) {
         int sms = 0, per = 0;
         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+#if defined(STRATA_USE_HIP)
+        hipOccupancyMaxActiveBlocksPerMultiprocessor(&per, Kernel, kThreads, 0);
+#else
         cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, Kernel, kThreads, 0);
+#endif
         if (const char* e = std::getenv("DS4_IQ_MAX_SMS")) sms = std::min(sms, std::max(1, std::atoi(e)));   // (benchmarking: a smaller card)
         if (const char* e = std::getenv("DS4_IQ_CTA_PER_SM")) per = std::min(per, std::max(1, std::atoi(e)));
         v = std::max(1, sms * std::max(per, 1));
         cache[dev].store(v, std::memory_order_relaxed);
+    }
+    if (const int f = g_cta_force.load(std::memory_order_relaxed); f > 0) {
+        int sms = 0;
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+        return std::max(1, sms * f);
     }
     return v;
 #endif
@@ -1420,16 +1430,47 @@ bool iq1m_fast() {
     }();
     return on;
 }
+#if defined(STRATA_USE_HIP)
+// HIP: the token kernels of the codebook types as persistent grids (CUDA's form: the device's resident blocks, each loading its
+// codebook once and looping over the (group, row tile) items) - DS4_IQ_PERSIST=1 on, 0 off, iq::persist_force's test hook
+std::atomic<int> g_persist_force{-1};
+template <int T>
+bool persist_on() {
+    if constexpr (Ty<T>::TAB == 0 && Fast<T>::WORDS == 0) return false;   // (no codebook to keep: the full grid)
+    if (const int f = g_persist_force.load(std::memory_order_relaxed); f >= 0) return f == 1;
+    static const bool on = [] {
+        const char* v = std::getenv("DS4_IQ_PERSIST");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
+template <int T, int NE, int RW, bool F, bool GU>
+void launch_tok(const Args& a, int groups, int tiles, cudaStream_t s) {
+    const dim3 full((unsigned) tiles, (unsigned) groups);
+    if constexpr (GU) {
+        if (persist_on<T>())
+            strata_ds4_launch((gate_up_kernel<T, NE, RW, F, true>), items_grid<T>(groups * tiles, resident_ctas<gate_up_kernel<T, NE, RW, F, true>>()), kThreads, 0, s, a, groups);
+        else
+            strata_ds4_launch((gate_up_kernel<T, NE, RW, F, false>), full, kThreads, 0, s, a, groups);
+    } else {
+        if (persist_on<T>())
+            strata_ds4_launch((down_kernel<T, NE, RW, F, true>), items_grid<T>(groups * tiles, resident_ctas<down_kernel<T, NE, RW, F, true>>()), kThreads, 0, s, a, groups);
+        else
+            strata_ds4_launch((down_kernel<T, NE, RW, F, false>), full, kThreads, 0, s, a, groups);
+    }
+}
+#endif
 template <int T, int NE>
 void launch_gu(const Args& a, int groups, cudaStream_t s) {
     const int tiles = a.n_ff / (kWarps * kGuRW);
     if constexpr (kPersist<T>)
         strata_ds4_launch(gate_up_kernel<T, NE>, items_grid<T>(groups * tiles, resident_ctas<gate_up_kernel<T, NE, kGuRW>>()), kThreads, 0, s, a, groups);
 #if defined(STRATA_USE_HIP)
-    else if (Fast<T>::WORDS > 0 && iq1m_fast())
-        strata_ds4_launch((gate_up_kernel<T, NE, kGuRW, true>), dim3((unsigned) tiles, (unsigned) groups), kThreads, 0, s, a, groups);
-    else
-        strata_ds4_launch((gate_up_kernel<T, NE, kGuRW, false>), dim3((unsigned) tiles, (unsigned) groups), kThreads, 0, s, a, groups);
+    else if constexpr (Fast<T>::WORDS > 0) {
+        if (iq1m_fast()) launch_tok<T, NE, kGuRW, true, true>(a, groups, tiles, s);
+        else launch_tok<T, NE, kGuRW, false, true>(a, groups, tiles, s);
+    } else
+        launch_tok<T, NE, kGuRW, false, true>(a, groups, tiles, s);
 #else
     else
         strata_ds4_launch(gate_up_kernel<T, NE>, dim3((unsigned) tiles, (unsigned) groups), kThreads, 0, s, a, groups);
@@ -1441,10 +1482,11 @@ void launch_dn(const Args& a, int groups, cudaStream_t s) {
     if constexpr (kPersist<T>)
         strata_ds4_launch(down_kernel<T, NE>, items_grid<T>(groups * tiles, resident_ctas<down_kernel<T, NE, kDnRW>>()), kThreads, 0, s, a, groups);
 #if defined(STRATA_USE_HIP)
-    else if (Fast<T>::WORDS > 0 && iq1m_fast())
-        strata_ds4_launch((down_kernel<T, NE, kDnRW, true>), dim3((unsigned) tiles, (unsigned) groups), kThreads, 0, s, a, groups);
-    else
-        strata_ds4_launch((down_kernel<T, NE, kDnRW, false>), dim3((unsigned) tiles, (unsigned) groups), kThreads, 0, s, a, groups);
+    else if constexpr (Fast<T>::WORDS > 0) {
+        if (iq1m_fast()) launch_tok<T, NE, kDnRW, true, false>(a, groups, tiles, s);
+        else launch_tok<T, NE, kDnRW, false, false>(a, groups, tiles, s);
+    } else
+        launch_tok<T, NE, kDnRW, false, false>(a, groups, tiles, s);
 #else
     else
         strata_ds4_launch(down_kernel<T, NE>, dim3((unsigned) tiles, (unsigned) groups), kThreads, 0, s, a, groups);
@@ -2134,6 +2176,12 @@ void mv_mode(int mode) { g_mv_mode.store(mode, std::memory_order_relaxed); }
 void q8_tiles_force(int mode) { g_q8_force.store(mode, std::memory_order_relaxed); }
 void light_force(int mode) { g_light_force.store(mode, std::memory_order_relaxed); }
 void iq1m_fast_force(int mode) { g_iq1m_force.store(mode, std::memory_order_relaxed); }
+void persist_force(int mode, int ctas_per_mp) {
+#if defined(STRATA_USE_HIP)
+    g_persist_force.store(mode, std::memory_order_relaxed);
+#endif
+    g_cta_force.store(ctas_per_mp, std::memory_order_relaxed);
+}
 void mv_sched(int r, int w) {
     g_sched_r.store(r, std::memory_order_relaxed);
     g_sched_w.store(w, std::memory_order_relaxed);

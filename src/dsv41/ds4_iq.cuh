@@ -149,6 +149,9 @@ void q8_tiles_force(int mode);
 void light_force(int mode);
 /// Test hook: the HIP token kernels' IQ1_M code table off (0) / on (1), -1 DS4_IQ1M_FAST.
 void iq1m_fast_force(int mode);
+/// Test hook (ds4_mm_bench): the token kernels' persistent grids on HIP (-1 DS4_IQ_PERSIST's, 0 off, 1 on) and their blocks a
+/// multiprocessor (0 the occupancy's).
+void persist_force(int mode, int ctas_per_mp);
 
 /// n rows of k values of a matrix of the type (ld bytes a row) as BF16 (bf16) or F16 bits, dst[n][k]: the chunked prompt path's
 /// dense GEMM operand.  false: a type not covered.

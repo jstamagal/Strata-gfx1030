@@ -163,6 +163,11 @@ void bench_dense(const Pack& p, const char* label, const std::string& name, cons
     float* dx = dev(x);
     float* dy = dev(std::vector<float>((size_t) maxT * t.rows, 0.0f));
     for (int T : Ts) {
+        if (T == Ts.front()) {   // one discarded pass: the first case after the host copies ran ~1.5 us slow (Q8_0 T=1, same kernel)
+            x3::MvJob j;
+            j.m = &m, j.xf = dx, j.xf_cs = (size_t) t.cols, j.y = dy, j.y_cs = (size_t) t.rows, j.ncol = T;
+            timed([&] { m.raw = dw + (size_t) (turn++ % copies) * cstride; gg::mv(&j, 1, s); }, s);
+        }
         x3::MvJob j;
         j.m = &m;
         j.xf = dx;
@@ -314,21 +319,45 @@ void bench_experts(const Pack& p, int layer, const std::vector<int>& Ts, cudaStr
                     CU(cudaMemcpy(h.data(), dh, h.size() * 4, cudaMemcpyDeviceToHost));
                     CU(cudaMemcpy(pt.data(), dpart, pt.size() * 4, cudaMemcpyDeviceToHost));
                 };
-                std::vector<float> h1, p1, h0, p0;
+                std::vector<float> h1, p1, h0, p0, hp, pp;
                 iq::iq1m_fast_force(1);
                 outs(h1, p1);
+                iq::persist_force(1, 0);   // (the persistent grid, with the code table)
+                outs(hp, pp);
+                iq::persist_force(-1, 0);
                 iq::iq1m_fast_force(0);
                 outs(h0, p0);
                 iq::iq1m_fast_force(-1);
                 if (std::memcmp(h1.data(), h0.data(), h1.size() * 4) || std::memcmp(p1.data(), p0.data(), p1.size() * 4)) {
                     ++fails;
-                    std::printf("CHECK FAIL experts layer %d T=%d share %d\n", layer, T, share);
+                    std::printf("CHECK FAIL experts layer %d T=%d share %d (code table)\n", layer, T, share);
                 }
+                if (std::memcmp(hp.data(), h0.data(), hp.size() * 4) || std::memcmp(pp.data(), p0.data(), pp.size() * 4)) {
+                    ++fails;
+                    std::printf("CHECK FAIL experts layer %d T=%d share %d (persistent grid)\n", layer, T, share);
+                }
+            }
+            std::string sw;
+            if (do_sweep) {   // table (t0 / t1) x persistent grid (full, or p<blocks a multiprocessor>, p0 = the occupancy's): gu+dn us
+                for (int f = 0; f < 2; ++f)
+                    for (int cta : {-1, 0, 1, 2, 4, 8}) {
+                        iq::iq1m_fast_force(f);
+                        iq::persist_force(cta < 0 ? 0 : 1, cta < 0 ? 0 : cta);
+                        const float g2 = timed(gu, s), d2 = timed(dn, s);
+                        char buf[64];
+                        if (cta < 0) std::snprintf(buf, sizeof buf, " t%d/full:%.1f+%.1f", f, g2 * 1e3, d2 * 1e3);
+                        else std::snprintf(buf, sizeof buf, " t%d/p%d:%.1f+%.1f", f, cta, g2 * 1e3, d2 * 1e3);
+                        sw += buf;
+                    }
+                iq::iq1m_fast_force(-1);
+                iq::persist_force(-1, 0);
+                a.grp_ptr = dgp;
             }
             std::printf("| L%d %s/%s/%s %s | %d | %d | %.1f | %.1f | %.1f | %.0f | %.0f%% | %.1f | %.1f | %.0f |\n", layer, tg.type.c_str(),
                         p.t.at(pre + "0.w3.weight").type.c_str(), td.type.c_str(), share ? "shared 6" : "distinct", T, ng,
                         wbytes / 1e6, mg * 1e3, md * 1e3, wbytes / ((mg + md) * 1e-3) / 1e9,
                         100.0 * wbytes / ((mg + md) * 1e-3) / 1e9 / bw_peak, fg * 1e3, fd * 1e3, wbytes / ((fg + fd) * 1e-3) / 1e9);
+            if (!sw.empty()) std::printf("  sweep gu+dn us:%s\n", sw.c_str());
             std::fflush(stdout);
             cudaFree(dgp), cudaFree(dgs), cudaFree(dge), cudaFree(dng);
         }
