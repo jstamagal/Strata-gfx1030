@@ -1,0 +1,76 @@
+strata: AMD community tuning (STRATA_AMD_COMMUNITY_TUNING=0 turns it off): on: community rocBLAS tables for gfx1030 are loaded when the running rocBLAS is exactly 5.4.0.ad84daa81c or 5.2.0.dabb6df2b98-dirty and STRATA_ROCBLAS_TUNING points at them (#3343/#3924); the simt2 QSA selector is the default (STRATA_SELECT_SIMT=0 or 1 overrides) (#3073); community-tested only
+strata: gfx103x (RDNA2): 34 speed switches on by default, proven and experimental (STRATA_GFX103X_DEFAULTS=0 turns all off, STRATA_GFX103X_EXPERIMENTAL=0 the experimental ones: PROMPT_F16 PA_DOT4 EXPERT_DOWN_L KV_PREFETCH SPLIT_MTP_BATCH TOPK_STREAM TOPK_AUTO KV_PF_RESIDENT MMVQ_ROW MMVQ_SET NORM_ROPE; a switch you set is kept): GDN_HEAD GDN_PP GDN_NOY PF_Q4_WIDE DQ8 HC_GATED16 PF_STREAM_ROUTED PF_DIRECT PF_NL PF_Q51 MMQ_RESIDENT_SORT_NE MMQ_KQ QUANT_GATHER SH_STREAM QFUSE HC_WIDE GR_NORM_FAST TSUM EXP_MODE HEAD_WIDE ROUTE_PLAN HEAD_SAMPLE PL_LOOKUP_STREAK HIP_PROMPT_F16 PA_DOT4 EXPERT_DOWN_L KV_PREFETCH SPLIT_MTP_BATCH TOPK_STREAM TOPK_AUTO KV_PF_RESIDENT MMVQ_ROW MMVQ_SET NORM_ROPE
+strata generate: native pack: /home/ronald_rump/Strata-data/packs/unsloth-IQ4_XS experts (largest blob 2.87 MB), token embedding IQ4_XS in mapped host memory (322 MiB, 0.1 s)
+strata generate: --trim-stage-weights needs a layer split across GPUs (ignored)
+strata generate: 1416 MiB of weights loaded from /home/ronald_rump/Strata-data/packs/unsloth-IQ4_XS in 0.5 s (303 canonical tensors skipped: served natively)
+strata generate: 301 native projection matrices, 2462.32 MiB of weights, in 0.8 s
+strata generate: control vector mode = project, dir = per-layer, layers 4..44 (41 steered)
+strata generate: PLE direct read probe: 136296 rows/s (fine)
+strata generate: the SSD is kept awake while rows are read: one page of the table after 100 ms without a read, until 60 s after the last request (STRATA_SSD_KEEPALIVE=0 turns it off)
+strata generate: --pipeline-windows 2 is off: it needs --serve
+strata generate: profile /home/ronald_rump/Strata_donttouch/data/expert-profile.bin: 24576 ranked pairs, built for 24576 slots
+strata generate: KV streaming: 65536 of 262144 cells per QSA layer in VRAM, the K/V in 3.09 GiB of pinned RAM
+strata generate: PLE on, table 320001536 rows of /mnt/nvme1/Strata-data/models/unsloth-UD31-IQ4_XS/unsloth/Qwen3.8-Flash-Next-GGUF/UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00004-of-00004.gguf
+strata mtp: draft layer loaded (Q2_0 S2), 837 MiB of VRAM (experts 675, dense 111), files read in 0.27 s (2927 MiB/s)
+strata generate: experimental native Q6_K head, 521472000 bytes, in 0.1 s
+strata generate: GPU 0: AMD Radeon Pro V620 (gfx1030)
+strata generate: experts via mmap (--mmap-experts; the GGUF shards in place, no experts.bin)
+strata generate: file tier (Linux defaults, the GGUF read in place): page-cached experts computed from the mapping (STRATA_COLD_OVERLAP=4), io prefetch with whole-blob preads on 8 I/O threads, the decode's read-ahead only while the page cache has room for it and it pays (STRATA_IO_PF_GATE=1); off: STRATA_COLD_OVERLAP=0, STRATA_IO_PREFETCH=0, STRATA_IO_PF_GATE=0
+strata generate: GPU host-callback thread started before host-core pinning
+strata generate: CPU pool tasks/phase: 15 (automatic), participating threads: 5
+strata generate: 4 pool workers on logical processors 1,2,3,4, the host thread on 0 (draining too) (--host-core first)
+strata generate: CPU workers on logical processors 1-4 (4 workers, one per physical core; host on 0)
+strata aux cpus: threads that are neither pool workers nor the host go to CPUs 16,5,6,7,8,9,10,11,12,13,14,15,21,22,23,24,25,26,27,28,29,30,31 (off at start; a request's aux_cpus=1 turns it on)
+strata prefill: no hipBLAS warm-up: the cards are of more than one architecture (it slows prompts there, #3204); the first prompt loads the libraries (STRATA_PREFILL_WARM=1 asks for it)
+strata mtp: 2-bit head (auto gfx1030 Q6_K) reserves 32485880 bytes before expert-cache sizing (STRATA_MTP_HEAD_PROXY=0 disables)
+strata prefill: HIP device 0 gfx1030 - STRATA_HIP_PROMPT_F16=1: the prompt's 16-bit GEMMs run FP16 in and out (rocBLAS is tuned only for that on gfx103x; not bit-identical to the default)
+strata generate: expert cache auto: 25.12 GiB free, 700 MiB reserved (+119 MiB for the draft head, +256 MiB for what is allocated after the cache) -> 10516 slots
+strata generate: expert cache 10536 slots, 24.06 GiB of VRAM; policy is
+strata generate: the GPU computes the experts in the cache; it rounds differently from the CPU,
+                 so a reply can differ slightly from a run without the cache (same quality:
+                 bench/results/2026-09-27-cache-parity).
+                 PROFILE, ranked by routing frequency, no eviction.
+strata generate: the profile fill asks for 256 pairs ahead (STRATA_FILL_AHEAD)
+strata generate: pre-filled 10536 of 10536 slots from the profile in 6.9 s (3742 MB/s); slot 0 verified
+strata generate: routing-aware prefetch on (the next layer's router, file tier)
+strata generate: R4 hit path ON - resident experts are computed on the GPU
+strata generate: 4 expert-pool workers + the host thread
+strata generate: session is up (engine 0.1.66)
+strata generate: sampling greedy
+strata generate: token graph hit path: 10536 resident experts, decided on the device
+FileExpertSource: allocating 34.36 GiB page-locked cache complement
+FileExpertSource: copied cache complement through layer 8/48 (5.39 GiB, 1 s)
+FileExpertSource: copied cache complement through layer 16/48 (11.40 GiB, 2 s)
+FileExpertSource: copied cache complement through layer 24/48 (17.68 GiB, 4 s)
+FileExpertSource: copied cache complement through layer 32/48 (24.15 GiB, 5 s)
+FileExpertSource: copied cache complement through layer 40/48 (29.46 GiB, 6 s)
+FileExpertSource: copied cache complement through layer 48/48 (34.36 GiB, 7 s)
+FileExpertSource: mapped pinned cache complement ready: resident 34.36 GiB, pinned 34.36 GiB in 8 s; page-locked and mapped
+FileExpertSource: 955 of the prompt path's 955 lendable slots keep their experts in RAM too
+strata generate: adaptive batch 160 of 160 experts a round: 0.47 GiB of pinned exchange buffers
+strata generate: resident RAM mode: 34.36 GiB of experts in RAM (page-locked), 10536 in the GPU cache; adaptive swaps exchange them with the GPU cache (no file reads)
+strata generate: prompt path borrows 955 cache slots (2.18 GiB)
+strata mtp: draft head over 40525 tokens (81.2 MiB)
+strata mtp: fitted 2-bit head over 40525 rows (auto gfx1030 Q6_K) (32485880 bytes); draft picks and tail probabilities may change; STRATA_MTP_HEAD_PROXY=0 disables
+strata: prompt kernels: MMQ gate/up products read the experts from their own blobs, no group copy (STRATA_PF_DIRECT=1)
+strata prefill: QSA layers: norm + rope in one pass on, attention gate in the attention epilogue off
+strata: STRATA_PA_DOT4: the prompt attention on v_dot4_i32_i8, 3 digits, on (gfx1030)
+strata: prompt kernels: IQ4_NL experts on the 256-row tiles (STRATA_PF_NL=1: MMQ's output bits)
+strata KV prefetch: 0 layer prefixes, single existing staging pool
+strata generate: 955 lent slots refilled in 173.1 ms
+strata generate: prefill 4006 tokens in 1 chunks, 5699.8 ms (702.8 tok/s); experts streamed 11450 (11450 by DMA, host 18.3 ms), resident 9237, on the CPU 0 (share 0.00); PLE 17.4 ms
+strata hc: CUDA0: the hyper-connection read runs as staged (the norm per token and stream, the down projection's activations staged ahead by cp.async); checked bit for bit against the plain read on this card (STRATA_HC_SPLIT=1 or 0 for the earlier ones)
+strata verify: STRATA_HEAD_WIDE=1: the output head keeps its activations in registers, the greedy pick and the finite check ride in its launch
+strata verify: STRATA_HEAD_SAMPLE=1: a sampled request's draws are nodes of the window's graph (no penalties, no logit bias; those sample after it as before)
+strata verify: window up to 8 tokens, 90.7 MiB of device buffers
+strata verify: capturing the 1-token window (800 MiB of VRAM free)
+strata verify: captured the 1-token window (upload no error, sync no error) in 221.9 ms
+strata verify: capturing the 3-token window (732 MiB of VRAM free)
+strata verify: captured the 3-token window (upload no error, sync no error) in 7.2 ms
+strata verify: capturing the 2-token window (726 MiB of VRAM free)
+strata verify: captured the 2-token window (upload no error, sync no error) in 14.7 ms
+strata verify: capturing the 8-token window (720 MiB of VRAM free)
+strata verify: captured the 8-token window (upload no error, sync no error) in 72.2 ms
+strata generate: position 4146, 140 tokens, 64 rounds
+strata generate: position 4266, 260 tokens, 128 rounds
+strata generate: position 4401, 395 tokens, 192 rounds
