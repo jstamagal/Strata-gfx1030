@@ -3879,6 +3879,8 @@ def verify_sha256(s: Path, size: int, sha: str, own: bool = False, repair=None, 
             fail(f"{s.name} is {have:,} bytes; the published file is {size:,}",
                  "it may be cut short or another version; your file was left as it is. Copy the whole published file into the folder")
         fail(f"{s.name} is {have:,} bytes, not {size:,}", "delete it and run setup again (the download restarts)")
+    if os.environ.get("STRATA_SKIP_SHA256") == "1":   # the same switch as the engine archive's: size checked, no hashing
+        return
     say(f"  checking {s.name} (SHA-256, {size / 1e9:.1f} GB) ...")
     digest = _hash_file(s, size)
     server_same = False                                # the repair read the whole file from the server and found no block that differs

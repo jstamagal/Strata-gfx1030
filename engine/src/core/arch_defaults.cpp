@@ -102,6 +102,40 @@ std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gc
             {"STRATA_HEAD_SAMPLE", "1"},           // sampled draws as nodes of the window graph: bitwise
             {"STRATA_PL_LOOKUP_STREAK", "12"},     // a copied stretch stays on lookup windows: same answers; copy-heavy text +70%
         };
+        // OWNER-TUNED: the GPU-kernel switches the owner's 18 Qwen3.8 configs on 2x V620 share (engine 0.1.66, build b8c216dfc) that the two
+        // halves above do not set, generated from those configs (not typed); CPU / SSD / RAM / two-GPU switches are not here (per PC).  STRATA_GFX103X_OWNER=0 turns only these off.
+        const char* own103 = std::getenv("STRATA_GFX103X_OWNER");
+        if (!(own103 != nullptr && own103[0] == '0')) {
+          const std::pair<const char*, const char*> own[] = {
+            {"STRATA_DENSE_MMQ", "0"},
+            {"STRATA_GDN_CHUNKED", "0"},
+            {"STRATA_SELECT_SIMT", "1"},
+            {"STRATA_GDN_CONVL2", "1"},
+            {"STRATA_HIP_MTP_PRIORITY", "1"},
+            {"STRATA_PL_EARLY_CHAIN", "1"},
+            {"STRATA_ATTN_MERGE_V2", "1"},
+            {"STRATA_HC_DOWNINJ", "1"},
+            {"STRATA_NODE_FUSE", "1"},
+            {"STRATA_HC_WIDE8", "1"},
+            {"STRATA_HC_UP_TSUM", "1"},
+            {"STRATA_MTP_FUSE", "1"},
+            {"STRATA_EXP_IQ2S", "1"},
+            {"STRATA_PL_LOOKUP_RESYNC", "1"},
+            {"STRATA_PF_SIDE_STREAM", "1"},
+            {"STRATA_PF_NOWIDEN", "1"},
+            {"STRATA_PF_IQ_TJ", "20"},
+            {"STRATA_PF_Q2", "1"},
+            {"STRATA_PF_NL_TJ", "20"},
+            {"STRATA_PF_NL_PERM", "1"},
+            {"STRATA_HC_DOWNSK", "8"},
+            {"STRATA_HC_UPMIX16", "1"},
+            {"STRATA_IDX_PAIR", "1"},
+            {"STRATA_QSA_GATE_Q8", "1"},
+            {"STRATA_PF_IQ2S", "1"},
+            {"STRATA_PF_IQ3", "1"},
+          };
+          for (const auto& kv : own) t.emplace_back(kv.first, kv.second);
+        }
         const char* exp103 = std::getenv("STRATA_GFX103X_EXPERIMENTAL");
         if (exp103 != nullptr && exp103[0] == '0') return t;
         // EXPERIMENTAL: on, and measured faster on that box, but either rounding-level (not bitwise) or checked on fewer
