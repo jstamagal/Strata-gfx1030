@@ -250,8 +250,8 @@ template <typename T, int vdr> static __device__ __forceinline__ T vec_dot_q8_0_
 
 #pragma unroll
     for (int i = 0; i < vdr; ++i) {
-        // SIMD dot product of quantized values
-        sumi = ggml_cuda_dp4a(v[i], u[i], sumi);
+        // Owner dfb9b770b: the zero chain head uses VOP3P on RDNA2.
+        sumi = ggml_cuda_dp4a_z(v[i], u[i], sumi);
     }
 
     return d8_0*d8_1 * ((T) sumi);
@@ -294,8 +294,8 @@ template <int vdr> static __device__ __forceinline__ float vec_dot_q8_0_16_q8_1_
 
 #pragma unroll
         for (int i = i0; i < i0 + QI8_0/2; ++i) {
-            // SIMD dot product of quantized values
-            sumi = ggml_cuda_dp4a(v[i], u[i], sumi);
+            // Owner a508a95b9: the zero chain head uses VOP3P on RDNA2.
+            sumi = ggml_cuda_dp4a_z(v[i], u[i], sumi);
         }
 
         sumf += d8_0[i0/(QI8_0/2)]*sumi;
@@ -501,6 +501,17 @@ static __device__ __forceinline__ float vec_dot_q3_K_q8_1_impl_mmq(
     return d3*d8 * sumi;
 }
 
+// scale * dot-sum for the K-quant MMQ and MMVQ paths. The integer product is exact in fp32 (a scale
+// of at most 8 bits times a dot sum below 2^17), and on AMD v_mul_lo_u32 is quarter rate while the
+// float multiply is full rate, so do it in float there. Same result on both paths.
+static __device__ __forceinline__ float ggml_cuda_mmq_scale_sumi(const int sc, const int sumi) {
+#ifdef GGML_USE_HIP
+    return (float) sc * (float) sumi;
+#else
+    return (float) (sc * sumi);
+#endif // GGML_USE_HIP
+}
+
 #define VDR_Q4_K_Q8_1_MMVQ 2
 #define VDR_Q4_K_Q8_1_MMQ  8
 
@@ -520,8 +531,8 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1_impl_vmmq(
         const int dot1 = ggml_cuda_dp4a(v1i, u[2*i+1], ggml_cuda_dp4a(v0i, u[2*i+0], 0)); // SIMD dot product
         const int dot2 = ggml_cuda_dp4a(0x01010101, u[2*i+1], ggml_cuda_dp4a(0x01010101, u[2*i+0], 0)); // sum of u
 
-        sumf_d += d8[i] * (dot1 * sc[i]);
-        sumf_m += d8[i] * (dot2 * m[i]);  // multiply constant part of q4_K with sum of q8_1 values
+        sumf_d += d8[i] * ggml_cuda_mmq_scale_sumi(sc[i], dot1);
+        sumf_m += d8[i] * ggml_cuda_mmq_scale_sumi(m[i], dot2);  // multiply constant part of q4_K with sum of q8_1 values
     }
 
     const float2 dm4f = __half22float2(dm4);
@@ -548,7 +559,7 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1_impl_mmq(
 
         const float2 ds8f = __half22float2(ds8[i]);
 
-        sumf_d += ds8f.x * (sc[i] * sumi_d);
+        sumf_d += ds8f.x * ggml_cuda_mmq_scale_sumi(sc[i], sumi_d);
         sumf_m += ds8f.y *   m[i]; // sum of q8_1 block * q4_K min val
     }
 
@@ -582,8 +593,8 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_vmmq(
         const int dot1 = ggml_cuda_dp4a(v0i, u[2*i+0], ggml_cuda_dp4a(v1i, u[2*i+1], 0)); // SIMD dot product
         const int dot2 = ggml_cuda_dp4a(0x01010101, u[2*i+0], ggml_cuda_dp4a(0x01010101, u[2*i+1], 0)); // sum of u
 
-        sumf_d += d8[i] * (dot1 * sc[i]);
-        sumf_m += d8[i] * (dot2 * m[i]);
+        sumf_d += d8[i] * ggml_cuda_mmq_scale_sumi(sc[i], dot1);
+        sumf_m += d8[i] * ggml_cuda_mmq_scale_sumi(m[i], dot2);
 
     }
 
@@ -611,7 +622,7 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_mmq(
 
         const float2 ds8f = __half22float2(ds8[i]);
 
-        sumf_d += ds8f.x * (sc[i] * sumi_d);
+        sumf_d += ds8f.x * ggml_cuda_mmq_scale_sumi(sc[i], sumi_d);
         sumf_m += ds8f.y *   m[i]; // sum of q8_1 block * q4_K min val
     }
 
@@ -640,7 +651,7 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1_impl_mmvq(
 
         const int vi = __vsubss4((vil | vih), 0x20202020); // vi = (vil | vih) - 32
 
-        sumf += d8[i] * (ggml_cuda_dp4a(vi, u[i], 0) * sc); // SIMD dot product
+        sumf += d8[i] * ggml_cuda_mmq_scale_sumi(sc, ggml_cuda_dp4a(vi, u[i], 0)); // SIMD dot product
     }
 
     return d*sumf;
@@ -669,11 +680,68 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1_impl_mmq(
             sumi_d.y = ggml_cuda_dp4a(v[2*i+5], u[2*i+5], sumi_d.y); // SIMD dot product
         }
 
-        sumf_d += d8[i0/4] * (sc_reg[i0/2+0]*sumi_d.x + sc_reg[i0/2+1]*sumi_d.y);
+        sumf_d += d8[i0/4] * (ggml_cuda_mmq_scale_sumi(sc_reg[i0/2+0], sumi_d.x) + ggml_cuda_mmq_scale_sumi(sc_reg[i0/2+1], sumi_d.y));
     }
 
     return d6 * sumf_d;
 }
+
+#if defined(GGML_CUDA_MMQ_Q8K) && defined(GGML_USE_HIP)
+// Owner 446f6881e: integer sub-block scales with a common activation scale.
+static __device__ __forceinline__ int ggml_cuda_mad_scale(const int a, const int b, const int c) {
+    return __mul24(a, b) + c;
+}
+
+static __device__ __forceinline__ void vec_dot_q4_K_q8_K_impl_mmq(
+    const int * __restrict__ v, const int * __restrict__ u, const uint8_t * __restrict__ sc,
+    const uint8_t * __restrict__ m, const int16_t * __restrict__ bs, int & sumi, int & summ) {
+#pragma unroll
+    for (int i = 0; i < QR4_K*VDR_Q4_K_Q8_1_MMQ/QI8_1; ++i) {
+        int sumi_d = 0;
+#pragma unroll
+        for (int j = 0; j < QI8_1; ++j) {
+            sumi_d = ggml_cuda_dp4a((v[j] >> (4*i)) & 0x0F0F0F0F, u[i*QI8_1 + j], sumi_d);
+        }
+        sumi = ggml_cuda_mad_scale(sc[i], sumi_d, sumi);
+        summ = ggml_cuda_mad_scale( m[i],  bs[i], summ);
+    }
+}
+
+static __device__ __forceinline__ void vec_dot_q5_K_q8_K_impl_mmq(
+    const int * __restrict__ v, const int * __restrict__ u, const uint8_t * __restrict__ sc,
+    const uint8_t * __restrict__ m, const int16_t * __restrict__ bs, int & sumi, int & summ) {
+#pragma unroll
+    for (int i = 0; i < QR5_K*VDR_Q5_K_Q8_1_MMQ/QI8_1; ++i) {
+        int sumi_d = 0;
+#pragma unroll
+        for (int j = 0; j < QI8_1; ++j) {
+            sumi_d = ggml_cuda_dp4a(v[i*QI8_1 + j], u[i*QI8_1 + j], sumi_d);
+        }
+        sumi = ggml_cuda_mad_scale(sc[i], sumi_d, sumi);
+        summ = ggml_cuda_mad_scale( m[i],  bs[i], summ);
+    }
+}
+
+static __device__ __forceinline__ void vec_dot_q6_K_q8_K_impl_mmq(
+    const int * __restrict__ v, const int * __restrict__ u, const int8_t * __restrict__ sc, int & sumi) {
+    const int      sc_packed = get_int_b4(sc, 0);
+    const int8_t * sc_reg    = (const int8_t *) &sc_packed;
+#pragma unroll
+    for (int i0 = 0; i0 < VDR_Q6_K_Q8_1_MMQ; i0 += 4) {
+        int2 sumi_d = {0, 0};
+#pragma unroll
+        for (int i = i0; i < i0 + 2; ++i) {
+            // Owner 4d623c1f6: VOP3P only for the zero chain heads.
+            sumi_d.x = ggml_cuda_dp4a_z(v[2*i+0], u[2*i+0], sumi_d.x);
+            sumi_d.x = ggml_cuda_dp4a_z(v[2*i+1], u[2*i+1], sumi_d.x);
+            sumi_d.y = ggml_cuda_dp4a_z(v[2*i+4], u[2*i+4], sumi_d.y);
+            sumi_d.y = ggml_cuda_dp4a_z(v[2*i+5], u[2*i+5], sumi_d.y);
+        }
+        sumi = ggml_cuda_mad_scale(sc_reg[i0/2+0], sumi_d.x, sumi);
+        sumi = ggml_cuda_mad_scale(sc_reg[i0/2+1], sumi_d.y, sumi);
+    }
+}
+#endif
 
 static __device__ __forceinline__ float vec_dot_q1_0_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {

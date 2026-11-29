@@ -1121,7 +1121,8 @@ float* upload_f32(const strata::TensorInfo& t, const uint8_t* src) {
     return d;
 }
 
-// ggml's quantizer (ggml-base, linked for the CPU pool): the dense requantization of STRATA_Q36_DENSE_Q
+#if defined(STRATA_Q36_GGML_QUANT)
+// ggml's quantizer (ggml-base, linked when the build has ggml): the dense requantization of STRATA_Q36_DENSE_Q
 extern "C" size_t ggml_quantize_chunk(int type, const float* src, void* dst, int64_t start, int64_t nrows, int64_t n_per_row,
                                       const float* imatrix);
 
@@ -1148,6 +1149,7 @@ std::vector<uint8_t> requant_q8_0(const uint8_t* src, int n_in, int n_out, int t
     for (auto& x : th) x.join();
     return out;
 }
+#endif
 
 /// `dev_of` (a layer split): the device of each layer, the MTP block's at [n_layers] (the last device, which also holds
 /// the head); empty = the current device for everything.
@@ -1218,7 +1220,16 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
             std::fprintf(stderr, "strata-q36: %s is %s, which the native MMVQ does not take\n", name.c_str(), t->type_name());
             std::exit(1);
         }
+#if defined(STRATA_Q36_GGML_QUANT)
         static const int dense_q = std::getenv("STRATA_Q36_DENSE_Q") ? std::atoi(std::getenv("STRATA_Q36_DENSE_Q")) : 0;
+#else
+        static const int dense_q = [] {
+            if (std::getenv("STRATA_Q36_DENSE_Q"))
+                std::fprintf(stderr, "strata-q36: STRATA_Q36_DENSE_Q ignored: this build has no ggml (its requantizer)\n");
+            return 0;
+        }();
+#endif
+#if defined(STRATA_Q36_GGML_QUANT)
         if (dense_q > 0 && w.type == 8 && name != "output.weight" && w.n_in % 256 == 0 && K::native_mmvq_supported(dense_q) &&
             row_bytes(dense_q, w.n_in) > 0) {
             const std::vector<uint8_t> rq = requant_q8_0(src, w.n_in, w.n_out, dense_q);
@@ -1230,6 +1241,9 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
             w.type = dense_q;
             return w;
         }
+#else
+        (void) dense_q;
+#endif
         const uint64_t nb = strata::tensor_payload_bytes(*t);
         uint8_t* d = nullptr;
         CK(cudaMalloc(&d, nb));

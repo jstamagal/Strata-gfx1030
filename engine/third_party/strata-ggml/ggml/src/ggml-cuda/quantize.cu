@@ -555,6 +555,70 @@ static __global__ void quantize_mmq_q8_1(
     GGML_UNUSED(n_expert_used);
 }
 
+#if defined(GGML_CUDA_MMQ_Q8K) && defined(GGML_USE_HIP)
+// Owner 446f6881e: eight values/thread, one fp32 scale per 128 and int16 sums per 32.
+template <bool scatter>
+static __global__ void quantize_mmq_q8_K(
+        const float * __restrict__ x, const int32_t * __restrict__ ids, void * __restrict__ vy,
+        const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
+        const int64_t ne0, const int ne1, const int ne2, const int n_expert_used) {
+    constexpr int vals_per_thread = 8;
+    const int64_t i0 = ((int64_t) blockDim.x*blockIdx.y + threadIdx.x)*vals_per_thread;
+    if (i0 >= ne0) return;
+    ggml_cuda_pdl_sync();
+    int64_t base_idx;
+    if constexpr (scatter) base_idx = (int64_t) blockIdx.x*s02;
+    else {
+        const int64_t i2 = blockIdx.z % ne2, i3 = blockIdx.z / ne2;
+        const int64_t i01 = ids ? ids[blockIdx.x] : blockIdx.x;
+        base_idx = i3*s03 + i2*s02 + i01*s01;
+    }
+    const float4 * x4 = (const float4 *) x;
+    block_q8_1_mmq * y = (block_q8_1_mmq *) vy;
+    const int64_t k_block = i0/QK8_1_MMQ, iqs = i0%QK8_1_MMQ;
+    float4 xi[2] = {make_float4(0,0,0,0), make_float4(0,0,0,0)};
+    if (i0 < ne00) { xi[0] = x4[(base_idx+i0)/4]; xi[1] = x4[(base_idx+i0)/4+1]; }
+    float amax = fabsf(xi[0].x);
+    amax = fmaxf(amax, fabsf(xi[0].y)); amax = fmaxf(amax, fabsf(xi[0].z)); amax = fmaxf(amax, fabsf(xi[0].w));
+    amax = fmaxf(amax, fabsf(xi[1].x)); amax = fmaxf(amax, fabsf(xi[1].y));
+    amax = fmaxf(amax, fabsf(xi[1].z)); amax = fmaxf(amax, fabsf(xi[1].w));
+#pragma unroll
+    for (int offset = GGML_CUDA_MMQ_Q8K_BLOCK/vals_per_thread/2; offset > 0; offset >>= 1)
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
+    const float d = amax/127.0f, d_inv = amax > 0.0f ? 127.0f/amax : 0.0f;
+    char4 q[2];
+    q[0].x = roundf(xi[0].x*d_inv); q[0].y = roundf(xi[0].y*d_inv);
+    q[0].z = roundf(xi[0].z*d_inv); q[0].w = roundf(xi[0].w*d_inv);
+    q[1].x = roundf(xi[1].x*d_inv); q[1].y = roundf(xi[1].y*d_inv);
+    q[1].z = roundf(xi[1].z*d_inv); q[1].w = roundf(xi[1].w*d_inv);
+    int bsum = q[0].x+q[0].y+q[0].z+q[0].w+q[1].x+q[1].y+q[1].z+q[1].w;
+#pragma unroll
+    for (int offset = QK8_1/vals_per_thread/2; offset > 0; offset >>= 1)
+        bsum += __shfl_xor_sync(0xFFFFFFFF, bsum, offset, WARP_SIZE);
+    const int nwrite = scatter ? n_expert_used : 1;
+    for (int slot = 0; slot < nwrite; ++slot) {
+        int64_t ib;
+        if constexpr (scatter) ib = k_block*ne1 + ids[(int64_t) blockIdx.x*n_expert_used+slot];
+        else ib = blockIdx.z*((int64_t) ne1*(ne0/QK8_1_MMQ)) + k_block*ne1 + blockIdx.x;
+        char4 * yqs4 = (char4 *) y[ib].qs;
+        yqs4[iqs/4] = q[0]; yqs4[iqs/4+1] = q[1];
+        if (iqs%QK8_1 == 0) y[ib].dk.bs[iqs/QK8_1] = bsum;
+        if (iqs == 0) { y[ib].dk.d = d; y[ib].d4[3] = 0.0f; } // deterministic unused metadata padding
+    }
+}
+// Strata's native IQ prompt tiles share DK's quantizer, not the vendor IQ MMQ
+// dot callback. Keep their layout selection out of the generic ggml IQ dispatch.
+void strata_quantize_mmq_iq_q8k_cuda(const float* x, const int32_t* ids, void* vy,
+        int64_t cols, int64_t ld, int64_t rows, int k_used, bool scatter, cudaStream_t stream) {
+    GGML_ASSERT(cols % 256 == 0);
+    const int64_t ne0 = (cols+511)/512*512;
+    const dim3 grid(rows, (ne0+8*CUDA_QUANTIZE_BLOCK_SIZE_MMQ-1)/(8*CUDA_QUANTIZE_BLOCK_SIZE_MMQ), 1);
+    const dim3 block(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
+    if (scatter) quantize_mmq_q8_K<true><<<grid, block, 0, stream>>>(x, ids, vy, cols, 0, ld, 0, ne0, rows*k_used, 1, k_used);
+    else quantize_mmq_q8_K<false><<<grid, block, 0, stream>>>(x, ids, vy, cols, ld, rows*ld, rows*ld, ne0, rows, 1, 0);
+}
+#endif
+
 void quantize_row_q8_1_cuda(
         const float * x, const int32_t * ids, void * vy, const ggml_type type_src0,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
@@ -583,7 +647,7 @@ void quantize_mmq_q8_1_cuda(
     const int64_t block_num_y = (ne0 + 4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1) / (4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ);
     const dim3 num_blocks(ne1, block_num_y, ne2*ne3);
     const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
-    switch (mmq_get_q8_1_ds_layout(type_src0)) {
+    switch (mmq_get_q8_1_ds_layout(type_src0, ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
         case MMQ_Q8_1_DS_LAYOUT_D4:
             quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_D4, false>
                 <<<num_blocks, block_size, 0, stream>>>(x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2, /*n_expert_used=*/0);
@@ -596,6 +660,13 @@ void quantize_mmq_q8_1_cuda(
             quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_D2S6, false>
                 <<<num_blocks, block_size, 0, stream>>>(x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2, /*n_expert_used=*/0);
             break;
+#if defined(GGML_CUDA_MMQ_Q8K) && defined(GGML_USE_HIP)
+        case MMQ_Q8_1_DS_LAYOUT_DK: {
+            GGML_ASSERT(ne00 % 8 == 0);
+            const dim3 grid(ne1, (ne0+8*CUDA_QUANTIZE_BLOCK_SIZE_MMQ-1)/(8*CUDA_QUANTIZE_BLOCK_SIZE_MMQ), ne2*ne3);
+            quantize_mmq_q8_K<false><<<grid, block_size, 0, stream>>>(x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2, 0);
+        } break;
+#endif
         default:
             GGML_ABORT("fatal error");
             break;
@@ -613,7 +684,7 @@ void quantize_scatter_mmq_q8_1_cuda(
     const int64_t block_num_y = (ne0 + 4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1) / (4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ);
     const dim3 num_blocks(n_tokens, block_num_y, 1);
     const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
-    switch (mmq_get_q8_1_ds_layout(type_src0)) {
+    switch (mmq_get_q8_1_ds_layout(type_src0, ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
         case MMQ_Q8_1_DS_LAYOUT_D4:
             quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_D4, true><<<num_blocks, block_size, 0, stream>>>(
                 x, ids_src1_inv, vy, ne00, /*s01=*/0, /*s02=*/stride_token, /*s03=*/0, ne0, /*ne1=*/(int) nrows_dst, /*ne2=*/1, n_expert_used);
@@ -626,6 +697,13 @@ void quantize_scatter_mmq_q8_1_cuda(
             quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_D2S6, true><<<num_blocks, block_size, 0, stream>>>(
                 x, ids_src1_inv, vy, ne00, /*s01=*/0, /*s02=*/stride_token, /*s03=*/0, ne0, /*ne1=*/(int) nrows_dst, /*ne2=*/1, n_expert_used);
             break;
+#if defined(GGML_CUDA_MMQ_Q8K) && defined(GGML_USE_HIP)
+        case MMQ_Q8_1_DS_LAYOUT_DK: {
+            GGML_ASSERT(ne00 % 8 == 0);
+            const dim3 grid(n_tokens, (ne0+8*CUDA_QUANTIZE_BLOCK_SIZE_MMQ-1)/(8*CUDA_QUANTIZE_BLOCK_SIZE_MMQ), 1);
+            quantize_mmq_q8_K<true><<<grid, block_size, 0, stream>>>(x, ids_src1_inv, vy, ne00, 0, stride_token, 0, ne0, nrows_dst, 1, n_expert_used);
+        } break;
+#endif
         default:
             GGML_ABORT("fatal error");
             break;
