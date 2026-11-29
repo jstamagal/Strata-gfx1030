@@ -77,15 +77,25 @@ class TestInklingDialect(unittest.TestCase):
         calls = [ev.call for ev in events if ev.kind == "tool_call" and ev.call is not None]
         self.assertEqual([c.arguments["path"] for c in calls], ["a.py", "b.py"])
 
-    def test_no_thinking_mode_always_off(self):
-        # Inkling-2-Mini has no thinking mode: default is off ("none") and every input normalizes to "none"
-        for level in (None, "", "none", "off", "minimal", "low", "medium", "high", "max", "xhigh", 0.0, 0.9):
+    def test_effort_levels_and_words_pass_through(self):
+        # Inkling-2-Mini's template takes a level in [0.0, 0.99] or one of its effort_map words; default "none" (level 0)
+        for level in (None, "", "none", "off", 0, 0.0, "0", False, "bogus", -1):
             self.assertEqual(inkling_dialect.normalize_effort(level), "none")
+        for level in ("minimal", "low", "medium", "high", "xhigh", "max"):
+            self.assertEqual(inkling_dialect.normalize_effort(level), level)
+        self.assertEqual(inkling_dialect.normalize_effort("0.3"), 0.3)
+        self.assertEqual(inkling_dialect.normalize_effort(0.3), 0.3)
+        self.assertEqual(inkling_dialect.normalize_effort(1.5), 0.99)
         self.assertEqual(inkling_dialect.template_kwargs({}), {"enable_thinking": False, "reasoning_effort": "none"})
-        for level in ("none", "minimal", "low", "medium", "high", "max"):
-            got = inkling_dialect.template_kwargs({"reasoning_effort": level})
-            self.assertEqual(got, {"enable_thinking": False, "reasoning_effort": "none"})
-        self.assertEqual(inkling_dialect.template_kwargs({"enable_thinking": True, "thinking_mode": "high"}), {"enable_thinking": False, "reasoning_effort": "none"})
+        self.assertEqual(inkling_dialect.template_kwargs({"reasoning_effort": "0.3", "thinking_mode": "x"}),
+                         {"enable_thinking": False, "reasoning_effort": 0.3})
+        from serve.server_parts.http_api import clean_shared_defaults
+        self.assertEqual(clean_shared_defaults({"reasoning_effort": "0.3"}, inkling=True), {"reasoning_effort": 0.3})
+        self.assertEqual(clean_shared_defaults({"reasoning_effort": "medium"}, inkling=True), {"reasoning_effort": "medium"})
+        with self.assertRaises(ValueError):
+            clean_shared_defaults({"reasoning_effort": "bogus"}, inkling=True)
+        with self.assertRaises(ValueError):
+            clean_shared_defaults({"reasoning_effort": "0.3"})          # a Qwen server keeps its words
 
     def test_chat_template_empty_kwargs_forces_effort_zero_and_caps_no_reasoning(self):
         import tempfile

@@ -396,24 +396,37 @@ def translate(text: str) -> str:
     return InklingDialect().feed(text, final=True)
 
 
-# ---- thinking mode: Inkling-2-Mini has NO thinking mode (default is off / "none", and that's it) ----
+# ---- thinking effort: Inkling-2-Mini's chat_template.jinja takes a level in [0.0, 0.99] or one of its words (effort_map) ----
+# The template writes "Thinking effort level: <n>" for it.  Default "none" (level 0), as before; a level or word is passed through.
 DEFAULT_EFFORT = "none"
+TEMPLATE_WORDS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")     # the template's effort_map keys
 EFFORT = {
     "none": "none", "off": "none", "no_think": "none", "disabled": "none", "false": "none", "0": "none", "0.0": "none",
+    **{w: w for w in TEMPLATE_WORDS},
 }
 
 
-def normalize_effort(value=None) -> str:
-    """Inkling-2-Mini has no thinking mode: always normalizes to `"none"` (`Thinking effort level: 0`)."""
-    return DEFAULT_EFFORT
+def normalize_effort(value=None):
+    """A client's or the config's effort -> what the template takes: a number in [0.0, 0.99] (0 -> "none"), or one of its words;
+    anything else -> "none"."""
+    if value is None or value is False or value == "":
+        return DEFAULT_EFFORT
+    if not isinstance(value, bool):
+        try:
+            num = float(value)
+        except (TypeError, ValueError):
+            num = None
+        if num is not None:
+            return DEFAULT_EFFORT if num <= 0.0 else min(num, 0.99)
+    return EFFORT.get(str(value).strip().lower(), DEFAULT_EFFORT)
 
 
 def template_kwargs(kwargs: dict) -> dict:
-    """Normalize kwargs for Inkling-2-Mini's chat_template.jinja: always enforces thinking off (`reasoning_effort="none"`)."""
+    """Normalize kwargs for Inkling-2-Mini's chat_template.jinja: `reasoning_effort` as the template takes it (normalize_effort)."""
     out = dict(kwargs)
     out.pop("thinking_mode", None)
     out["enable_thinking"] = False
-    out["reasoning_effort"] = DEFAULT_EFFORT
+    out["reasoning_effort"] = normalize_effort(kwargs.get("reasoning_effort"))
     return out
 
 
