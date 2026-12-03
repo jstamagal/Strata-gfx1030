@@ -35,11 +35,11 @@ test('the run config says it is Hy4-Flash by its arch or its program', () => {
   assert.equal(isHy4Family('qwen'), false);
 });
 
-test('the catalog lists Hy4-Flash as a group of its own, with no KV choice and pictures on', () => {
+test('the catalog lists Hy4-Flash as a group of its own with SQ-128 first, no KV choice, and pictures on', () => {
   const groups = catalog.nativeCatalogModels(FAMILIES);
   const hy4 = groups.find(g => g.family === 'hy4-flash');
   assert.ok(hy4, 'the group exists (a family nobody whitelisted used to be dropped)');
-  assert.deepEqual(hy4.sizes.map(s => s.model), ['SQ-64', 'SQ-128']);
+  assert.deepEqual(hy4.sizes.map(s => s.model), ['SQ-128', 'SQ-64']);
   assert.equal(hy4.sizes[0].sourceFamily, 'hy4-flash');
   assert.equal(hy4.images, true, 'images are on by default (owner, 2026-11-19)');
   assert.equal(catalog.hasKvChoice('hy4-flash'), false);
@@ -150,7 +150,7 @@ test('Hy4-Flash on-demand Vision fetch, Step 4 tune() vision preservation, and U
   assert.match(bridge, /known\.vision === false && vision === true/);
   assert.match(bridge, /isHy4Route = route\.kind === 'local' && \/\^hy4-flash\/i\.test/);
   assert.match(composer, /hy4Efforts = \['Off', 'High', 'Max'\]/);
-  assert.match(composer, /isHy4Active[\s\S]*'High' : 'Medium'/);
+  assert.match(composer, /isHy4Active[\s\S]*'High' : isInklingActive \? 'Low' : 'Medium'/);
   assert.match(models, /isHy4Selected = selectedFamily\?\.family === HY4_FAMILY/);
   assert.match(models, /!isHy4Selected \? <NativeTuneBadge/);
   assert.match(models, /!isHy4Selected \? <Btn icon="gauge"/);

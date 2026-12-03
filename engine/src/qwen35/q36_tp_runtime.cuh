@@ -169,7 +169,7 @@ void Engine::tp_init(const Model& a, const Model& b, int context, int chunk, int
         auto log_mat = [&](const char* label, const Mat& w, size_t layer) {
             if (w.d && (w.type == 12 || w.type == 13 || w.type == 23)) std::fprintf(stderr,
                 "strata-q36 TP_MMVQ_TRACE layer %zu %s %s: %d x %d, %.3f MiB weights\n",
-                layer, label, strata::ggml_type_name((uint32_t)w.type), w.n_in, w.n_out,
+                layer, label, strata::gguf_type_name((uint32_t)w.type), w.n_in, w.n_out,
                 (double)(row_bytes(w.type, w.n_in) * (size_t)w.n_out) / 1048576.);
         };
         for (size_t li = 0; li < tm.layers.size(); ++li) {
