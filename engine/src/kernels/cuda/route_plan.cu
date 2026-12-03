@@ -668,10 +668,12 @@ void native_route_plan(const float* logits, int32_t* ids, float* weights, int n_
                        int32_t* plan, long long capx, uint32_t* plan_err, void* stream) {
     if (!stream || !logits || !ids || !weights || !res_layer || !plan || n_tok < 1 || n_tok > 8 || capx < (long long) n_tok * 10)
         throw std::invalid_argument("native_route_plan: needs a stream, device buffers and 1..8 tokens");
+#if defined(__HIPCC__)
     if (route_plan_fast())   // STRATA_T1_DIET (8)
         route_plan_dpp_kernel<<<1, dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(
             logits, ids, weights, n_tok, res_layer, n_expert, cache_base, slot_off, blob, plan, capx, plan_err);
     else
+#endif
     route_plan_kernel<<<1, dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(
         logits, ids, weights, n_tok, res_layer, n_expert, cache_base, slot_off, blob, plan, capx, plan_err);
     const cudaError_t e = cudaGetLastError();

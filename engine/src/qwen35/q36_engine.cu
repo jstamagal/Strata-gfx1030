@@ -1121,7 +1121,8 @@ float* upload_f32(const strata::TensorInfo& t, const uint8_t* src) {
     return d;
 }
 
-// ggml's quantizer (ggml-base, linked for the CPU pool): the dense requantization of STRATA_Q36_DENSE_Q
+#if defined(STRATA_Q36_GGML_QUANT)
+// ggml's quantizer (ggml-base, where the build has it): the dense requantization of STRATA_Q36_DENSE_Q
 extern "C" size_t ggml_quantize_chunk(int type, const float* src, void* dst, int64_t start, int64_t nrows, int64_t n_per_row,
                                       const float* imatrix);
 
@@ -1148,6 +1149,7 @@ std::vector<uint8_t> requant_q8_0(const uint8_t* src, int n_in, int n_out, int t
     for (auto& x : th) x.join();
     return out;
 }
+#endif
 
 /// `dev_of` (a layer split): the device of each layer, the MTP block's at [n_layers] (the last device, which also holds
 /// the head); empty = the current device for everything.
@@ -1219,6 +1221,11 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
             std::exit(1);
         }
         static const int dense_q = std::getenv("STRATA_Q36_DENSE_Q") ? std::atoi(std::getenv("STRATA_Q36_DENSE_Q")) : 0;
+#if !defined(STRATA_Q36_GGML_QUANT)
+        static const bool dense_q_note = dense_q > 0 &&
+            std::fprintf(stderr, "strata-q36: STRATA_Q36_DENSE_Q is ignored: this build has no ggml quantizer\n") > 0;
+        (void) dense_q_note;
+#else
         if (dense_q > 0 && w.type == 8 && name != "output.weight" && w.n_in % 256 == 0 && K::native_mmvq_supported(dense_q) &&
             row_bytes(dense_q, w.n_in) > 0) {
             const std::vector<uint8_t> rq = requant_q8_0(src, w.n_in, w.n_out, dense_q);
@@ -1230,6 +1237,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
             w.type = dense_q;
             return w;
         }
+#endif
         const uint64_t nb = strata::tensor_payload_bytes(*t);
         uint8_t* d = nullptr;
         CK(cudaMalloc(&d, nb));
@@ -3126,9 +3134,11 @@ struct Engine {
                         if (tp && (tp_attn_rows || tp_attn_graph_rows) && p0 + t0 + nt <= kChunkCells * 4)
                             k_attn_part<S><<<dim3(graph_mode ? std::min(n_chunk, 4) : nc, nt * H), kChunkCells, 0, st>>>(
                                 q, kl, vl, dpos, t0, H, HKV, ctx, a_scale, n_chunk, pacc, pm, pl, rs, stream);
+#if defined(__HIPCC__)   // G = 16 holds 49 KB of static LDS: over CUDA's 48 KB, so CUDA takes k_attn_part (the same sums)
                         else if (!gqa_off && HD == 256 && H == 16 * HKV)
                             k_attn_part_gqa<16, S><<<dim3(slots, nt * HKV), kThreads, 0, st>>>(
                                 q, kl, vl, dpos, t0, H, HKV, ctx, a_scale, n_chunk, pacc, pm, pl, rs, stream);
+#endif
                         else if (!gqa_off && HD == 256 && H == 8 * HKV)
                             k_attn_part_gqa<8, S><<<dim3(slots, nt * HKV), kThreads, 0, st>>>(
                                 q, kl, vl, dpos, t0, H, HKV, ctx, a_scale, n_chunk, pacc, pm, pl, rs, stream);

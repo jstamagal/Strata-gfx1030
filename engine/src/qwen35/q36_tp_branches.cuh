@@ -28,13 +28,23 @@ inline Node tail(cudaStream_t stream) {
     cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
     const Node* dependencies = nullptr;
     size_t count = 0;
+#if CUDART_VERSION >= 13000   // CUDA 13 dropped the _v2 names and added edge data (nullptr: default edges)
+    if (cudaStreamGetCaptureInfo(stream, &status, nullptr, nullptr, &dependencies, nullptr, &count) != cudaSuccess ||
+#else
     if (cudaStreamGetCaptureInfo_v2(stream, &status, nullptr, nullptr, &dependencies, &count) != cudaSuccess ||
+#endif
         status != cudaStreamCaptureStatusActive || count != 1) return nullptr;
     return dependencies[0];
 }
+#if CUDART_VERSION >= 13000
+inline cudaError_t edges(Graph g, Node* from, Node* to, size_t* count) { return cudaGraphGetEdges(g, from, to, nullptr, count); }
+inline cudaError_t add(Graph g, const Node* from, const Node* to) { return cudaGraphAddDependencies(g, from, to, nullptr, 1); }
+inline cudaError_t remove(Graph g, const Node* from, const Node* to) { return cudaGraphRemoveDependencies(g, from, to, nullptr, 1); }
+#else
 inline cudaError_t edges(Graph g, Node* from, Node* to, size_t* count) { return cudaGraphGetEdges(g, from, to, count); }
 inline cudaError_t add(Graph g, const Node* from, const Node* to) { return cudaGraphAddDependencies(g, from, to, 1); }
 inline cudaError_t remove(Graph g, const Node* from, const Node* to) { return cudaGraphRemoveDependencies(g, from, to, 1); }
+#endif
 constexpr auto success = cudaSuccess;
 #endif
 

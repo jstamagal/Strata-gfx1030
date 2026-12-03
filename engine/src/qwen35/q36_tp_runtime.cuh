@@ -312,9 +312,9 @@ void Engine::tp_report_skew() {
         CK(hipDeviceGetAttribute(&clock_khz, hipDeviceAttributeWallClockRate, d));
         ticks_per_us[d] = (double)clock_khz / 1000.;
 #else
-        cudaDeviceProp prop{};
-        CK(cudaGetDeviceProperties(&prop, d));
-        ticks_per_us[d] = (double)prop.clockRate / 1000.;
+        int clock_khz = 0;   // cudaDeviceProp::clockRate is gone in CUDA 13; the attribute is the same kHz value
+        CK(cudaDeviceGetAttribute(&clock_khz, cudaDevAttrClockRate, d));
+        ticks_per_us[d] = (double)clock_khz / 1000.;
 #endif
     }
     for (size_t li = 0; li < layers; ++li) for (int kind = 0; kind < 2; ++kind) {
