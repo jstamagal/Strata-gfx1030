@@ -33,13 +33,20 @@ elseif(NOT STRATA_GEOMETRY STREQUAL "flash_next")
   set(_strata_geo_label "${STRATA_GEOMETRY}")
 endif()
 
-# The looped-core adapter (--loop-adapter, the owner's Qwen4-35B-A3B-Loop.safetensors, community #7673) is compiled into the q4_lite shape only:
-# every other build (Flash-Next, Qwen3.6, Ling, Hy4, Inkling, SYCL ...) compiles the text it had before the adapter (STRATA_WITH_LOOP undefined).
+# The looped-core adapter (--loop-adapter, the owner's Qwen4-35B-A3B-Loop.safetensors, community #7673) is compiled into the q4_lite shape, and
+# (gfx1030 fork) into the HIP Flash-Next build for alesha-pro/Looped-Qwen3.8-Flash-Next (the code was written for Flash-Next first):
+# every other build (CUDA Flash-Next, Qwen3.6, Ling, Hy4, Inkling, SYCL ...) compiles the text it had before the adapter (STRATA_WITH_LOOP undefined).
 set(STRATA_WITH_LOOP_BUILD OFF)
-if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite")
+if(NOT STRATA_GEOMETRY_FILE AND (STRATA_GEOMETRY STREQUAL "q4_lite" OR
+                                 (STRATA_GEOMETRY STREQUAL "flash_next" AND STRATA_ENABLE_HIP AND NOT STRATA_ENABLE_CUDA)))
   set(STRATA_WITH_LOOP_BUILD ON)
   add_compile_definitions(STRATA_WITH_LOOP=1)
   message(STATUS "strata: looped-core adapter compiled in (STRATA_WITH_LOOP)")
+endif()
+# The q4_lite shape's own host rules (generate.cpp's PLE residency estimate, 8104ebcb2) test this, not STRATA_WITH_LOOP, which a HIP
+# Flash-Next build now defines too.
+if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite")
+  add_compile_definitions(STRATA_GEOMETRY_Q4_LITE=1)
 endif()
 
 # The Qwen4-35B-A3B decode / prefill speed-ups (include/strata/core/q4_opt.hpp, ported from alesha-pro/Strata qwen4-opt): the q4_lite shape only,

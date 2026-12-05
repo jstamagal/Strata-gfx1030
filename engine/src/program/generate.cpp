@@ -3736,6 +3736,14 @@ std::atomic<bool> g_prompt_stop_req{false};
 // Otherwise one log line and the normal peer path.
 void peer_autonomous_guard(strata::core::PeerExperts& peer, const std::vector<int32_t>& host_res, int64_t n_layers, int64_t n_expert) {
     if (!peer.valid() || !peer.autonomous()) return;
+#ifdef STRATA_WITH_LOOP
+    // (the fork's 520651335) the autonomous window walks layer lb..le once with no host; a loop adapter revisits the core's layers
+    if (strata::kernels::loop_adapter().loaded()) {
+        peer.set_autonomous(false);
+        std::fprintf(stderr, "strata peer: STRATA_PEER_AUTONOMOUS is off: --loop-adapter revisits layers; the normal peer path runs\n");
+        return;
+    }
+#endif
     const auto env_on = [](const char* name) { const char* e = std::getenv(name); return e != nullptr && std::atoi(e) != 0; };
     bool sm120 = false;
 #if !defined(STRATA_USE_HIP)
@@ -5323,6 +5331,12 @@ int main(int argc, char** argv) {
                      o.lookup_max_t, (int) strata::kernels::kVerifyMaxT);
         o.lookup_max_t = (int) strata::kernels::kVerifyMaxT;
     }
+    // (the fork's 520651335) the same for --spec: a looped window holds at most kVerifyMaxT rows
+    if (!o.loop_adapter.empty() && o.spec > (int) strata::kernels::kVerifyMaxT) {
+        std::fprintf(stderr, "strata generate: --loop-adapter windows stop at %d tokens (--spec %d is clamped)\n",
+                     (int) strata::kernels::kVerifyMaxT, o.spec);
+        o.spec = (int) strata::kernels::kVerifyMaxT;
+    }
 #endif
     if (o.lookup_max_t > 0 && o.suffix_draft > 0 && o.spec >= 2) {
         if (o.mtp_max_t == 0) o.mtp_max_t = o.spec;
@@ -6626,7 +6640,7 @@ int main(int argc, char** argv) {
                 for (int64_t l = 0; l < elay.n_layers; ++l)
                     experts_ram += elay.blob_bytes(l) * (uint64_t) elay.n_expert;
             }
-#if defined(STRATA_WITH_LOOP) && !defined(_WIN32) && !defined(__APPLE__) && !defined(STRATA_GPU_METAL)   // STRATA_WITH_LOOP is defined by the q4_lite geometry only: every other build compiles the text it had
+#if defined(STRATA_GEOMETRY_Q4_LITE) && !defined(_WIN32) && !defined(__APPLE__) && !defined(STRATA_GPU_METAL)   // the q4_lite geometry only (strata_geometry.cmake): every other build compiles the text it had
             {   // the owner's rule (12-04): RAM before the drive.  The RAM copy of the experts is only the complement of what the card's cache holds (pin_cache_complement), so the experts the
                 // card will hold do not count against the table.  The cache is sized later: estimate it from the free VRAM now, less the reserve and 6 GiB for the trunk, the K/V, the drafter and
                 // the graphs, and take 60 % of that; never below a quarter of the experts.  A wrong guess only shrinks the RAM copy (the soft mode reads the rest from the files), it never fails

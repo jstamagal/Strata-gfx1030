@@ -176,7 +176,10 @@ __device__ __forceinline__ Bf16x8 unpack8_i8(const uint2 q) {
 // STRATA_HC_REQ8's down order, every int8 down kernel (the int8 rows and, in an int8 read, the bf16 inject rows): a lane's
 // chunks of each 1280-value tile (I8_TILE_Q of them) summed on their own from 0, then the 8 tile sums added to the lane's
 // total in order.  A wide kernel that gives each tile its own wavefront parks one float a lane and tile, not one a chunk.
-constexpr int I8_TILE_Q = 5;   // chunks of 8 a lane in a 1280-value tile (H_TILE / 8 / 32)
+// chunks of 8 a lane in a half-stream tile (H_TILE / 8 / 32): 5 for Flash-Next's 1280-value tile; from the compiled geometry,
+// so the q4_lite shape (n_embd 2048: 1024-value tiles, 4) compiles too
+constexpr int I8_TILE_Q = N / 2 / 8 / 32;
+static_assert((N / 2) % 256 == 0, "STRATA_HC_REQ8's down order needs whole 256-value chunks of a half stream");
 __device__ __forceinline__ float i8_tile_acc(const float p, const bool q8, const uint4 w, const float* x) {
     if (q8) return fmaf(__uint_as_float(w.z), dot8q(w.x, w.y, x), p);
     return p + dot8(w, x);

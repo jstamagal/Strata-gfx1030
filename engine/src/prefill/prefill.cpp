@@ -1068,10 +1068,10 @@ inline bool pf_pad() {
 }
 constexpr int64_t ZV_PAD = 64;
 
-// Upstream's looped core (STRATA_WITH_LOOP: upstream builds it into the q4_lite shape only) adds its LoRA deltas to
-// FP32 projection outputs on the compute stream and walks the expert stream by loop step.  This fork's
-// STRATA_PF_NOWIDEN, STRATA_PF_SIDE_STREAM and STRATA_PF_STREAM_ROUTED paths are written for the plain layer walk,
-// so they stay off while a loop adapter is loaded.
+// The looped core (STRATA_WITH_LOOP: the q4_lite shape and this fork's HIP Flash-Next build) adds its LoRA deltas to
+// FP32 projection outputs on the compute stream.  This fork's STRATA_PF_NOWIDEN (FP16 outputs kept unwidened) and
+// STRATA_PF_SIDE_STREAM (projections on a second stream) would hand those adds FP16 rows or race them, so they stay off
+// while a loop adapter is loaded, as in 520651335.  (STRATA_PF_STREAM_ROUTED walks by loop step: plan_layer.)
 inline bool pf_fork_paths() {
 #ifdef STRATA_WITH_LOOP
     return !strata::kernels::loop_adapter().loaded();
@@ -4379,7 +4379,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const KvaEngine& kva_eng = kva_engine();
     const int64_t kva_suffix = kva.effective_suffix();
     bool kva_routine = false;
-    const char* kva_why_not = kva.decline(kva_eng, pos0, n, LB, LE < 0 ? -1 : LE, (int64_t) g.n_layers,
+#ifdef STRATA_WITH_LOOP
+    // (the fork's 520651335) the approximate prefix walks the plain layer list: not under a loop adapter
+    const char* kva_why_not = strata::kernels::loop_adapter().loaded() ? "not with --loop-adapter" :
+#else
+    const char* kva_why_not =
+#endif
+                              kva.decline(kva_eng, pos0, n, LB, LE < 0 ? -1 : LE, (int64_t) g.n_layers,
                                           embd_rows != nullptr, !tap_layers_.empty(), &kva_routine,
                                           g.n_layers != 48 || g.n_expert != 512);
     if (kva_why_not == nullptr && (g.n_layers != 48 || g.n_expert != 512)) {
@@ -4431,6 +4437,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     // alpha / beta and gate, the QSA k / v / indexer projections), in chunks of stream_all_min() tokens and more.  Made
     // at the first use (a 32 MiB workspace and a 30 MiB scratch on the card); when it cannot be made everything stays on
     // the compute stream.
+    if (!pf_fork_paths()) {   // said once, as 520651335 did: the switches the loop turns off
+        static const bool noted = [] {
+            const char* s = std::getenv("STRATA_PF_SIDE_STREAM");
+            const char* w = std::getenv("STRATA_PF_NOWIDEN");
+            if (s && s[0] == '1') std::fprintf(stderr, "strata prefill: STRATA_PF_SIDE_STREAM is off with --loop-adapter\n");
+            if (w && w[0] == '1') std::fprintf(stderr, "strata prefill: STRATA_PF_NOWIDEN is off with --loop-adapter\n");
+            return true;
+        }();
+        (void) noted;
+    }
     auto side_ready = [&]() -> bool {
         static const bool on = [] { const char* e = std::getenv("STRATA_PF_SIDE_STREAM"); return e && e[0] == '1'; }();
         if (!on || !pf_fork_paths()) return false;
@@ -5013,8 +5029,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             routed_last = routed_env == 1;
             // (Not with a helper card, m.pp: a one-chunk prompt on two cards, where the idle stage computes and streams a
             // share of the experts over its own link - measured here: such a 1,825-token prompt keeps the fixed list.)
-            routed_stream = routed_env != 0 && js.empty() && !ps_on && m.pp == nullptr && !fused_ring() && !m.fused_bufs &&
-                            pf_fork_paths();
+            routed_stream = routed_env != 0 && js.empty() && !ps_on && m.pp == nullptr && !fused_ring() && !m.fused_bufs;
             if (routed_stream) {
                 seq.clear();   // keeps its capacity (every non-resident expert): plan_layer never reallocates it
                 std::fill(seq_start.begin(), seq_start.end(), (size_t) 0);
@@ -5327,8 +5342,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             else issue_until(upto + (size_t) stream_ring);
         };
         // the routed stream: layer l's routed experts that are not in VRAM, in the walk's (id) order
+#ifdef STRATA_WITH_LOOP
+        // (the fork's 520651335) a loop build sizes seq_start by the schedule's steps (loop_plan, the plain layer walk when no
+        // adapter is loaded) and every reader indexes it by step: so does this writer (by layer it ran past the end on a later stage)
+        auto plan_layer = [&](size_t sidx, int64_t l, const std::vector<int32_t>& order) -> bool {
+            const size_t at = sidx;
+#else
         auto plan_layer = [&](int64_t l, const std::vector<int32_t>& order) -> bool {
-            seq_start[(size_t) l] = seq.size();
+            const size_t at = (size_t) l;
+#endif
+            seq_start[at] = seq.size();
             for (const int32_t e : order) {
                 if (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0) continue;
                 if (!ahead_slot.empty() && ahead_slot[(size_t) e] >= 0) continue;   // the same blob was copied before attention
@@ -5339,7 +5362,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 }
                 seq.push_back({(int32_t) l, e, b, -1});
             }
-            for (size_t i = (size_t) l + 1; i < seq_start.size(); ++i) seq_start[i] = seq.size();
+            for (size_t i = at + 1; i < seq_start.size(); ++i) seq_start[i] = seq.size();
             issue_until(consumed + (size_t) stream_ring);   // the layer's copies start now, as far as the ring has room
             return true;
         };
@@ -6891,7 +6914,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             if (mid != order.begin() && mid != order.end())
                                 detail::mmq_order_rows(ids_h, T * K, (int32_t) K, m.cnt, m.off, order, slot_h, src_h);
                         }
+#ifdef STRATA_WITH_LOOP
+                        if (routed_stream && !plan_layer(sidx, l, order)) return false;
+#else
                         if (routed_stream && !plan_layer(l, order)) return false;
+#endif
                         // Aurora (STRATA_MMQ_RESIDENT_SORT_NE=1, opt-in) and GPUOS tiered sort (STRATA_MMQ_TIER_SORT=1,
                         // opt-in): MMQ groups take experts partitioned by readiness tier (VRAM resident -> pinned RAM ->
                         // unpinned/file stager) and sorted by row count within each tier, so each 16-expert group's
@@ -9443,6 +9470,9 @@ bool Prefill::run_multi(const std::vector<Seg>& segs, std::string& err) {
     if (hand_in_ != nullptr || !impl_) { err = "prefill: multi-prompt read declined (chunk hand-off in use)"; return false; }
 #ifdef STRATA_WITH_LOOP
     if (cyc_ != nullptr) { err = "prefill: multi-prompt read declined (a cyclic layer split)"; return false; }
+    // (the fork's 520651335) the multi-prompt read is the layer-major walk, which the loop schedule does not take (run(): no
+    // layer-major with an adapter loaded)
+    if (strata::kernels::loop_adapter().loaded()) { err = "prefill: multi-prompt read declined (not supported with --loop-adapter)"; return false; }
 #endif
     if (!tap_layers_.empty()) { err = "prefill: multi-prompt read declined (the DFlash2 prompt taps are for one prompt)"; return false; }
     for (Prefill* q = this; q != nullptr; q = q->next_) q->lm_force_ = true;

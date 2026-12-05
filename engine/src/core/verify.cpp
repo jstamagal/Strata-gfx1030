@@ -2384,7 +2384,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
                 strata::dispatch::notef("gdn layer: conv+ab fused=%ld batch_rows=%ld", (long) fuse_ab, (long) batch_rec_);
 #ifdef STRATA_WITH_LOOP
-                if (!gdn_side_proj) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
+                // STRATA_MMVQ_SET: qkv and the gate in one launch (not with side_proj, which put both above); (the fork's
+                // 520651335) also under the loop: its qkv / z deltas are added after whichever launch made them
+                set_done = !gdn_br && !gdn_side_proj &&
+                           mm_set({{wqkv, {qkv + (size_t) tb * C, (int) C}}, {wg, {z_ + (size_t) tb * ZV, (int) ZV}}});
+                if (!gdn_side_proj && !set_done) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
                 if (has_gdn_l) loop_lora_add(xm, (int) N, qkv + (size_t) tb * C, (int) C, pass, l, LoopTarget::kGdnQkv, n, cs);
 #else
                 // STRATA_MMVQ_SET: qkv and the gate in one launch (not with side_proj, which put both above)
@@ -2395,8 +2399,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 // STRATA_NODE_FUSE: the conv, the gates and the recurrence in one launch (gdn_fused_step, bitwise the
                 // three) for a window's one group; the gate projection z, which only the recurrence reads, first
                 bool gdn_done = false, z_done = false;
+#ifdef STRATA_WITH_LOOP
+                // (the fork's 520651335) not on a step with a GDN LoRA: the fused step computes z and the a/b gates itself,
+                // and the loop's deltas on them (below) would land after the recurrence has read them
+                if (strata::kernels::node_fuse(strata::kernels::kNodeFuseGdn) && G == 1 && tb == 0 && te == n &&
+                    !batch_rec_ && !self_commit && !br && !sidem && !side_proj && !prof_on_ && !has_gdn_l && !has_ab_l) {
+#else
                 if (strata::kernels::node_fuse(strata::kernels::kNodeFuseGdn) && G == 1 && tb == 0 && te == n &&
                     !batch_rec_ && !self_commit && !br && !sidem && !side_proj && !prof_on_) {
+#endif
                     if (!set_done) {
                         mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
                         z_done = true;
@@ -2448,7 +2459,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     loop_gdn_ab_epilogue(ab_alpha_ + (size_t) tb * HV, ab_beta_ + (size_t) tb * HV,
                                          (const float*) wdt->data, (const float*) wsa->data,
                                          gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) HV, n, cs);
-                } else if (!fuse_ab && !gdn_sidem)   // the gates: the HIP fused conv kernel (143-amdk) or the side mixer's branch, else here
+                } else if (!fuse_ab && !gdn_sidem && !gdn_done)   // the gates: the HIP fused conv kernel (143-amdk) or the side mixer's branch, else here
 #else
                 if (!fuse_ab && !sidem && !gdn_done)   // the gates: the HIP fused conv kernel (143-amdk) or the side mixer's branch, else here
 #endif
@@ -2457,7 +2468,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                              n, cs);
                 stamp(l, 4, grp);
 #ifdef STRATA_WITH_LOOP
-                if (!gdn_side_proj) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
+                if (!gdn_side_proj && !set_done && !z_done) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
                 if (has_gdn_l) loop_lora_add(xm, (int) N, z_ + (size_t) tb * ZV, (int) ZV, pass, l, LoopTarget::kGdnZ, n, cs);
 #else
                 if (!side_proj && !set_done && !z_done) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
@@ -2908,12 +2919,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     loop_lora_add(xm, (int) N, vcur_ + (size_t) tb * NKV * HD, (int) (NKV * HD), pass, l,
                                   LoopTarget::kQsaV, n, cs);
                 }
+                // STRATA_NODE_FUSE: k's, q's and the indexer query's norm + RoPE in one launch, all three as soon as
+                // their projections are done (q's and the indexer's were the in-line steps after the cell appends,
+                // which neither reads nor writes).  (the fork's 520651335) not on a step with a QSA LoRA: q's delta is
+                // added later, before its own norm + RoPE
+                if (!has_qsa_l && qb && fuse_nr && set_done && idx_pair && !qbr && !side_proj && !sidem && !st.kv_rot && !prof_on_ &&
+                    strata::kernels::node_fuse(strata::kernels::kNodeFuseNormRope)) {
 #else
                 // STRATA_NODE_FUSE: k's, q's and the indexer query's norm + RoPE in one launch, all three as soon as
                 // their projections are done (q's and the indexer's were the in-line steps after the cell appends,
                 // which neither reads nor writes)
                 if (qb && fuse_nr && set_done && idx_pair && !qbr && !side_proj && !sidem && !st.kv_rot && !prof_on_ &&
                     strata::kernels::node_fuse(strata::kernels::kNodeFuseNormRope)) {
+#endif
                     strata::kernels::NormRopeItems its;
                     its.it[0] = {kcur_ + tb * NKV * HD, (int) HD, (const float*) wkn->data, kcur_ + tb * NKV * HD,
                                  (int) (n * NKV), (int) HD, pos_k + tb * NKV};
@@ -2926,7 +2944,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 if (nr_done) {
                 } else
-#endif
                 if (qb) norm_rope(kcur_ + tb * NKV * HD, wkn, (int) (n * NKV), (int) HD, pos_k + tb * NKV);
                 else for (int t = tb; t < te; ++t) norm_rope(kcur_ + t * NKV * HD, wkn, (int) NKV, (int) HD, pos_ + t * NH);
                 if (st.kv_rot) {   // K and V rotated before they are stored (kv_q4.hpp)
@@ -3258,8 +3275,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         bool planned = false;   // the plan was written with the routing
         // STRATA_ROUTE_PLAN=2 (HIP): the router's projection in that launch too (not with STRATA_LFUSE's gate row,
         // which rides in the projection's own launch)
+#ifdef STRATA_WITH_LOOP
+        // (not on a step whose router has a loop LoRA: the fused launch would plan from the router's rows without its delta)
+        const bool route_fused = route_plan && strata::kernels::route_plan_mode() == 2 && route_done_ != nullptr &&
+                                 w_sgi == nullptr && N == 2560 && strata::core::layer_native_bf16() && !has_gate_l;
+#else
         const bool route_fused = route_plan && strata::kernels::route_plan_mode() == 2 && route_done_ != nullptr &&
                                  w_sgi == nullptr && N == 2560 && strata::core::layer_native_bf16();
+#endif
         if (route_fused && (n == 1 || dec_batch)) {
             try {
                 planned = strata::kernels::native_route_fused(mixed_ + tb * N, (long long) N, (const uint16_t*) w_router->data,
@@ -3298,6 +3321,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #ifdef STRATA_Q4_OPT
         } else if (route_native_multi) {
 #else
+        } else if (planned) {
+            // (STRATA_ROUTE_PLAN=2: routed and planned above)
         } else if (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() && NE == 512 && K == 10) {
 #endif
 #else
@@ -3470,7 +3495,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #define STRATA_Q4_LFUSE_PAIR (lfuse_on(n) && g_lfuse_pair() ? 2 : 0)
 #endif
 #ifdef STRATA_WITH_LOOP
-                                    (sg_ready ? 1 : 0) | STRATA_Q4_LFUSE_PAIR,
+                                    // (the fork's 520651335: STRATA_NODE_FUSE's gate/up set stays on; the loop's LoRA is added
+                                    // after gate/up whichever launch made them, shared_expert.cu)
+                                    (sg_ready ? 1 : 0) | STRATA_Q4_LFUSE_PAIR |
+                                    (strata::kernels::node_fuse(strata::kernels::kNodeFuseShSet) ? 4 : 0),
                                     loop_on ? pass : -1, loop_on ? l : -1);
 #else
                                     (sg_ready ? 1 : 0) | STRATA_Q4_LFUSE_PAIR |
@@ -3754,11 +3782,21 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // that read is the next to read bo_ (not the stage's or the model's last layer, a control vector's layer, or
         // layer 0 before the n-gram block's write) and the combine is the k = 10 float4 kernel
         const auto al16 = [](const void* p) { return ((uintptr_t) p & 15u) == 0; };
+#ifdef STRATA_WITH_LOOP
+        // (the fork's 520651335) the next STEP of the schedule must fold this pending write: under a loop adapter that is not
+        // layer l + 1 - a materialized step (the core's exit, a wrap), a cyclic visit's exit (its hand-off copies bo_) and the
+        // last step read bo_ right here, so the combine must be made now
+        const bool next_folds = loop_on
+            ? sidx + 1 < loop_plan.size() && !stp.materialize_after && loop_plan[sidx + 1].pending_before &&
+                  !(loop_plan[sidx + 1].layer == 1 && loop_plan[sidx + 1].pass == 0 && ple_on)
+            : l + 1 < le_ && l + 1 < g.n_layers && !(l + 1 == 1 && ple_on);
+#else
+        const bool next_folds = l + 1 < le_ && l + 1 < g.n_layers && !(l + 1 == 1 && ple_on);
+#endif
         cmb_def_[grp] = strata::kernels::node_fuse(strata::kernels::kNodeFuseCombine) && !prof_on_ && !sg_gated_[grp] &&
                         !hits_in_combine && remote_opt_ == nullptr && native_moe_combine_enabled() && (n == 1 || dec_batch) &&
                         K == 10 && (N & 3) == 0 && al16(parts_ + (size_t) tb * K * N) && al16(shared_ + tb * N) &&
-                        al16(bo_ + tb * N) && l + 1 < le_ && l + 1 < g.n_layers && !cvec().covers(l) &&
-                        !(l + 1 == 1 && ple_on);
+                        al16(bo_ + tb * N) && next_folds && !cvec().covers(l);
         if (cmb_def_[grp]) {
         } else
         if (sg_gated_[grp]) {   // STRATA_LFUSE: the shared expert's gate was not applied: the combine applies it (all rows are hits)
@@ -5217,7 +5255,12 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
         ms_pool += ms_since(b);
     }
+#ifdef STRATA_WITH_LOOP
+    // a cyclic split runs the last stage more than once a window: only its final visit has served the window's last CPU layer
+    if (le_ == g.n_layers && layers_served_ && (cvis == nullptr || cvis->head)) layers_served_();
+#else
     if (le_ == g.n_layers && layers_served_) layers_served_();
+#endif
     // (#646 staged the next stage's inputs here; 0.1.39b keeps the layer split's order: each stage stages its own)
     if (chain) {
         // The overlapped split: no host sync between the stages.  The next stage's GPU starts on this stage's flag;
