@@ -19,9 +19,6 @@
 >
 > What is on by default, what is experimental, the settings and every number with how it was measured:
 > **[docs/RDNA2.md](docs/RDNA2.md)**. Upstream pull requests carried here: [docs/UPSTREAM_PRS.md](docs/UPSTREAM_PRS.md).
->
-> This fork also includes [alesha-pro’s looped Qwen3.8-Flash-Next adapter](docs/LOOPED_ADAPTER.md)
-> and its [optional vLLM plugin](vllm_looped_qwen38/README.md). Without `--loop-adapter`, the engine uses the ordinary forward path.
 > Everything below this note is upstream's README.
 
 <h3 align="center">Run powerful AI on your own computer.</h3>
