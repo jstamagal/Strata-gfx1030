@@ -985,6 +985,18 @@ def model_key(build: str = DEFAULT_BUILD) -> str:
     return TAG + build.lower()
 
 
+def build_of_config(cfg: dict | None) -> str | None:
+    """The build of a run config: from its model_name, else (a custom build: `--custom-label` / `--model-path`, model_name
+    "qwen4-35b-a3b-custom-<label>") the base_model setup recorded for it.  Without this a custom config counted as no build,
+    so Loop was stripped as "coming" even where the base build supports it."""
+    cfg = cfg or {}
+    b = build_of_model_name(cfg.get("model_name"))
+    if b is None and str(cfg.get("base_family") or "").lower() == FAMILY:
+        base = str(cfg.get("base_model") or "")
+        b = next((x for x in ALL_BUILDS if x.lower() == base.lower()), None)
+    return b
+
+
 def build_of_model_name(model_name: str | None) -> str | None:
     """"qwen4-35b-a3b-ultra" -> "Ultra", None for any other model (the bare family id names the default build)."""
     low = str(model_name or "").lower()
