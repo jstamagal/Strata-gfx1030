@@ -5,6 +5,56 @@
 #include <climits>
 #include <cstdint>
 
+// RDNA2 / RDNA3 Q4_K / Q5_K / Q6_K (from llama.cpp-rdna2): the dot bodies copy their q8_1 activation window out of
+// shared memory with 16-byte loads (mmq-vec-dot.cuh), and the shared memory is declared 16-byte aligned.  Off unless
+// the build defines the macro of the type for the template-instance source file
+// (GGML_HIP_RDNA2_Q4_K_MMQ_WIDE_LDS=1 on mmq-instance-q4_k.cu, and so on).
+#ifndef GGML_HIP_RDNA2_Q4_K_MMQ_WIDE_LDS
+#define GGML_HIP_RDNA2_Q4_K_MMQ_WIDE_LDS 0
+#endif
+#ifndef GGML_HIP_RDNA2_Q5_K_MMQ_WIDE_LDS
+#define GGML_HIP_RDNA2_Q5_K_MMQ_WIDE_LDS 0
+#endif
+#ifndef GGML_HIP_RDNA2_Q6_K_MMQ_WIDE_LDS
+#define GGML_HIP_RDNA2_Q6_K_MMQ_WIDE_LDS 0
+#endif
+#ifndef GGML_HIP_RDNA3_Q4_K_MMQ_WIDE_LDS
+#define GGML_HIP_RDNA3_Q4_K_MMQ_WIDE_LDS 0
+#endif
+#ifndef GGML_HIP_RDNA3_Q5_K_MMQ_WIDE_LDS
+#define GGML_HIP_RDNA3_Q5_K_MMQ_WIDE_LDS 0
+#endif
+#ifndef GGML_HIP_RDNA3_Q6_K_MMQ_WIDE_LDS
+#define GGML_HIP_RDNA3_Q6_K_MMQ_WIDE_LDS 0
+#endif
+#if defined(RDNA2)
+#define GGML_HIP_RDNA_WIDE_LDS_Q4_K GGML_HIP_RDNA2_Q4_K_MMQ_WIDE_LDS
+#define GGML_HIP_RDNA_WIDE_LDS_Q5_K GGML_HIP_RDNA2_Q5_K_MMQ_WIDE_LDS
+#define GGML_HIP_RDNA_WIDE_LDS_Q6_K GGML_HIP_RDNA2_Q6_K_MMQ_WIDE_LDS
+#elif defined(RDNA3)
+#define GGML_HIP_RDNA_WIDE_LDS_Q4_K GGML_HIP_RDNA3_Q4_K_MMQ_WIDE_LDS
+#define GGML_HIP_RDNA_WIDE_LDS_Q5_K GGML_HIP_RDNA3_Q5_K_MMQ_WIDE_LDS
+#define GGML_HIP_RDNA_WIDE_LDS_Q6_K GGML_HIP_RDNA3_Q6_K_MMQ_WIDE_LDS
+#else
+#define GGML_HIP_RDNA_WIDE_LDS_Q4_K 0
+#define GGML_HIP_RDNA_WIDE_LDS_Q5_K 0
+#define GGML_HIP_RDNA_WIDE_LDS_Q6_K 0
+#endif
+
+// Tiles narrower than this keep the stock declaration and loads.  Measured on gfx1030 (Radeon PRO V620) with the
+// aligned ones at every J, as llama.cpp-rdna2 has them: J = 16 was 2-4% slower for Q5_K and Q6_K, J = 8 and 24 no
+// faster, J = 32 to 48 1-12% faster, J = 64 12-19% faster.  Q5_K's window stays at J >= 64 as there.
+#ifndef GGML_HIP_RDNA_WIDE_LDS_MIN_J
+#define GGML_HIP_RDNA_WIDE_LDS_MIN_J 32
+#endif
+
+// The switches change the device code only (RDNA2 / RDNA3 are defined in the device pass, not the host pass).  A
+// compiler cache that keys on the host pass's preprocessed text (ccache) would hand back the object built with the
+// other setting, so the setting is also written into that text here.
+[[maybe_unused]] static constexpr int ggml_hip_mmq_wide_lds_switches = (GGML_HIP_RDNA_WIDE_LDS_MIN_J << 6) |
+    (GGML_HIP_RDNA2_Q4_K_MMQ_WIDE_LDS << 0) | (GGML_HIP_RDNA2_Q5_K_MMQ_WIDE_LDS << 1) | (GGML_HIP_RDNA2_Q6_K_MMQ_WIDE_LDS << 2) |
+    (GGML_HIP_RDNA3_Q4_K_MMQ_WIDE_LDS << 3) | (GGML_HIP_RDNA3_Q5_K_MMQ_WIDE_LDS << 4) | (GGML_HIP_RDNA3_Q6_K_MMQ_WIDE_LDS << 5);
+
 #define MMQ_DP4A_MAX_BATCH_SIZE 64 // Max. batch size to use for dp4a MMQ kernels when FP16 tensor cores are available.
 #define MMQ_ITER_K             256
 #define MMQ_ITER_K_FP4         512
@@ -19,9 +69,25 @@ enum mmq_q8_1_ds_layout {
     MMQ_Q8_1_DS_LAYOUT_D4,
     MMQ_Q8_1_DS_LAYOUT_DS4,
     MMQ_Q8_1_DS_LAYOUT_D2S6,
+    MMQ_Q8_1_DS_LAYOUT_DK,
 };
 
 static constexpr int QK8_1_MMQ  = 4*QK8_1;
+
+// Owner 446f6881e; deliberately opt-in in Strata: this changes activation rounding.
+#ifndef GGML_CUDA_MMQ_Q8K_BLOCK
+#define GGML_CUDA_MMQ_Q8K_BLOCK 128
+#endif
+static_assert(GGML_CUDA_MMQ_Q8K_BLOCK == 128, "Strata ports the owner's 128-value Q8_K layout");
+static bool mmq_use_q8_K_activations(const int cc) {
+#if defined(GGML_CUDA_MMQ_Q8K) && defined(GGML_USE_HIP)
+    static const bool on = [] { const char * e = getenv("STRATA_MMQ_Q8K"); return e && e[0] == '1'; }();
+    return on && GGML_CUDA_CC_IS_RDNA2(cc);
+#else
+    GGML_UNUSED(cc);
+    return false;
+#endif
+}
 static constexpr int QK_FP4_MMQ = 2*QK8_1_MMQ;
 
 struct block_q8_1_mmq {
@@ -41,6 +107,10 @@ struct block_q8_1_mmq {
         half2 ds4[4];   // 1 16 bit scale + 1 16 bit partial sum per 32 values, stored as d0,s0,d1,s1,d2,s2,d3,s3
         half  d2s6[8];  // 1 16 bit scale per 64 values + 1 16 bit partial sum per 16 values for the first 96 values,
                         //     stored as d0,d1,s1,s2,s3,s4,s5
+        struct {
+            float d;
+            int16_t bs[4]; // sums of the quantized values per 32 values
+        } dk;
     };
     int8_t qs[QK8_1_MMQ];
 };
@@ -57,7 +127,7 @@ static_assert(sizeof(block_q8_1_mmq) == QK8_1_MMQ + 4*sizeof(half2), "Unexpected
 static_assert(sizeof(block_q8_1_mmq) == 4*sizeof(block_q8_1),      "Unexpected block_q8_1_mmq size");
 static_assert(sizeof(block_fp4_mmq)  == sizeof(block_q8_1_mmq),    "Unexpected block_fp4_mmq size");
 
-static mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(const ggml_type type_x) {
+static mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(const ggml_type type_x, const int cc = 0) {
     switch (type_x) {
         case GGML_TYPE_Q1_0:
         case GGML_TYPE_Q2_0:
@@ -81,8 +151,9 @@ static mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(const ggml_type type_x) {
             return MMQ_Q8_1_DS_LAYOUT_D4;
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
-            return MMQ_Q8_1_DS_LAYOUT_DS4;
+            return mmq_use_q8_K_activations(cc) ? MMQ_Q8_1_DS_LAYOUT_DK : MMQ_Q8_1_DS_LAYOUT_DS4;
         case GGML_TYPE_Q6_K:
+            return mmq_use_q8_K_activations(cc) ? MMQ_Q8_1_DS_LAYOUT_DK : MMQ_Q8_1_DS_LAYOUT_D4;
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ2_S:
@@ -859,8 +930,13 @@ static constexpr __device__ ggml_cuda_mmq_load_tiles_t ggml_cuda_mmq_get_load_ti
     return ggml_cuda_mmq_get_util_funcs<type, J, fallback>().load_tiles;
 }
 
-template <ggml_type type, int J, bool fallback>
+template <ggml_type type, int J, bool fallback, bool q8_K = false>
 static constexpr __device__ ggml_cuda_mmq_vec_dot_t ggml_cuda_mmq_get_vec_dot() {
+#if defined(GGML_CUDA_MMQ_Q8K) && defined(GGML_USE_HIP) && defined(RDNA2)
+    if constexpr (q8_K && type == GGML_TYPE_Q4_K) return ggml_cuda_mmq_vec_dot_q4_K_q8_K_dp4a<type, J, fallback>;
+    if constexpr (q8_K && type == GGML_TYPE_Q5_K) return ggml_cuda_mmq_vec_dot_q5_K_q8_K_dp4a<type, J, fallback>;
+    if constexpr (q8_K && type == GGML_TYPE_Q6_K) return ggml_cuda_mmq_vec_dot_q6_K_q8_K_dp4a<type, J, fallback>;
+#endif
     return ggml_cuda_mmq_get_util_funcs<type, J, fallback>().vec_dot;
 }
 
@@ -871,7 +947,7 @@ static constexpr __device__ ggml_cuda_mmq_write_back_t ggml_cuda_mmq_get_write_b
 
 // ---------------------------------------------------------------------------------------------
 
-template <ggml_type type, int J, bool fallback, bool fixup>
+template <ggml_type type, int J, bool fallback, bool fixup, bool q8_K = false>
 static __device__ __forceinline__ void mul_mat_q_process_tile(
         const char * __restrict__ x, const int offset_x, const int * __restrict__ y,
         const int * __restrict__ ids_dst, float * __restrict__ dst, float * __restrict__ tmp_fixup,
@@ -884,10 +960,26 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     constexpr int              qk         = ggml_cuda_type_traits<type>::qk;
     constexpr int              I          = ggml_cuda_mmq_get_I(type, J, fallback);
     constexpr ggml_cuda_mmq_load_tiles_t load_tiles = ggml_cuda_mmq_get_load_tiles<type, J, fallback>();
-    constexpr ggml_cuda_mmq_vec_dot_t    vec_dot    = ggml_cuda_mmq_get_vec_dot<type, J, fallback>();
+    constexpr ggml_cuda_mmq_vec_dot_t    vec_dot    = ggml_cuda_mmq_get_vec_dot<type, J, fallback, q8_K>();
     constexpr ggml_cuda_mmq_write_back_t write_back = ggml_cuda_mmq_get_write_back<type, J, fallback>();
 
+#if defined(STRATA_MMQ_VEC_COPY)
+    extern __shared__ int4 data_mul_mat_q_vector[];
+    int * data_mul_mat_q = reinterpret_cast<int *>(data_mul_mat_q_vector);
+    static_assert(J % 2 == 0 && MMQ_TILE_Y_K % 4 == 0 && sizeof(block_q8_1_mmq) % 16 == 0,
+                  "MMQ activation copies need aligned int2 groups");
+#elif defined(GGML_USE_HIP) && (defined(RDNA2) || defined(RDNA3)) && (GGML_HIP_RDNA_WIDE_LDS_Q4_K || GGML_HIP_RDNA_WIDE_LDS_Q5_K || GGML_HIP_RDNA_WIDE_LDS_Q6_K)
+    int * data_mul_mat_q;
+    if constexpr (J >= GGML_HIP_RDNA_WIDE_LDS_MIN_J) {
+        extern __shared__ int4 data_mul_mat_q_aligned[]; // 16-byte aligned: the wide activation loads
+        data_mul_mat_q = reinterpret_cast<int *>(data_mul_mat_q_aligned);
+    } else {
+        extern __shared__ int data_mul_mat_q_stock[];
+        data_mul_mat_q = data_mul_mat_q_stock;
+    }
+#else
     extern __shared__ int data_mul_mat_q[];
+#endif
     int * tile_y = data_mul_mat_q + J;
     int * tile_x = tile_y + GGML_PAD(J*MMQ_TILE_Y_K, nwarps*warp_size);
 
@@ -909,12 +1001,28 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
         load_tiles(x, tile_x, offset_x + kb0, tile_x_max_i, stride_row_x);
         {
             const int * by0 = y + ncols_y * (kb0 * qk / ne_block) * sz;
+#if defined(STRATA_MMQ_VEC_COPY)
+            // llama.cpp PR 30493: no arithmetic change; unlike the scalar path,
+            // a partial final thread group does not copy the unused LDS padding.
+            if constexpr ((J * MMQ_TILE_Y_K / 2) % (nwarps * warp_size) == 0) {
+#pragma unroll
+                for (int l0 = 0; l0 < J * MMQ_TILE_Y_K / 2; l0 += nwarps * warp_size) {
+                    const int l = l0 + threadIdx.y*warp_size + threadIdx.x;
+                    ((int2 *) tile_y)[l] = ((const int2 *) by0)[l];
+                }
+            } else {
+#pragma unroll
+                for (int l = threadIdx.y*warp_size + threadIdx.x; l < J * MMQ_TILE_Y_K / 2; l += nwarps * warp_size) {
+                    ((int2 *) tile_y)[l] = ((const int2 *) by0)[l];
+                }
+            }
+#else
 #pragma unroll
             for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
                 int l = l0 + threadIdx.y*warp_size + threadIdx.x;
-
                 tile_y[l] = by0[l];
             }
+#endif
         }
 
         __syncthreads();
@@ -925,12 +1033,28 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
         {
             const int * by0 = y + ncols_y * ((kb0 * qk / ne_block) * sz + sz);
+#if defined(STRATA_MMQ_VEC_COPY)
+            // llama.cpp PR 30493: no arithmetic change; unlike the scalar path,
+            // a partial final thread group does not copy the unused LDS padding.
+            if constexpr ((J * MMQ_TILE_Y_K / 2) % (nwarps * warp_size) == 0) {
+#pragma unroll
+                for (int l0 = 0; l0 < J * MMQ_TILE_Y_K / 2; l0 += nwarps * warp_size) {
+                    const int l = l0 + threadIdx.y*warp_size + threadIdx.x;
+                    ((int2 *) tile_y)[l] = ((const int2 *) by0)[l];
+                }
+            } else {
+#pragma unroll
+                for (int l = threadIdx.y*warp_size + threadIdx.x; l < J * MMQ_TILE_Y_K / 2; l += nwarps * warp_size) {
+                    ((int2 *) tile_y)[l] = ((const int2 *) by0)[l];
+                }
+            }
+#else
 #pragma unroll
             for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
                 int l = l0 + threadIdx.y*warp_size + threadIdx.x;
-
                 tile_y[l] = by0[l];
             }
+#endif
         }
 
         __syncthreads();
@@ -950,7 +1074,16 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
 // The mul_mat_q kernel implements "stream-k" work partitioning as described in https://arxiv.org/abs/2301.03598
 
-template <ggml_type type, int J, bool fallback>
+// Strata (third_party/llama.cpp-patches 0003): the channels' (a MoE launch's experts') weight matrices need not lie
+// stride_channel_x blocks apart.  With n > 0, channel c's matrix starts at p[c] (c < n <= MMQ_X_EACH_MAX) and `x` and
+// stride_channel_x are not read; n == 0 is the stock addressing.  The same blocks are read either way.
+#define MMQ_X_EACH_MAX 16
+struct mmq_x_each {
+    const char * p[MMQ_X_EACH_MAX];
+    int n;
+};
+
+template <ggml_type type, int J, bool fallback, bool q8_K = false>
 __launch_bounds__(ggml_cuda_mmq_get_nthreads(type, J, fallback), ggml_cuda_mmq_get_occupancy(type, J, fallback))
 static __global__ void mul_mat_q(
         const char * __restrict__ x, const int * __restrict__ y, const int32_t * __restrict__ ids_dst,
@@ -959,7 +1092,7 @@ static __global__ void mul_mat_q(
         const uint3 blocks_per_ne00, const int nrows_x, const int ncols_dst, const int stride_row_x, const int ncols_y, const int stride_col_dst,
         const uint3 channel_ratio, const uint3 nchannels_y, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
         const uint3 sample_ratio, const uint3 nsamples_y, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
-        const uint3 ntx) {
+        const uint3 ntx, const mmq_x_each x_each) {
 
     // Skip unused template specializations for faster compilation:
     if (ggml_cuda_mmq_get_config(type, J, fallback).type == GGML_TYPE_COUNT) {
@@ -977,7 +1110,18 @@ static __global__ void mul_mat_q(
     // Initialize the ids for writing back data with just the index.
     // For regular matrix multiplications this is never changed.
     // For MoE the correct indices are loaded from ids_dst.
+#if defined(GGML_USE_HIP) && (defined(RDNA2) || defined(RDNA3)) && (GGML_HIP_RDNA_WIDE_LDS_Q4_K || GGML_HIP_RDNA_WIDE_LDS_Q5_K || GGML_HIP_RDNA_WIDE_LDS_Q6_K)
+    int * ids_dst_shared; // Stored at beginning of shared memory.
+    if constexpr (J >= GGML_HIP_RDNA_WIDE_LDS_MIN_J) {
+        extern __shared__ int4 ids_dst_shared_aligned[];
+        ids_dst_shared = reinterpret_cast<int *>(ids_dst_shared_aligned);
+    } else {
+        extern __shared__ int ids_dst_shared_stock[];
+        ids_dst_shared = ids_dst_shared_stock;
+    }
+#else
     extern __shared__ int ids_dst_shared[]; // Stored at beginning of shared memory.
+#endif
 #pragma unroll
     for (int j0 = 0; j0 < J; j0 += nwarps*warp_size) {
         const int j = j0 + threadIdx.y*warp_size + threadIdx.x;
@@ -1050,11 +1194,13 @@ static __global__ void mul_mat_q(
         const int tile_x_max_i = nrows_x  - it*I - 1;
         const int tile_y_max_j = col_diff - jt*J - 1;
 
-        const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I*stride_row_x;
+        const char * x_z   = x_each.n > 0 ? x_each.p[fastdiv(zt, channel_ratio)] : x;
+        const int offset_x = x_each.n > 0 ? it*I*stride_row_x
+                           : fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I*stride_row_x;
 
         constexpr bool fixup = false;
-        mul_mat_q_process_tile<type, J, fallback, fixup>
-            (x, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
+        mul_mat_q_process_tile<type, J, fallback, fixup, q8_K>
+            (x_z, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
              stride_row_x, ncols_y, stride_col_dst,
              tile_x_max_i, tile_y_max_j, 0, blocks_per_ne00.z);
         return;
@@ -1144,11 +1290,13 @@ static __global__ void mul_mat_q(
         const int tile_x_max_i = nrows_x  - it*I - 1;
         const int tile_y_max_j = col_diff - jt*J - 1;
 
-        const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I*stride_row_x;
+        const char * x_z   = x_each.n > 0 ? x_each.p[fastdiv(zt, channel_ratio)] : x;
+        const int offset_x = x_each.n > 0 ? it*I*stride_row_x
+                           : fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I*stride_row_x;
 
         constexpr bool fixup = false; // All but (potentially) the last iterations write their data to dst rather than the fixup buffer.
-        mul_mat_q_process_tile<type, J, fallback, fixup>
-            (x, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
+        mul_mat_q_process_tile<type, J, fallback, fixup, q8_K>
+            (x_z, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
              stride_row_x, ncols_y, stride_col_dst,
              tile_x_max_i, tile_y_max_j, kb0_start, kb0_stop);
 
@@ -1228,11 +1376,13 @@ static __global__ void mul_mat_q(
     const int tile_x_max_i = nrows_x  - it*I - 1;
     const int tile_y_max_j = col_diff - jt*J - 1;
 
-    const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I*stride_row_x;
+    const char * x_z   = x_each.n > 0 ? x_each.p[fastdiv(zt, channel_ratio)] : x;
+    const int offset_x = x_each.n > 0 ? it*I*stride_row_x
+                       : fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I*stride_row_x;
 
     constexpr bool fixup = true; // Last index writes its data to fixup buffer to avoid data races with other blocks.
-    mul_mat_q_process_tile<type, J, fallback, fixup>
-        (x, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
+    mul_mat_q_process_tile<type, J, fallback, fixup, q8_K>
+        (x_z, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
          stride_row_x, ncols_y, stride_col_dst,
          tile_x_max_i, tile_y_max_j, kb0_start, kb0_stop);
 }
@@ -1383,6 +1533,7 @@ struct mmq_args {
     int64_t nsamples_x; int64_t nsamples_y; int64_t stride_sample_x; int64_t stride_sample_y; int64_t stride_sample_dst;
     int64_t ncols_max;
     int64_t ncols_opt; // value to optimize the tile size against, launch grid still uses ncols_max
+    mmq_x_each x_each; // Strata (patch 0003): per-channel weight pointers, n == 0: none
 };
 
 static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const int cc) {
@@ -1392,7 +1543,7 @@ static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const i
     return nbs_ids + nbs_x + GGML_PAD(nbs_y, config.nthreads*sizeof(int));
 }
 
-template <ggml_type type, int J, bool fallback>
+template <ggml_type type, int J, bool fallback, bool q8_K = false>
 static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
     const int id = ggml_cuda_get_device();
     const int cc = ggml_cuda_info().devices[id].cc;
@@ -1403,11 +1554,14 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     GGML_ASSERT(config.nthreads % warp_size == 0);
     const int nwarps = config.nthreads / warp_size;
     const int nbytes_shared = mmq_get_nbytes_shared(config, cc);
+#if defined(STRATA_MMQ_VEC_COPY)
+    GGML_ASSERT((reinterpret_cast<uintptr_t>(args.y) & (alignof(int2)-1)) == 0);
+#endif
 
     const dim3 block_dims(warp_size, nwarps, 1);
 
-    CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, false>), nbytes_shared);
-    CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J,  true>), nbytes_shared);
+    CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, false, q8_K>), nbytes_shared);
+    CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J,  true, q8_K>), nbytes_shared);
 
     const int nty  = (args.nrows_x   + config.I - 1) / config.I;
     const int ntx  = (args.ncols_max + config.J - 1) / config.J;
@@ -1427,12 +1581,12 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     const uint3 sample_ratio_fd    = init_fastdiv_values(sample_ratio);
 
     if (!ggml_cuda_mmq_get_stream_k(type, J, fallback, cc)) {
-        mul_mat_q<type, J, fallback><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>
+        mul_mat_q<type, J, fallback, q8_K><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>
             (args.x, args.y, args.ids_dst, args.expert_bounds, args.dst, nullptr, args.y_scale,
              blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
              channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
              sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
-             ntx_fd);
+             ntx_fd, args.x_each);
         return;
     }
 
@@ -1456,12 +1610,12 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     const dim3 block_nums_fixup(block_nums_stream_k.x, config.I/warp_size, 1);
     const dim3 block_dims_fixup(block_dims.x, block_dims.y/2, block_dims.z);
 
-    mul_mat_q<type, J, fallback><<<block_nums_stream_k, block_dims, nbytes_shared, stream>>>
+    mul_mat_q<type, J, fallback, q8_K><<<block_nums_stream_k, block_dims, nbytes_shared, stream>>>
         (args.x, args.y, args.ids_dst, args.expert_bounds, args.dst, tmp_fixup.ptr, args.y_scale,
          blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
          channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
          sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
-         ntx_fd);
+         ntx_fd, args.x_each);
 
     if (!fixup_needed) {
         return;
@@ -1474,7 +1628,7 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
          ntx_fd);
 }
 
-template <ggml_type type, bool fallback>
+template <ggml_type type, bool fallback, bool q8_K = false>
 void mul_mat_q_switch_J(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
     const int    id    = ggml_cuda_get_device();
     const int    cc    = ggml_cuda_info().devices[id].cc;
@@ -1483,7 +1637,11 @@ void mul_mat_q_switch_J(ggml_backend_cuda_context & ctx, const mmq_args & args, 
     int J_best        = 0;
     int ntiles_J_best = INT_MAX;
 
-    for (int J = 8; J <= 128 && ntiles_J_best > 1; J += 8) {
+    // Runtime control for the exact J80..128 port; all other architectures keep their picker.
+    static const bool wide_j = [] { const char * e = getenv("STRATA_MMQ_RDNA2_TILES"); return e && e[0] == '1'; }();
+    const int J_limit = GGML_CUDA_CC_IS_RDNA2(cc) && !wide_j &&
+        (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) ? 64 : 128;
+    for (int J = 8; J <= J_limit && ntiles_J_best > 1; J += 8) {
         const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, J, fallback, cc);
         if (config.type == GGML_TYPE_COUNT) {
             continue;
@@ -1503,52 +1661,52 @@ void mul_mat_q_switch_J(ggml_backend_cuda_context & ctx, const mmq_args & args, 
 
     switch (J_best) {
         case   8:
-            launch_mul_mat_q<type,   8, fallback>(ctx, args, stream);
+            launch_mul_mat_q<type,   8, fallback, q8_K>(ctx, args, stream);
             break;
         case  16:
-            launch_mul_mat_q<type,  16, fallback>(ctx, args, stream);
+            launch_mul_mat_q<type,  16, fallback, q8_K>(ctx, args, stream);
             break;
         case  24:
-            launch_mul_mat_q<type,  24, fallback>(ctx, args, stream);
+            launch_mul_mat_q<type,  24, fallback, q8_K>(ctx, args, stream);
             break;
         case  32:
-            launch_mul_mat_q<type,  32, fallback>(ctx, args, stream);
+            launch_mul_mat_q<type,  32, fallback, q8_K>(ctx, args, stream);
             break;
         case  40:
-            launch_mul_mat_q<type,  40, fallback>(ctx, args, stream);
+            launch_mul_mat_q<type,  40, fallback, q8_K>(ctx, args, stream);
             break;
         case  48:
-            launch_mul_mat_q<type,  48, fallback>(ctx, args, stream);
+            launch_mul_mat_q<type,  48, fallback, q8_K>(ctx, args, stream);
             break;
         case  56:
-            launch_mul_mat_q<type,  56, fallback>(ctx, args, stream);
+            launch_mul_mat_q<type,  56, fallback, q8_K>(ctx, args, stream);
             break;
         case  64:
-            launch_mul_mat_q<type,  64, fallback>(ctx, args, stream);
+            launch_mul_mat_q<type,  64, fallback, q8_K>(ctx, args, stream);
             break;
         case  72:
-            launch_mul_mat_q<type,  72, fallback>(ctx, args, stream);
+            launch_mul_mat_q<type,  72, fallback, q8_K>(ctx, args, stream);
             break;
         case  80:
-            launch_mul_mat_q<type,  80, fallback>(ctx, args, stream);
+            launch_mul_mat_q<type,  80, fallback, q8_K>(ctx, args, stream);
             break;
         case  88:
-            launch_mul_mat_q<type,  88, fallback>(ctx, args, stream);
+            launch_mul_mat_q<type,  88, fallback, q8_K>(ctx, args, stream);
             break;
         case  96:
-            launch_mul_mat_q<type,  96, fallback>(ctx, args, stream);
+            launch_mul_mat_q<type,  96, fallback, q8_K>(ctx, args, stream);
             break;
         case 104:
-            launch_mul_mat_q<type, 104, fallback>(ctx, args, stream);
+            launch_mul_mat_q<type, 104, fallback, q8_K>(ctx, args, stream);
             break;
         case 112:
-            launch_mul_mat_q<type, 112, fallback>(ctx, args, stream);
+            launch_mul_mat_q<type, 112, fallback, q8_K>(ctx, args, stream);
             break;
         case 120:
-            launch_mul_mat_q<type, 120, fallback>(ctx, args, stream);
+            launch_mul_mat_q<type, 120, fallback, q8_K>(ctx, args, stream);
             break;
         case 128:
-            launch_mul_mat_q<type, 128, fallback>(ctx, args, stream);
+            launch_mul_mat_q<type, 128, fallback, q8_K>(ctx, args, stream);
             break;
         default:
             fprintf(stderr, "J_best=%d\n", J_best);
@@ -1559,13 +1717,17 @@ void mul_mat_q_switch_J(ggml_backend_cuda_context & ctx, const mmq_args & args, 
 
 template <ggml_type type>
 void mul_mat_q_case(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
-    if (args.nrows_x % 128 == 0) {
-        constexpr bool fallback = false;
-        mul_mat_q_switch_J<type, fallback>(ctx, args, stream);
-    } else {
-        constexpr bool fallback = true;
-        mul_mat_q_switch_J<type, fallback>(ctx, args, stream);
+#if defined(GGML_CUDA_MMQ_Q8K) && defined(GGML_USE_HIP)
+    if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) {
+        if (mmq_use_q8_K_activations(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
+            if (args.nrows_x % 128 == 0) mul_mat_q_switch_J<type, false, true>(ctx, args, stream);
+            else mul_mat_q_switch_J<type, true, true>(ctx, args, stream);
+            return;
+        }
     }
+#endif
+    if (args.nrows_x % 128 == 0) mul_mat_q_switch_J<type, false>(ctx, args, stream);
+    else mul_mat_q_switch_J<type, true>(ctx, args, stream);
 }
 
 #define DECL_MMQ_CASE(type)                                                        \

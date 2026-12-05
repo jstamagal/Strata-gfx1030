@@ -229,6 +229,13 @@ option(STRATA_NATIVE_EXPERTS "Native (IQ) expert support through ggml-cpu" ON)
 # token gates identical).  arm64 was OFF until the gate/up loop's store-forwarding stall was fixed (OWN-2N2); the Spark pool decode then measured
 # 0.992 of ggml's over 18 interleaved pairs.  -DSTRATA_OWN_CPU_QUANT=OFF builds the ggml-cpu pool.
 option(STRATA_OWN_CPU_QUANT "CPU expert pool on the Strata quant layer (src/quant) instead of ggml-cpu's type traits" ON)
+# Whether this build configures and links ggml at all (the tests' oracle, the ggml-cpu pool, the fork's MMQ prompt library).  Decided once, here,
+# before the GPU section, so the engine libraries can compile out what calls ggml (q36_engine.cu's STRATA_Q36_DENSE_Q requantizer) when there is none.
+if(STRATA_NATIVE_EXPERTS AND (STRATA_BUILD_TESTS OR NOT STRATA_OWN_CPU_QUANT OR STRATA_PREFILL_MMQ))
+  set(STRATA_WITH_GGML ON)
+else()
+  set(STRATA_WITH_GGML OFF)
+endif()
 
 if(STRATA_BUILD_CONVERSATION_TESTS)
   enable_testing()
@@ -809,7 +816,7 @@ if(STRATA_NATIVE_EXPERTS)
   # (the Hy4 GGUF engine needs no ggml: its CPU experts run on its own row kernels, src/hy4flash_gguf/cpu/own_rows*)
   # ggml-base / ggml-cpu only where something links them: the tests (ggml as the oracle) and the ggml-cpu pool (STRATA_OWN_CPU_QUANT=OFF).
   # A release engine (tests off, Strata's own pool) configures, builds and links no ggml; the ggml tools below exist only with it.
-  if(STRATA_BUILD_TESTS OR NOT STRATA_OWN_CPU_QUANT OR STRATA_PREFILL_MMQ)   # (FORK: the MMQ prompt library links ggml-base)
+  if(STRATA_WITH_GGML)   # (FORK: the MMQ prompt library links ggml-base)
     strata_ggml_configure_root()
   else()
     set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)   # (what strata_ggml_configure_root sets for the whole project)
