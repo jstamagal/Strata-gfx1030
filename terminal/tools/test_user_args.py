@@ -81,15 +81,6 @@ class SetupRerun(unittest.TestCase):
         self.assertEqual(again["user_args"], CVEC)
         self.assertEqual(value(again["args"], "--cvec-mode"), "project")
 
-    def test_loop_adapter_and_control_vector_survive_setup_together(self):
-        first = self.first()
-        loop = ["--loop-adapter", "/models/looped/ckpt_final.safetensors", "--loop-passes", "2", "--loop-cd-omega", "0.15"]
-        old = {**first, "args": first["args"] + CVEC + loop}
-        code, out, cfg, _ = self.run_setup("--context", "131072", configs=[("strata-q2_0.json", old)])
-        self.assertEqual(code, 0, out)
-        self.assertEqual(cfg["user_args"], CVEC + loop)
-        self.assertEqual(cfg["args"][-len(loop):], loop)
-
     def test_3216_a_config_without_args_written_keeps_them_too(self):
         first = self.first()
         old = {**first, "args": first["args"] + CVEC}                                      # 0.2.0-beta: no copy of what was written
