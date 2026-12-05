@@ -178,9 +178,10 @@ LOOP_HELP = LOOP_WORDS
 #: ("gguf", "cuda") is True (Q4-LOOP is merged: the CUDA Loop of the qwen4exp engine) and so is ("gguf", "metal") (the Metal Loop, #7776 and the dual-coda file); ("strata", "cuda") is True since
 #: Q4-LOOP's strata-q4-lite --serve Loop (INFO loop=1 loop_passes=2, INT #48: an engine older than that rejects the per-request loop_passes key, so the server sends it only when the INFO says so);
 #: the strata builds on HIP and Metal are not done and stay False.
+# ("gguf", "hip"): True in the gfx1030 fork (owner decision 2026-12-05): the HIP qwen4exp (q4_lite) engine compiles upstream's loop (STRATA_WITH_LOOP), compile-checked on gfx1030, no runtime evidence yet.
 # ("strata", "hip"): runtime evidence is the R9700 (RDNA4) only; RDNA2 / RDNA3 / gfx1151 are compile-checked (Q4-HIP, rx6000 / rx7900 / halo / rx9070 builds of strata-q4-lite with q4_loop.cu), see INT-0226.md.
 LOOP_READY = {("strata", "cuda"): True, ("strata", "hip"): True, ("strata", "metal"): True,
-              ("gguf", "cuda"): True, ("gguf", "hip"): False, ("gguf", "metal"): True}
+              ("gguf", "cuda"): True, ("gguf", "hip"): True, ("gguf", "metal"): True}
 LOOP_MTP_NOTE = "The draft layer is off while Loop (2 steps) is on."
 LOOP_ONE_REQUEST_NOTE = "Loop (2 steps) runs one request at a time."
 LOOP_COMING_NOTE = "Loop (2 steps) is coming: its engine support is not in this release yet, so it stays off."
