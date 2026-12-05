@@ -113,6 +113,16 @@ class TestInklingDialect(unittest.TestCase):
         self.assertFalse(inkling_dialect.thinking_on({"reasoning_effort": "none"}))
         self.assertFalse(inkling_dialect.thinking_on({"enable_thinking": False}))
 
+    def test_shared_settings_take_the_templates_levels(self):
+        # POST /settings and the config's reasoning_effort on an Inkling server: a level 0.0..0.99 or one of the template's words
+        from serve.server_parts.http_api import clean_shared_defaults
+        self.assertEqual(clean_shared_defaults({"reasoning_effort": "0.3"}, inkling=True), {"reasoning_effort": 0.3})
+        self.assertEqual(clean_shared_defaults({"reasoning_effort": "medium"}, inkling=True), {"reasoning_effort": "medium"})
+        with self.assertRaises(ValueError):
+            clean_shared_defaults({"reasoning_effort": "extreme"}, inkling=True)
+        with self.assertRaises(ValueError):
+            clean_shared_defaults({"reasoning_effort": 1.5}, inkling=True)
+
     def test_chat_template_renders_level_zero_for_none_and_the_level_for_the_rest(self):
         import tempfile
         tpl_src = (

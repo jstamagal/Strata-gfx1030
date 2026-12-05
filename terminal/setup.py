@@ -4038,6 +4038,8 @@ def verify_sha256(s: Path, size: int, sha: str, own: bool = False, repair=None, 
             fail(f"{s.name} is {have:,} bytes; the published file is {size:,}",
                  "it may be cut short or another version; your file was left as it is. Copy the whole published file into the folder")
         fail(f"{s.name} is {have:,} bytes, not {size:,}", "delete it and run setup again (the download restarts)")
+    if os.environ.get("STRATA_SKIP_SHA256") == "1":   # the same switch as the engine archive's: size checked, no hashing
+        return
     say(f"  checking {s.name} (SHA-256, {size / 1e9:.1f} GB) ...")
     digest = _hash_file(s, size)
     server_same = False                                # the repair read the whole file from the server and found no block that differs
@@ -4498,6 +4500,17 @@ def hip_mmq_tree(llama, meta: dict):
              "(--hip-prefill-mmq DIR builds them again)")
         return None
     return Path(saved)
+
+
+def hip_rdna2_defs(archs) -> list:
+    """Fork (RDNA2): an RX 6000 (gfx103x) build turns on the MMQ prompt library and the fork's RDNA2 prompt kernels (moe_mmq.cu).
+    Upstream's option defaults OFF and upstream setup names none, so without this a setup build of the fork is not the build
+    the RDNA2 numbers were measured on.  The switches are the owner's 11-23 gfx1030 build (Strata_donttouch/build-1123): the MMQ library
+    and the vendor patches 0005 (literal-zero VOP3P dot heads, MMQ and native paths) and 0007 (vector activation staging), all OFF upstream."""
+    if not any(str(a).startswith("gfx103") for a in archs):
+        return []
+    return ["-DSTRATA_PREFILL_MMQ=ON", "-DSTRATA_MMQ_VEC_COPY=ON", "-DSTRATA_MMQ_RDNA2_DOT_Z=ON",
+            *(f"-DSTRATA_RDNA2_DOT_Z_{p}=ON" for p in ("EXPERTS", "DENSE", "HEAD", "ATTN", "PROMPT"))]
 
 
 def patch_llama_cpp(llama: Path) -> None:
@@ -5992,7 +6005,7 @@ def build_engine_hip(gpu, llama, vision="none") -> Path:
                  f"-DCMAKE_HIP_COMPILER={rocm_clang(root)}", f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root}",
                  "-DCMAKE_PREFIX_PATH=" + ";".join([str(root), *libs]),
                  f"-DCMAKE_HIP_FLAGS=-isystem {root}/include --rocm-path={root} --rocm-device-lib-path={bitcode}",
-                 *isa_floor_defs(floor, bdir, meta), *mmq_defs], None, "")
+                 *hip_rdna2_defs(archs), *isa_floor_defs(floor, bdir, meta), *mmq_defs], None, "")
     if stale_binary(bdir / EXE):                         # #2054: no stamp for a binary of another version
         fail(f"the engine build finished without a new engine ({EXE} is version "
              f"{binary_engine_version(bdir / EXE)}, this source is {source_version()}): "

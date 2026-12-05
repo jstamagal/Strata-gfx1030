@@ -363,7 +363,7 @@ def load_shared_settings(path, warn=print, *, hy4: bool = False) -> dict:
     return out
 
 
-def clean_shared_defaults(d, hy4: bool = False) -> dict:
+def clean_shared_defaults(d, hy4: bool = False, inkling: bool = False) -> dict:
     """The Chat settings other apps get (POST /settings): only known keys, each checked; ValueError names a bad one."""
     if d is None:
         return {}
@@ -374,7 +374,17 @@ def clean_shared_defaults(d, hy4: bool = False) -> dict:
         if value is None or value == "":
             continue
         number = isinstance(value, (int, float)) and not isinstance(value, bool)
-        if key == "reasoning_effort":
+        if key == "reasoning_effort" and inkling:
+            from serve import inkling_dialect     # Inkling-2-Mini's template: a level in [0.0, 0.99] or one of its words
+            num = None
+            try:
+                num = float(value) if not isinstance(value, bool) else None
+            except (TypeError, ValueError):
+                pass
+            if (num is None or not 0.0 <= num <= 0.99) and str(value).strip().lower() not in inkling_dialect.EFFORT:
+                raise ValueError("reasoning_effort: a level 0.0..0.99, or " + ", ".join(inkling_dialect.EFFORT_LEVEL))
+            value = inkling_dialect.normalize_effort(value)
+        elif key == "reasoning_effort":
             if hy4 and value == "xhigh":
                 value = "max"
             elif hy4 and value == "no_think":
