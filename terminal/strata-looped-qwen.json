@@ -1,5 +1,5 @@
 {
-  "exe": "/home/ronald_rump/Strata_donttouch/terminal/engine/strata",
+  "exe": "/home/ronald_rump/Strata-gfx1030/terminal/engine/strata",
   "args": [
     "--pack",
     "/srv/models/Strata-data/packs/unsloth-IQ4_XS",
