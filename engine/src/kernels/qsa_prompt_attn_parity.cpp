@@ -9,6 +9,9 @@
 // then times both over a prompt chunk (the old one in batches of 32, as prefill.cpp calls it).
 // HIP builds (S6): the same checks for the RDNA4 / RDNA3 matrix-core kernel (STRATA_HIP_WMMA) and, on gfx103x, for the
 // dot4 kernel (STRATA_PA_DOT4); skipped (77) on other AMD cards.
+// Built with STRATA_PARITY_RDNA2 (hip_prompt_attn_rdna2): the same checks for the gfx103x kernel of STRATA_PROMPT_ATTN_RDNA2=1
+// (qsa_prompt_attn_rdna2) instead, skipped (77) off gfx103x; where the dot4 kernel applies (12 query heads per KV head) it is
+// checked and timed beside it, in the slot the CUDA build gives the INT8-MMA kernel.
 // Usage: qsa_prompt_attn_parity [context=32768] [queries=2048] [reps=5]
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
@@ -29,6 +32,7 @@
 namespace k = strata::kernels;
 
 namespace {
+bool g_rdna2 = false;   // hip_prompt_attn_rdna2: the kernel under test is qsa_prompt_attn_rdna2 (gfx103x), not qsa_prompt_attn_batch
 void ck(cudaError_t e, const char* w) {
     if (e != cudaSuccess) { std::fprintf(stderr, "%s: %s\n", w, cudaGetErrorString(e)); std::exit(2); }
 }
@@ -222,25 +226,30 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
     // int8 KV: v2 here, and the opt-in INT8-MMA kernel (STRATA_PROMPT_ATTN_IMMA) checked and timed below beside it
     if (fmt == 1) k::qsa_prompt_attn_set_imma(0);
     auto new_run = [&]() {
-        if (!k::qsa_prompt_attn_batch(d_q, pl, d_ids, d_steps, cap, s, d_new, nq, nullptr)) {
-            std::fprintf(stderr, "qsa_prompt_attn_batch refused the pools\n");
+        if (g_rdna2 ? !k::qsa_prompt_attn_rdna2(d_q, pl, d_ids, d_steps, cap, s, d_new, nq, nullptr)
+                    : !k::qsa_prompt_attn_batch(d_q, pl, d_ids, d_steps, cap, s, d_new, nq, nullptr)) {
+            std::fprintf(stderr, "%s refused the pools\n", g_rdna2 ? "qsa_prompt_attn_rdna2" : "qsa_prompt_attn_batch");
             std::exit(2);
         }
     };
     float* d_im = nullptr;
     ck(cudaMalloc(&d_im, nq * NH * HD * 4), "malloc");
-    auto imma_run = [&]() {
+    // the second kernel: the INT8-MMA one (CUDA); hip_prompt_attn_rdna2: the dot4 kernel beside the RDNA2 one, false where it
+    // does not apply (a compiled shape without 12 query heads per KV head), and then the slot is left out
+    auto imma_run = [&]() -> bool {
         k::qsa_prompt_attn_set_imma(1);
         const bool ok = k::qsa_prompt_attn_batch(d_q, pl, d_ids, d_steps, cap, s, d_im, nq, nullptr);
         k::qsa_prompt_attn_set_imma(0);
-        if (!ok) { std::fprintf(stderr, "qsa_prompt_attn_batch refused the pools (imma)\n"); std::exit(2); }
+        if (!ok && !g_rdna2) { std::fprintf(stderr, "qsa_prompt_attn_batch refused the pools (imma)\n"); std::exit(2); }
+        return ok;
     };
     old_run();
     new_run();
-    if (fmt == 1) imma_run();
+    bool imma = fmt == 1;
+    if (imma) imma = imma_run();
     ck(cudaDeviceSynchronize(), "run");
-    std::vector<float> o((size_t) (nq * NH * HD)), nw(o.size()), im(fmt == 1 ? o.size() : 0);
-    if (fmt == 1) ck(cudaMemcpy(im.data(), d_im, im.size() * 4, cudaMemcpyDeviceToHost), "down");
+    std::vector<float> o((size_t) (nq * NH * HD)), nw(o.size()), im(imma ? o.size() : 0);
+    if (imma) ck(cudaMemcpy(im.data(), d_im, im.size() * 4, cudaMemcpyDeviceToHost), "down");
     ck(cudaMemcpy(o.data(), d_old, o.size() * 4, cudaMemcpyDeviceToHost), "down");
     ck(cudaMemcpy(nw.data(), d_new, nw.size() * 4, cudaMemcpyDeviceToHost), "down");
     {   // a hash of the new kernel's output bits (bitwise A/B of two builds / switches)
@@ -290,7 +299,7 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
                 ref_scale = std::max(ref_scale, std::fabs(r));
                 err_old = std::max(err_old, std::fabs(o[at] - r));
                 err_new = std::max(err_new, std::fabs(nw[at] - r));
-                if (fmt == 1) err_im = std::max(err_im, std::fabs(im[at] - r));
+                if (imma) err_im = std::max(err_im, std::fabs(im[at] - r));
             }
         }
     }
@@ -316,7 +325,7 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
     ck(cudaEventSynchronize(e1), "time");
     cudaEventElapsedTime(&ms_new, e0, e1);
     bool ok_im = true;
-    if (fmt == 1) {   // the INT8-MMA kernel: the same bounds as v2's, against FP64 and against v2
+    if (imma) {   // the INT8-MMA kernel (hip_prompt_attn_rdna2: the dot4 kernel): the same bounds as v2's, against FP64 and against v2
         double d_iv = 0;
         for (size_t i = 0; i < o.size(); ++i) d_iv = std::max(d_iv, (double) std::fabs(im[i] - nw[i]));
         float ms_im = 0, ms_v2 = 0;
@@ -333,6 +342,12 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
             cudaEventElapsedTime(&ms_im, e0, e1);
         }
         ok_im = err_im <= std::max(4.0 * err_old, 1e-6 * ref_scale) && d_iv <= 1e-4 * scale;
+        if (g_rdna2)
+            std::printf("%s int8 DOT4 beside RDNA2 ctx %lld, %lld queries: vs FP64 %.3g (RDNA2 %.3g, FP32 split %.3g); DOT4 vs RDNA2 %.3g "
+                        "(%.2g of scale); RDNA2 %.3f, DOT4 %.3f ms per chunk (RDNA2 / DOT4 %.2fx)\n", ok_im ? "PASS" : "FAIL",
+                        (long long) ctx, (long long) nq, err_im, err_new, err_old, d_iv, d_iv / scale, ms_v2 / reps, ms_im / reps,
+                        ms_v2 / ms_im);
+        else
         std::printf("%s int8 IMMA ctx %lld, %lld queries: vs FP64 %.3g (v2 %.3g, FP32 %.3g); IMMA vs v2 %.3g (%.2g of scale); "
                     "v2 %.3f -> IMMA %.3f ms per chunk (%.2fx)\n", ok_im ? "PASS" : "FAIL", (long long) ctx, (long long) nq,
                     err_im, err_new, err_old, d_iv, d_iv / scale, ms_v2 / reps, ms_im / reps, ms_v2 / ms_im);
@@ -367,6 +382,19 @@ int main(int argc, char** argv) {
         int dev = 0;
         hipDeviceProp_t prop{};
         if (hipGetDevice(&dev) != hipSuccess || hipGetDeviceProperties(&prop, dev) != hipSuccess) return 2;
+#if defined(STRATA_PARITY_RDNA2)
+        // hip_prompt_attn_rdna2: the gfx103x kernel of STRATA_PROMPT_ATTN_RDNA2=1, and the dot4 kernel beside it
+        if (std::strncmp(prop.gcnArchName, "gfx103", 6) != 0) {
+            std::printf("SKIP: %s is not gfx103x (the RDNA2 prompt attention)\n", prop.gcnArchName);
+            return 77;
+        }
+        g_rdna2 = true;
+#if defined(_WIN32)
+        _putenv_s("STRATA_PROMPT_ATTN_RDNA2", "1");
+#else
+        setenv("STRATA_PROMPT_ATTN_RDNA2", "1", 1);
+#endif
+#endif
         if (std::strncmp(prop.gcnArchName, "gfx103", 6) == 0) {
             // RDNA2: the dot4 kernel (STRATA_PA_DOT4, opt-in in the engine); STRATA_PA_DOT4=2 in the environment
             // tests the two-digit variant, which is not expected to hold the FP32-level bounds below

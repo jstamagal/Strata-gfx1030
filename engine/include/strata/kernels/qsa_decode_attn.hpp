@@ -61,6 +61,12 @@ uint64_t qsa_decode_attn_scratch_floats(int64_t cap, const QsaShapes& s);
 void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* step,
                           int64_t cap, const QsaShapes& s, float* scratch, float* attn, void* stream);
 
+/// STRATA_PROMPT_ATTN_RDNA2=1 (opt-in, HIP gfx103x, int8 K/V; upstream PR #3381, Vop3p): the prompt's n_q queries without the
+/// decode path's split and merge (one block per query and KV head, online softmax), for any compiled group size (q4_lite's
+/// 8 query heads per KV head too, where the dot4 kernel of STRATA_PA_DOT4 does not apply).  False when it does not apply or is
+/// off (the caller keeps its path); FP32-level differences from the split path, not bitwise.
+bool qsa_prompt_attn_rdna2(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                           int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream);
 /// Plan v0.3 P5: `n_q` queries at once, each with its own selection: q [n_q, n_head, 256], ids [n_q, cap], steps
 /// [n_q, kStepCount], attn [n_q, n_head, 256]; scratch is `n_q` times the single-query size.
 void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,

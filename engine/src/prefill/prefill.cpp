@@ -6214,10 +6214,22 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // V dequantized from its q4_0 blocks to fp16 at gather)
                     static const bool old_attn = std::getenv("STRATA_PROMPT_ATTN_OLD") != nullptr;
                     const int64_t ld_a = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
+                    // STRATA_PROMPT_ATTN_RDNA2=1 (opt-in, HIP gfx103x, int8 K/V; #3381): one block per query and KV head, no split and
+                    // merge.  It writes the ungated output (m.attn), so gate_attn below runs after it.  With STRATA_KV_PF_SLOTS
+                    // (`resolved`) it runs a query batch at a time, after that batch's slots are resident.  False: the paths below.
+                    auto pa_rdna2 = [&](const float* q_, const int32_t* ids_, const int32_t* steps_, float* attn_, int64_t n_) {
+#if defined(STRATA_USE_HIP)
+                        return !old_attn && strata::kernels::qsa_prompt_attn_rdna2(q_, pools, ids_, steps_, m.cap, s, attn_, n_, m.cs);
+#else
+                        (void) q_; (void) ids_; (void) steps_; (void) attn_; (void) n_;
+                        return false;   // HIP only (the CUDA, SYCL and Metal builds never reference it)
+#endif
+                    };
+                    const bool rdna2_attn = !resolved && pa_rdna2(m.q, m.sel_ids, m.steps_dev, m.attn, T);
                     // STRATA_QSA_FUSE_GATE's epilogue reads the gate from Qf as FP32 rows (not with q16, STRATA_PF_NOWIDEN) over the
                     // whole chunk at once; STRATA_KV_PF_SLOTS (`resolved`) makes the slots resident a query batch at a time
                     // below, so this call would read slots not resolved yet: both take the attention + gate_attn
-                    const bool gated = !old_attn && !st.kv_rot && !st.kv_hybrid && !q16 && !resolved && qsa_fuse_gate() &&
+                    const bool gated = !rdna2_attn && !old_attn && !st.kv_rot && !st.kv_hybrid && !q16 && !resolved && qsa_fuse_gate() &&
                                        strata::kernels::qsa_prompt_attn_batch_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.Qf,
                                                                                     m.attn_h, ld_a > 0 ? ld_a : ZV, T, m.cs);
                     {
@@ -6243,8 +6255,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             const int32_t* steps = m.steps_dev + t0 * strata::kernels::kStepCount;
                             strata::kernels::kv_stream_resolve(st.map, pools, st.host, core::qsa_kv_format(st),
                                                                ids, steps, nb, m.cap, s, m.cs);
-                            if (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q + t0 * ZV, pools, ids, steps,
-                                                                                 m.cap, s, m.attn + t0 * ZV, nb, m.cs))
+                            if (!pa_rdna2(m.q + t0 * ZV, ids, steps, m.attn + t0 * ZV, nb) &&
+                                (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q + t0 * ZV, pools, ids, steps,
+                                                                                 m.cap, s, m.attn + t0 * ZV, nb, m.cs)))
                                 for (int64_t j = 0; j < nb; j += m.attn_batch) {
                                     const int64_t count = std::min(m.attn_batch, nb - j);
                                     strata::kernels::qsa_decode_attn_batch(m.q + (t0 + j) * ZV, pools,
@@ -6252,7 +6265,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                         m.attn_scratch, m.attn + (t0 + j) * ZV, count, m.cs);
                                 }
                         }
-                    } else if (!gated && (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
+                    } else if (!gated && !rdna2_attn && (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
                                                                                                m.attn, T, m.cs)))
 #if !defined(STRATA_GPU_METAL)   // qsa_pattn.cu is in the CUDA / HIP kernel library only
                         if (!(strata::kernels::pattn_mode() != 0 &&
