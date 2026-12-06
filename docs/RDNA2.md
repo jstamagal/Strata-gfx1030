@@ -107,7 +107,7 @@ Left out, with the reason:
 | `STRATA_HC_PERSIST_Q8` (0002) | `STRATA_HC_REQ8` with the wide int8 kernels is live here and measured (agent decode +7.5%, per-case median). |
 | `STRATA_F16_NOWIDEN` (0002) | `STRATA_PF_NOWIDEN`, a default here, covers more products. |
 | `STRATA_MMVQ_NW1` (0002) | `STRATA_MMVQ_ROW` and `STRATA_MMVQ_SET`, defaults here, are the same idea. |
-| `STRATA_EXP_TABLE` and the mode 9 expert kernels (0002, 0008) | Mode 8 is the default for every format here, with `STRATA_EXP_IQ2S` and `STRATA_EXPERT_DOWN_L`. The expert kernels were measured at 377 to 483 of the card's 512 GB/s: memory is the limit, not the sums mode 9 shortens. |
+| `STRATA_EXP_TABLE` and the mode 9 expert kernels (0002, 0008) | Mode 8 is the default for every format here. Mode 9 changes two things in the mode 8 gate/up kernel: signs negated in three operations, and shorter warp sums. This tree's own gate/up kernel for IQ2_S, IQ3_XXS and IQ3_S (`STRATA_EXP_IQ2S`, a default) already negates signs that way, and `STRATA_EXPERT_DOWN_L` covers the down rows. The expert kernels were measured at 377 to 483 of the card's 512 GB/s: memory is the limit, not the sums. |
 | Six decode fusions, GDN pre-step fusion (0004, 0008) | They remove launches on the doorbell and fetch path. With every expert resident that path does not run, and a removed launch measured about 1.6 us here. |
 | Lookup windows of 8, `STRATA_PIPELINE_LOOKUP_RUN` (0008) | Already in this tree. |
 | Qwen4 geometry, tokenizer, drafter experts (0009) | Already in this tree through upstream. |
