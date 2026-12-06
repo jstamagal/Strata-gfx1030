@@ -998,6 +998,12 @@ inline bool pf_dm16() {
     static const bool on = [] { const char* e = std::getenv("STRATA_PF_DM16"); return e != nullptr && e[0] == '1'; }();
     return on;
 }
+// E957 (STRATA_DENSE_I8_UPMIX=1, with STRATA_DENSE_I8=1 on gfx103x): the int8 hyper-connection up projection runs gr_mix_r
+// as its epilogue (Gemm::upmix_once); a product that does not take that path leaves `gated` to the mix as before
+inline bool dense_i8_upmix_req() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_DENSE_I8_UPMIX"); return e != nullptr && e[0] == '1'; }();
+    return v;
+}
 inline bool hc_upmix() {
     static const bool v = [] { const char* e = std::getenv("STRATA_HC_UPMIX"); return e != nullptr && e[0] == '1'; }();
     return v;
@@ -5673,8 +5679,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 static const bool hc_gated16 = [] { const char* e = std::getenv("STRATA_HC_GATED16"); return e && e[0] == '1'; }();
                 const bool want_g16 = hc_gated16 && !upmixed && !gr_unfused() && !m.lo16_lo && wu->q8_scale == nullptr;
                 if (want_g16) m.gemm.keep_f16_next();
+                // E957 (STRATA_DENSE_I8_UPMIX=1): when the product below runs whole as int8 it writes `mixed` itself (gr_mix_r as its epilogue)
+                const bool i8um = !upmixed && dense_i8_upmix_req() && !gr_unfused() && !m.lo16_lo && !m.mixed_bf_lo;
+                if (i8um) m.gemm.upmix_once({m.R, m.grs, (const float*) wn->data, m.mixed, m.mixed_bf, m.mixed_h, N});
                 if (!upmixed && !bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, m.cs)) return false;
-                const bool g16 = want_g16 && m.gemm.kept_f16();
+                const bool g16 = want_g16 && m.gemm.kept_f16();   // false when the int8 upmix took the product (Y was not written)
+                if (i8um) upmixed = m.gemm.take_upmixed();
                 pt.mark(kPfHcInj, cs);
                 if (!hcd && !downinj && !bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
                 pt.mark(kPfHcMix, cs);
@@ -10388,9 +10398,13 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     normed = false;
                     if (!bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, 0, cs)) return false;
                     gr_silu(m.lo, m.lo16, T, cs, m.lo16_lo);
+                    const bool i8um = dense_i8_upmix_req() && !gr_unfused() && !m.lo16_lo && !m.mixed_bf_lo;   // E957
+                    if (i8um) m.gemm.upmix_once({m.R, m.grs, (const float*) wn->data, m.mixed, m.mixed_bf, m.mixed_h, N});
                     if (!bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, cs)) return false;
+                    const bool upmixed = i8um && m.gemm.take_upmixed();
                     if (!bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err, 0, m.xn16_lo, 0, cs)) return false;
-                    if (gr_unfused()) gr_mix(m.xn, m.gated, m.mixed, m.mixed_bf, T, cs, m.mixed_h, m.mixed_bf_lo);
+                    if (upmixed) {
+                    } else if (gr_unfused()) gr_mix(m.xn, m.gated, m.mixed, m.mixed_bf, T, cs, m.mixed_h, m.mixed_bf_lo);
                     else gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, cs, m.mixed_h,
                                   m.mixed_bf_lo);
                     if (wd_q8.data) {   // the HC GEMMs that read the scratch are enqueued: the next user waits for them
