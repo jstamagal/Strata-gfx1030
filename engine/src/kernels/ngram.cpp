@@ -404,7 +404,10 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
     const bool nvfp4x16 = std::strcmp(t->type_name(), "I8") == 0 && fmt_key != nullptr && fmt_key->s == "nvfp4x16";
     const uint64_t want_ne0 = nvfp4x16 ? (uint64_t) PLE_ROW_BYTES_NVFP4 : (uint64_t) PLE_HEAD_DIM;
     if (t->shape.size() != 2 || t->shape[0] != want_ne0) {
-        err = "per_layer_token_embd.weight has an unexpected shape";
+        std::string got = "[";
+        for (size_t i = 0; i < t->shape.size(); ++i) got += (i ? ", " : "") + std::to_string(t->shape[i]);
+        err = "per_layer_token_embd.weight has an unexpected shape: " + got + "] in " + gguf_path + "; this engine reads a table of shape [" +
+              std::to_string(want_ne0) + ", rows] (" + std::to_string(want_ne0) + (nvfp4x16 ? " bytes" : " values") + " a row, any number of rows)";
         close();
         return false;
     }

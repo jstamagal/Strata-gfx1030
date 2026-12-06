@@ -11,6 +11,16 @@
 //   --mtp MTP.strata [--spec K] [--mtp-vocab N (draft head over the first N token ids, default 65536, 0 = all)] [--spec-eager]         speculative decoding (K drafts per round, 1..3, default 2) for --ids ... --gen N (greedy: the ids are the plain greedy ones)
 //   --prompts FILE --gen N [--mtp ...]  one comma-separated id list per line: plain greedy, then (with --mtp) speculative, compared, with tok/s and the acceptance per step
 // Options: --kv fp16|int8|fp8|k8v4|q4_0 (fp16) --max-tokens N (256) --max-ctx N (8192) --device N --top K (256) --capture-dir DIR --version
+//
+// The n-gram (PLE) table is whatever --ple-gguf names: the file is taken as it is.  Its row count is its own (a row the model's hash asks for past the end reads as zeros, a longer
+// table's extra rows are never read); only what the reader cannot do without is checked (the tensor per_layer_token_embd.weight, a row width of ple_embed_dim / 16 values, a format it reads).
+//   --no-ple                            run without the table: the n-gram layer adds nothing (also what a start without --ple-gguf does); wins over --ple-gguf
+//   --ple-io auto|direct|ram|mmap       where the table lives (mmap: mapped, not locked - the quick one while swapping tables)
+// Host-only looks at a table (nothing below starts a GPU; they exit when done):
+//   --ple-info                          the model's hash (rows per head, their offsets, the rows it reaches) and the table's facts side by side
+//   --ple-rows --ids 1,2,3              the 16 table rows each token reads (* = past the table's end)
+//   --ple-dump FILE --ids ...           the gathered rows as float32 [tokens][ple_embed_dim]: what the engine uploads for those tokens
+//   --ple-compare OTHER.gguf --ids ...  --ple-gguf's table against another one on those tokens: which tokens differ, by how much
 #include "strata/ling32/ling32_json.hpp"
 #include "strata/q4lite/q4_file.hpp"
 
@@ -97,6 +107,9 @@ struct Opts {
     bool kv_init_set = false;
     int kv_init_cells = 8192;           // --kv-init-cells N: KV cells mapped at start with --elastic
     int ring_slots = 0;                 // --ring-slots N: slots of the SSD tier's pinned ring (default 1024)
+    bool no_ple = false;                 // --no-ple: no n-gram table on purpose (the PLE layer adds nothing); wins over --ple-gguf
+    bool ple_info = false, ple_rows = false;   // --ple-info / --ple-rows: host-only looks at the table and the model's hash (ple_debug_mode)
+    std::string ple_dump, ple_compare;   // --ple-dump FILE / --ple-compare OTHER.gguf: the gathered rows of --ids, written / compared with another table (host only)
     std::string ple_io = "auto";         // --ple-io auto|direct|ram|mmap: the PLE (engram) table. auto: locked in RAM when it fits the RAM left after the experts, else read from the drive; direct: always the drive; ram: always RAM
     long long test_pin_limit_mib = 0;   // --test-pin-limit-mib N: test hook, a pinned request above N MiB fails (the fail-soft shrink of the RAM tier)
     int usage_swaps = 64;               // --usage-swaps N: swaps per round of the runtime expert usage tracking (0 = off)
@@ -160,6 +173,11 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--kv-init-cells") { o.kv_init_cells = std::atoi(next()); o.kv_init_set = true; }
         else if (a == "--ram-budget-mib") o.ram_budget_mib = std::atoll(next());
         else if (a == "--ple-io") o.ple_io = next();
+        else if (a == "--no-ple") o.no_ple = true;
+        else if (a == "--ple-info") o.ple_info = true;
+        else if (a == "--ple-rows") o.ple_rows = true;
+        else if (a == "--ple-dump") o.ple_dump = next();
+        else if (a == "--ple-compare") o.ple_compare = next();
         else if (a == "--usage-swaps") o.usage_swaps = std::atoi(next());
         else if (a == "--test-pin-limit-mib") o.test_pin_limit_mib = std::atoll(next());
         else if (a == "--usage-profile") o.usage_profile = next();
@@ -227,6 +245,117 @@ bool parse_args(int argc, char** argv, Opts& o) {
 void write_f32(const std::string& path, const std::vector<float>& v) {
     std::ofstream f(path, std::ios::binary);
     f.write(reinterpret_cast<const char*>(v.data()), static_cast<std::streamsize>(v.size() * sizeof(float)));
+}
+
+// ---- the n-gram (PLE) table is the user's: any file, or none.  The model's hash names rows; the table has the rows it has.
+// The last row the hash can ask for, plus one (the heads' ranges lie one after the other).
+uint64_t ple_hash_reach(const PleHash& h) {
+    uint64_t r = 0;
+    for (size_t i = 0; i < h.vocab.size() && i < h.offset.size(); ++i) r = std::max<uint64_t>(r, h.offset[i] + h.vocab[i]);
+    return r;
+}
+// One plain clause on how a table's row count sits against the hash: never a refusal (the reader answers a row past the end with zeros).
+std::string ple_fit_words(uint64_t reach, uint64_t rows) {
+    char b[240];
+    if (reach == rows)
+        std::snprintf(b, sizeof b, "the model's n-gram hash reaches %llu rows, the table has exactly those", static_cast<unsigned long long>(reach));
+    else if (reach < rows)
+        std::snprintf(b, sizeof b, "the model's n-gram hash reaches %llu rows; the table's last %llu rows are never read", static_cast<unsigned long long>(reach),
+                      static_cast<unsigned long long>(rows - reach));
+    else
+        std::snprintf(b, sizeof b, "the model's n-gram hash reaches %llu rows; the %llu past the table's end read as zeros", static_cast<unsigned long long>(reach),
+                      static_cast<unsigned long long>(reach - rows));
+    return b;
+}
+PleHash ple_hash_of(const Q4Cfg& c) {   // as Q4Engine::init builds it (the single PLE layer: index 0)
+    PleHash h;
+    h.init(c.ngram, c.ngram_heads, c.ngram_vocab_base, c.V, c.ngram_seed, 0, c.eos_id);
+    return h;
+}
+
+// --ple-info / --ple-rows / --ple-dump / --ple-compare: host only.  The model file gives the hash, the tables are memory-mapped (not locked) and read row by row; no GPU is started.
+int ple_debug_mode(const Opts& o, const Q4File& f) {
+    const Q4Cfg& c = f.cfg();
+    const PleHash hash = ple_hash_of(c);
+    const int nh = hash.n_heads;   // table rows one token reads
+    const uint64_t reach = ple_hash_reach(hash);
+    std::printf("PLE debug (host only: no GPU is started)\n");
+    std::printf("model: n-gram size %d, %d heads per n-gram = %d rows a token, %d values a row (ple_embed_dim %d), vocab base %lld, seed %d, eos %d, PLE layer(s):", c.ngram, c.ngram_heads, nh,
+                nh > 0 ? c.ple_dim / nh : 0, c.ple_dim, static_cast<long long>(c.ngram_vocab_base), c.ngram_seed, c.eos_id);
+    for (int l : c.ple_layers) std::printf(" %d", l);
+    std::printf("%s\n", c.ple_layers.empty() ? " none" : "");
+    strata::kernels::PleTable tab;
+    strata::kernels::PleIoOptions io;
+    io.mode = strata::kernels::PleIo::Mmap;   // mapped, not locked: a look pins nothing
+    std::string err;
+    const bool have = !o.ple.empty();
+    if (have) {
+        if (!tab.open(o.ple, err, io)) { std::fprintf(stderr, "PLE open %s: %s\n", o.ple.c_str(), err.c_str()); return 1; }
+        std::printf("table %s: %s, %llu rows, %.2f GiB; %s\n", o.ple.c_str(), tab.format(), static_cast<unsigned long long>(tab.rows()), tab.table_bytes() / 1073741824.0,
+                    ple_fit_words(reach, tab.rows()).c_str());
+    } else {
+        std::printf("table: none (%s); the model's n-gram hash reaches %llu rows\n", o.no_ple ? "--no-ple" : "no --ple-gguf", static_cast<unsigned long long>(reach));
+    }
+    if (o.ple_info) {
+        for (int h = 0; h < nh; ++h) {
+            const uint64_t v = h < static_cast<int>(hash.vocab.size()) ? hash.vocab[h] : 0, off = h < static_cast<int>(hash.offset.size()) ? hash.offset[h] : 0;
+            std::printf("  head %2d (%d-gram): %llu rows from row %llu%s\n", h, 2 + (hash.heads_per > 0 ? h / hash.heads_per : 0), static_cast<unsigned long long>(v),
+                        static_cast<unsigned long long>(off), have && off + v > tab.rows() ? (off >= tab.rows() ? "   <- all past the table's end" : "   <- runs past the table's end") : "");
+        }
+    }
+    if (!o.ple_rows && o.ple_dump.empty() && o.ple_compare.empty()) return 0;
+    const std::vector<int> ids = parse_ids(o.ids_csv);
+    if (ids.empty()) { std::fprintf(stderr, "--ple-rows / --ple-dump / --ple-compare need the tokens: --ids 1,2,3 or --ids-file FILE\n"); return 2; }
+    const size_t N = ids.size(), pe = static_cast<size_t>(c.ple_dim);
+    const std::vector<int32_t> ctx(static_cast<size_t>(std::max(1, c.ngram - 1)), c.eos_id);   // before the first token the context is EOS, as at the start of a sequence
+    std::vector<uint32_t> rows(N * static_cast<size_t>(nh));
+    hash.rows(ids.data(), static_cast<int>(N), ctx.data(), rows.data());
+    if (o.ple_rows) {
+        size_t past = 0;
+        for (size_t i = 0; i < N; ++i) {
+            std::printf("token %zu id %d:", i, ids[i]);
+            for (int h = 0; h < nh; ++h) {
+                const uint32_t r = rows[i * nh + h];
+                const bool out = have && r >= tab.rows();
+                past += out ? 1 : 0;
+                std::printf(" %u%s", r, out ? "*" : "");
+            }
+            std::printf("\n");
+        }
+        if (have) std::printf("%zu of %zu rows are past the table's end (*): they read as zeros\n", past, N * static_cast<size_t>(nh));
+    }
+    if (o.ple_dump.empty() && o.ple_compare.empty()) return 0;
+    if (!have) { std::fprintf(stderr, "--ple-dump / --ple-compare need a table: --ple-gguf FILE\n"); return 2; }
+    std::vector<float> a(N * pe);
+    if (!tab.gather_batch(rows.data(), N, a.data(), err)) { std::fprintf(stderr, "PLE gather %s: %s\n", o.ple.c_str(), err.c_str()); return 1; }
+    if (!o.ple_dump.empty()) {
+        write_f32(o.ple_dump, a);
+        std::printf("wrote %s: %zu tokens x %zu float32 (the rows the engine uploads for these tokens, before its own transform)\n", o.ple_dump.c_str(), N, pe);
+    }
+    if (!o.ple_compare.empty()) {
+        strata::kernels::PleTable other;
+        if (!other.open(o.ple_compare, err, io)) { std::fprintf(stderr, "PLE open %s: %s\n", o.ple_compare.c_str(), err.c_str()); return 1; }
+        std::printf("other %s: %s, %llu rows, %.2f GiB; %s\n", o.ple_compare.c_str(), other.format(), static_cast<unsigned long long>(other.rows()), other.table_bytes() / 1073741824.0,
+                    ple_fit_words(reach, other.rows()).c_str());
+        std::vector<float> b(N * pe);
+        if (!other.gather_batch(rows.data(), N, b.data(), err)) { std::fprintf(stderr, "PLE gather %s: %s\n", o.ple_compare.c_str(), err.c_str()); return 1; }
+        size_t same = 0, shown = 0;
+        double worst = 0.0, sum_abs = 0.0, dot = 0.0, na = 0.0, nb = 0.0;
+        for (size_t i = 0; i < N; ++i) {
+            double mx = 0.0;
+            for (size_t d = 0; d < pe; ++d) {
+                const double x = a[i * pe + d], y = b[i * pe + d], e = std::fabs(x - y);
+                mx = std::max(mx, e);
+                sum_abs += e; dot += x * y; na += x * x; nb += y * y;
+            }
+            worst = std::max(worst, mx);
+            if (mx == 0.0) ++same;
+            else if (shown < 16) { std::printf("  token %zu id %d differs: max |a - b| %.6g\n", i, ids[i], mx); ++shown; }
+        }
+        std::printf("compare: %zu of %zu tokens identical; max |a - b| %.6g, mean |a - b| %.6g, cosine %.6f%s\n", same, N, worst, sum_abs / static_cast<double>(N * pe),
+                    na > 0.0 && nb > 0.0 ? dot / std::sqrt(na * nb) : 0.0, N - same > shown ? " (the first 16 differing tokens are listed)" : "");
+    }
+    return 0;
 }
 
 // top-K (descending) + logsumexp of one logits row
@@ -336,11 +465,16 @@ int main(int argc, char** argv) {
     }
     for (const std::string& w : o.ignored)
         std::fprintf(stderr, "strata-q4-lite: note: %s is accepted and ignored (that feature is not built into this engine yet)\n", w.c_str());
+    if (o.no_ple && !o.ple.empty()) {   // --no-ple wins: the table named beside it is not opened, read or locked in RAM
+        std::fprintf(stderr, "strata-q4-lite: note: --no-ple: the n-gram table %s is not opened\n", o.ple.c_str());
+        o.ple.clear();
+    }
     std::string err;
     Q4File f;
     if (!f.open(o.model, err)) { std::fprintf(stderr, "open: %s\n", err.c_str()); return 1; }
     const Manifest& man = f.man();
     std::printf("model %s tier %s format %s geometry %s, %zu trunk tensors\n", man.model_name.c_str(), man.tier.c_str(), man.format.c_str(), man.geometry.c_str(), man.trunk.size());
+    if (o.ple_info || o.ple_rows || !o.ple_dump.empty() || !o.ple_compare.empty()) return ple_debug_mode(o, f);   // host only: before anything asks a GPU
     if (!o.mtp.empty()) {   // CUDA and HIP
         // The drafter's scratch + KV, its weights and experts, the verify-window graphs and the engine's prefill workspace are allocated AFTER the experts took the card, so they come out of the VRAM reserve,
         // and the reserve of 1000 MiB above (measured with chunk 256 and a short context on a 12 GB RTX 3060) does not cover them once the chunk is 512 / 1024 or the context is 128K ("MTP init: cudaMalloc (MTP
@@ -416,6 +550,10 @@ int main(int argc, char** argv) {
         }
         if (!ple.open(o.ple, err, io)) { std::fprintf(stderr, "PLE open: %s\n", err.c_str()); return 1; }
         std::printf("PLE table %s: %llu rows\n", ple.format(), static_cast<unsigned long long>(ple.rows()));
+        // the table is the one the start names, taken as it is: said once, never refused
+        std::printf("PLE table file %s: %s\n", o.ple.c_str(), ple_fit_words(ple_hash_reach(ple_hash_of(f.cfg())), ple.rows()).c_str());
+    } else {
+        std::printf("PLE table: none (%s): the n-gram layer adds nothing in this run\n", o.no_ple ? "--no-ple" : "no --ple-gguf given");
     }
     EngineOptions eo;
     eo.max_tokens = o.max_tokens;

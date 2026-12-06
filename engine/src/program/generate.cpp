@@ -792,6 +792,7 @@ struct Options {
     /// are wrong; if it disagrees, the head is wrong.  Nothing else in the engine can be split that cheaply.
     std::string ple_gguf;              // the ORIGINAL second GGUF shard: the PLE table is not in the pack
     bool no_ple = false;              // explicit diagnostic ablation; never a normal inference default
+    bool ple_any = false;             // --ple-any: --ple-gguf's table is taken as it is (the hash may reach past its end: those rows read as zeros)
     bool stream_token = false;        // R2.6 experiment: ordered work on the session stream
     bool check_logits = false;        // optional full-vocabulary finite scan
     bool gr_fp32_activations = false;  // pinned CUDA single-token BF16 activation contract
@@ -1257,6 +1258,8 @@ void usage() {
                  "  --ple-gguf PATH      required PLE table (original second GGUF shard); with --native, the model's\n"
                  "                       shard that holds per_layer_token_embd.weight when not given\n"
                  "  --no-ple             explicit diagnostic ablation of the PLE layer\n"
+                 "  --ple-any            take --ple-gguf's table as it is: do not refuse one the model's n-gram hash does not fit\n"
+                 "                       (a row the hash asks for past the table's end reads as zeros)\n"
                  "  --ple-io direct|mmap|ram  n-gram table reads (plan v0.3 P2). direct (default): unbuffered SSD\n"
                  "                       reads, the table never enters RAM or the file cache; mmap: A/B arm;\n"
                  "                       ram: the whole table locked in RAM at start (VirtualLock on Windows,\n"
@@ -4086,6 +4089,7 @@ int main(int argc, char** argv) {
         else if (a == "--dump-routing") o.dump_routing = next("--dump-routing");
         else if (a == "--ple-gguf") o.ple_gguf = next("--ple-gguf");
         else if (a == "--no-ple") o.no_ple = true;
+        else if (a == "--ple-any") o.ple_any = true;
         else if (a == "--ple-io") { o.ple_io = next("--ple-io"); o.ple_io_explicit = true; }
         else if (a == "--ple-row-cache") o.ple_row_cache = std::atoll(next("--ple-row-cache"));
         else if (a == "--ple-inflight") o.ple_inflight = std::atoi(next("--ple-inflight"));
@@ -6747,7 +6751,10 @@ int main(int argc, char** argv) {
             if (ple_consts_run.offset[h] + ple_consts_run.vocab[h] > ple_table.rows()) {
                 std::fprintf(stderr, "strata generate: PLE head %d reaches row %llu but the table has %llu rows (the model file's hash constants do not fit its PLE table)\n",
                              h, (unsigned long long) (ple_consts_run.offset[h] + ple_consts_run.vocab[h]), (unsigned long long) ple_table.rows());
-                return 1;
+                if (!o.ple_any) return 1;
+                // --ple-any: the table is the person's own (another model's, a cut or a combined one): every read of a row past its end gives zeros (PleTable)
+                std::fprintf(stderr, "strata generate: --ple-any: the table is used as it is; rows past its end read as zeros\n");
+                break;
             }
         }
         if (o.ple_delay_us > 0) ple_table.set_injected_delay_us(o.ple_delay_us);

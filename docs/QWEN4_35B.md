@@ -329,3 +329,35 @@ top-k per verify row, where vLLM's `index_share_for_mtp_iteration` reuses the an
 (a speed/accuracy trade-off to measure, not a correctness fix).  Per-slot DFlash2 drafts on a layer split still
 need serial windows (`--batch-groups 1`), where a draft-carrying window holds 8 rows: at 16 slots every row is a
 slot's token, so nothing is left to draft with - the reason `--batch-mtp` reads the same there.
+
+## 14. The n-gram (PLE) table is yours: none, any file, and ways to look at it
+
+For work on the table itself (another model's table, a cut one, one you built). The engine takes the file as it is
+and says once what it sees. It never asks whose table it is.
+
+**`strata-q4-lite` (the `.strata` builds, Compact / Balanced / Ultra):**
+
+| Option | What it does |
+|---|---|
+| `--ple-gguf FILE` | The table. Any GGUF with `per_layer_token_embd.weight`, rows of 128 values (`ple_embed_dim` 2048 / 16 heads), in a format the reader knows. The number of rows is the file's own: a row the model's hash asks for past the end reads as zeros, extra rows are never read. One line at the start says which case it is. |
+| `--no-ple` | No table on purpose: the n-gram layer adds nothing. It wins over `--ple-gguf`. A start without `--ple-gguf` does the same and now says so. |
+| `--ple-io auto\|direct\|ram\|mmap` | Where the table lives. `mmap` maps it without locking 20 GiB of RAM: the quick one while swapping tables. The server now passes it on. |
+| `--ple-info` | The model's hash (rows per head, offsets, the rows it reaches) beside the table's format, rows and size. |
+| `--ple-rows --ids 1,2,3` | The 16 table rows each token reads; `*` marks a row past the table's end. |
+| `--ple-dump FILE --ids ...` | The gathered rows as float32 `[tokens][2048]`: what the engine uploads for those tokens. |
+| `--ple-compare OTHER.gguf --ids ...` | `--ple-gguf`'s table against another on those tokens: how many differ, the largest difference, the cosine. |
+
+The last four are host-only: they read the model file's header and the table, start no GPU, and exit. Tokens also
+come from `--ids-file`. The context before the first token is EOS, as at the start of a sequence.
+
+Checked on 2026-12-06 with `Qwen4-35B-A3B-Balanced.strata` and `Qwen4-35B-A3B-PLE-Q8_0.gguf` (Q8_0, 160,003,086
+rows): the hash reaches exactly 160,003,086 rows; a table compared with itself is identical on every token; a
+Qwen3.8-Flash-Next table (rows of 160 values) is refused with its shape and the shape the engine reads. The engine
+has not been started on a GPU with a foreign or a missing table here.
+
+**The server** passes `--ple-gguf`, `--no-ple` and `--ple-io` to `strata-q4-lite` unchanged. It never judges the
+table; it only says so when the file a config names is not on the disk.
+
+**`strata` at the q4_lite shape (the GGUF builds):** `--ple-gguf FILE` and `--no-ple` were there already. It refused
+a table shorter than the hash reaches; `--ple-any` now takes such a table as it is (those rows read as zeros).
+`--no-ple` together with `--native` is still refused there.
