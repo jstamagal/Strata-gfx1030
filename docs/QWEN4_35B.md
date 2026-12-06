@@ -330,34 +330,87 @@ top-k per verify row, where vLLM's `index_share_for_mtp_iteration` reuses the an
 need serial windows (`--batch-groups 1`), where a draft-carrying window holds 8 rows: at 16 slots every row is a
 slot's token, so nothing is left to draft with - the reason `--batch-mtp` reads the same there.
 
-## 14. The n-gram (PLE) table is yours: none, any file, and ways to look at it
+## 14. The n-gram (PLE) table is yours: none, any file, the hash that goes with it, and ways to look at it
 
-For work on the table itself (another model's table, a cut one, one you built). The engine takes the file as it is
-and says once what it sees. It never asks whose table it is.
+For work on the table itself (another model's table, a cut one, one you trained or built). The engine takes the file
+as it is. It never asks whose table it is.
 
-**`strata-q4-lite` (the `.strata` builds, Compact / Balanced / Ultra):**
+### The hash follows the table
+
+A table file holds rows. Which rows a token reads is decided by a hash, and a table only means something under the
+hash it was filled with. Read under another hash it gives rows that are in range and look like any others, of the
+wrong n-grams. Nothing fails. So the engines take the hash from the table, in this order:
+
+1. `--ple-hash`, when you give it.
+2. The settings the table file carries in its own metadata: the GGUF keys `<arch>.ple.layer_multipliers`,
+   `.head_vocab_sizes` and `.head_offsets` (3, 16 and 16 numbers). The published `Qwen4-35B-A3B-PLE-Q8_0.gguf` carries
+   them. A table you build can too, and then pointing at the file is all it takes.
+3. The model's own hash.
+
+One line at the start says which hash is used and how the table's row count sits against it. When nobody chose the hash
+and the row count is the one another vocab base gives, that line is a warning and names the base.
+
+| `--ple-hash` | The hash |
+|---|---|
+| `auto` (default) | the table file's own settings, else the model's |
+| `model` | the model's own, whatever the table file says |
+| `table` | the table file's, and stop when it carries none |
+| `base=N[,seed=S][,vocab=V][,eos=E][,layer=L]` | the recipe both published models use, with these numbers; what is left out stays the model's. Head sizes are the 16 primes from N on. Qwen4-35B-A3B is `base=10000000`, Qwen3.8-Flash-Next `base=20000000`; both have seed 1234 and token vocab 248320, so their multipliers are the same |
+| `FILE.json` | any hash: `{"layer_multipliers": [3], "head_vocab_sizes": [16], "head_offsets": [16], "eos_token_id": N}` |
+
+What stays fixed: 16 rows a token (8 heads for 2-grams, 8 for 3-grams), the row width (128 values for Qwen4, the n-gram
+layer's input divided by 16), and row numbers below 4,294,967,296.
+
+### The options
 
 | Option | What it does |
 |---|---|
-| `--ple-gguf FILE` | The table. Any GGUF with `per_layer_token_embd.weight`, rows of 128 values (`ple_embed_dim` 2048 / 16 heads), in a format the reader knows. The number of rows is the file's own: a row the model's hash asks for past the end reads as zeros, extra rows are never read. One line at the start says which case it is. |
-| `--no-ple` | No table on purpose: the n-gram layer adds nothing. It wins over `--ple-gguf`. A start without `--ple-gguf` does the same and now says so. |
-| `--ple-io auto\|direct\|ram\|mmap` | Where the table lives. `mmap` maps it without locking 20 GiB of RAM: the quick one while swapping tables. The server now passes it on. |
-| `--ple-info` | The model's hash (rows per head, offsets, the rows it reaches) beside the table's format, rows and size. |
-| `--ple-rows --ids 1,2,3` | The 16 table rows each token reads; `*` marks a row past the table's end. |
-| `--ple-dump FILE --ids ...` | The gathered rows as float32 `[tokens][2048]`: what the engine uploads for those tokens. |
-| `--ple-compare OTHER.gguf --ids ...` | `--ple-gguf`'s table against another on those tokens: how many differ, the largest difference, the cosine. |
+| `--ple-gguf FILE` | The table: any GGUF with `per_layer_token_embd.weight` of the engine's row width, in a format the reader knows. The row count is the file's own: a row past the end reads as zeros, extra rows are never read. |
+| `--no-ple` | No table on purpose: the n-gram layer adds nothing. It wins over `--ple-gguf`. (`strata-q4-lite`; in `strata` it is refused together with `--native`.) |
+| `--ple-hash ...` | Above. |
+| `--ple-io auto\|direct\|ram\|mmap` | Where the table lives. `mmap` maps it without locking its size in RAM: the quick one while swapping tables. |
+| `--ple-trace N` | `strata-q4-lite` only: the running engine prints the rows and the gathered vector of the first N tokens it looks up, with the position and how the call came (a prompt chunk, one token, a verify window). |
+| `--ple-any` | `strata` only: take a table shorter than the hash reaches instead of ending the start. |
 
-The last four are host-only: they read the model file's header and the table, start no GPU, and exit. Tokens also
-come from `--ids-file`. The context before the first token is EOS, as at the start of a sequence.
+Host-only looks. They read the model file's header and the table, start no GPU, and exit. `strata-q4-lite` (the
+`.strata` builds) and `strata` (the GGUF builds, both shapes) take the same ones, and each prints its own rows.
 
-Checked on 2026-12-06 with `Qwen4-35B-A3B-Balanced.strata` and `Qwen4-35B-A3B-PLE-Q8_0.gguf` (Q8_0, 160,003,086
-rows): the hash reaches exactly 160,003,086 rows; a table compared with itself is identical on every token; a
-Qwen3.8-Flash-Next table (rows of 160 values) is refused with its shape and the shape the engine reads. The engine
-has not been started on a GPU with a foreign or a missing table here.
+| Look | What it prints |
+|---|---|
+| `--ple-info` | the hash in use (where it came from, the multipliers, rows per head and their first row) beside the table's format, rows and size |
+| `--ple-rows --ids 1,2,3` | the 16 rows each token reads (`*` = past the table's end); with a table, the gathered vector's norm and first values; and a check that one token at a time gives the same rows |
+| `--ple-dump FILE --ids ...` | the gathered rows as float32 `[tokens][16 * width]`: what the engine uploads, before its own transform and the layer's projections |
+| `--ple-compare OTHER.gguf --ids ...` | two tables at the same rows: how many tokens differ, the largest difference, the cosine |
 
-**The server** passes `--ple-gguf`, `--no-ple` and `--ple-io` to `strata-q4-lite` unchanged. It never judges the
-table; it only says so when the file a config names is not on the disk.
+The context before the first token is EOS, as at the start of a sequence. `strata` takes the model with `--native`
+(its hash); without it the build's own constants stand in.
 
-**`strata` at the q4_lite shape (the GGUF builds):** `--ple-gguf FILE` and `--no-ple` were there already. It refused
-a table shorter than the hash reaches; `--ple-any` now takes such a table as it is (those rows read as zeros).
-`--no-ple` together with `--native` is still refused there.
+`tools/ple_probe.py` is the same hash and the same table read in plain Python, with none of the engine's code:
+`rows`, `vec`, `check --engine EXE` (the engine's rows and vectors against its own) and `selftest`. Use it as the
+reference when you fill a table.
+
+### What was checked (2026-12-06, host only, no GPU)
+
+Tokens 101, 202, 303. At token 303 the first 2-gram head and the first 3-gram head read:
+
+| Hash | Rows | Checked with |
+|---|---|---|
+| Qwen4-35B-A3B (`base=10000000`) | 316499 and 86356991 | `strata-q4-lite` on `Qwen4-35B-A3B-Balanced.strata`, `strata` (Qwen4 shape) on a Qwen4 GGUF, `ple_probe.py` |
+| Qwen3.8-Flash-Next (`base=20000000`) | 493037 and 168741164 | `strata` (Flash-Next shape), `strata-q4-lite --ple-hash base=20000000`, `ple_probe.py` |
+
+- The engines' gathered vectors equal `ple_probe.py`'s read of the same file bit for bit: Qwen4 Q8_0 and the published
+  PLE-Q8_0 through `strata-q4-lite`, Flash-Next BF16 through `strata`.
+- Small made-up tables whose rows name themselves, read through both engines: a table that carries its own settings,
+  one with other multipliers and uneven heads laid out back to front, and the same hash from a JSON file. Rows and
+  gathered vectors matched the reference in every case (`tools/ple_probe.py selftest --engine EXE [--model FILE.strata]`).
+  The recipe with another seed, EOS and layer gave the reference's rows through `strata-q4-lite`.
+- A table of 16,826 rows under Qwen4's hash, with nothing said: the start line warns and names `base=1000`.
+- `Qwen4-35B-A3B-PLE-Q8_0.gguf` (the `.strata` set's table) and a Q8_0 table taken from a Qwen4 GGUF set are not the
+  same bytes: of 2,000 random rows 1,249 differ, by a few codes each. On these tokens both sit at cosine 0.999985 to
+  the BF16 table.
+- On these tokens a Qwen4 vector (16 x 128 values) has a norm near 11.0 and a Flash-Next one (16 x 160) near 0.39.
+
+Not run: the engines on a GPU with a foreign table, a foreign hash, or no table; `--ple-trace`.
+
+**The server** passes `--ple-gguf`, `--no-ple`, `--ple-io`, `--ple-hash` and `--ple-trace` to `strata-q4-lite`
+unchanged. It never judges the table; it only says so when the file a config names is not on the disk.

@@ -8,6 +8,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace strata::q4lite {
@@ -24,6 +25,10 @@ struct PleHash {
     void init(int ngram_size, int heads_per_ngram, int64_t vocab_base, int unigram_vocab, int seed, int ple_layer_index, int eos_id);
     // rows [n][n_heads] for n tokens `tok[0..n)`; `ctx` = the ngram-1 tokens before tok[0] (oldest first; eos when the sequence starts)
     void rows(const int32_t* tok, int n, const int32_t* ctx, uint32_t* out) const;
+
+    // The same hash from explicit constants instead of the base / seed recipe of init(): the hash that goes with the table a run was given (strata/kernels/ple_hash_pick.hpp: --ple-hash, or the
+    // settings a table file carries).  ngram_size multipliers, (ngram_size - 1) * heads_per_ngram head sizes (none 0) and offsets; false with `err` otherwise.
+    bool set(int ngram_size, int heads_per_ngram, const std::vector<uint64_t>& mult_in, const std::vector<uint64_t>& vocab_in, const std::vector<uint64_t>& offset_in, int eos_id, std::string& err);
 };
 
 }  // namespace strata::q4lite

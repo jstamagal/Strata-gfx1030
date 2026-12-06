@@ -2,6 +2,7 @@
 //
 // See include/strata/kernels/ngram.hpp for the semantics, the rival readings, and the note on MADV_RANDOM.
 #include "strata/kernels/ngram.hpp"
+#include "strata/kernels/ple_hash_pick.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/artifact/dequant.hpp"
 #include "strata/kernels/f16_bits.hpp"
@@ -17,7 +18,9 @@
 #include <cstring>
 #include <deque>
 #include <fstream>
+#include <iterator>
 #include <limits>
+#include <string>
 #if !defined(_WIN32)
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -1040,6 +1043,388 @@ void PleTable::gather(const uint32_t* rows16, float* out2560) const {
     // values occupy [h*160, (h+1)*160).  A head-fastest layout would put element (d, h) at d*16 + h and needs
     // a real transpose - a reshape of the same flat buffer compares equal and would make the check vacuous.
     for (int h = 0; h < PLE_N_HEADS; ++h) read_row(rows16[h], out2560 + (size_t) h * PLE_HEAD_DIM);
+}
+
+// ================================ WHICH HASH GOES WITH A TABLE (--ple-hash), AND THE HOST-ONLY LOOKS ================================
+// See include/strata/kernels/ple_hash_pick.hpp.
+
+namespace {
+constexpr uint64_t kPleGamma = 0x9E3779B97F4A7C15ull, kPleM1 = 0xBF58476D1CE4E5B9ull, kPleM2 = 0x94D049BB133111EBull;
+
+uint64_t ple_splitmix64(uint64_t v) {
+    v += kPleGamma;
+    v = (v ^ (v >> 30)) * kPleM1;
+    v = (v ^ (v >> 27)) * kPleM2;
+    return v ^ (v >> 31);
+}
+bool ple_is_prime(uint64_t v) {
+    if (v < 2) return false;
+    if (v % 2 == 0) return v == 2;
+    for (uint64_t d = 3; d * d <= v; d += 2)
+        if (v % d == 0) return false;
+    return true;
+}
+uint64_t ple_next_prime(uint64_t p) {   // the first prime above p
+    ++p;
+    while (!ple_is_prime(p)) ++p;
+    return p;
+}
+uint64_t ple_round_up(uint64_t v, uint64_t d) { return d > 1 ? (v + d - 1) / d * d : v; }
+
+// "key": [1, 2, "3"] in a small JSON text: the unsigned integers of that array (a number past 2^63 - 1 may be written as a string).  No general parser: the file holds three arrays and a number.
+bool ple_json_array(const std::string& text, const char* key, std::vector<uint64_t>& out) {
+    const std::string q = std::string("\"") + key + "\"";
+    size_t p = text.find(q);
+    if (p == std::string::npos) return false;
+    p = text.find('[', p + q.size());
+    const size_t e = p == std::string::npos ? p : text.find(']', p);
+    if (e == std::string::npos) return false;
+    out.clear();
+    for (size_t i = p + 1; i < e;) {
+        if (text[i] < '0' || text[i] > '9') { ++i; continue; }
+        char* end = nullptr;
+        out.push_back(std::strtoull(text.c_str() + i, &end, 10));
+        i = (size_t) (end - text.c_str());
+    }
+    return true;
+}
+bool ple_json_number(const std::string& text, const char* key, long long& out) {
+    const std::string q = std::string("\"") + key + "\"";
+    size_t p = text.find(q);
+    if (p == std::string::npos) return false;
+    p = text.find(':', p + q.size());
+    if (p == std::string::npos) return false;
+    char* end = nullptr;
+    const long long v = std::strtoll(text.c_str() + p + 1, &end, 10);
+    if (end == text.c_str() + p + 1) return false;
+    out = v;
+    return true;
+}
+// the shape a hash must have for this model: `ngram` multipliers, (ngram - 1) * heads_per head sizes (none 0) and offsets
+bool ple_arrays_fit(const PleHashArrays& a, const PleHashModel& m, std::string& err) {
+    const size_t nh = (size_t) std::max(0, (m.ngram - 1) * m.heads_per);
+    if (a.mult.size() != (size_t) m.ngram || a.vocab.size() != nh || a.offset.size() != nh) {
+        err = "it holds " + std::to_string(a.mult.size()) + " multipliers, " + std::to_string(a.vocab.size()) + " head sizes and " + std::to_string(a.offset.size()) +
+              " head offsets; this model's n-gram layer takes " + std::to_string(m.ngram) + ", " + std::to_string(nh) + " and " + std::to_string(nh);
+        return false;
+    }
+    for (size_t h = 0; h < nh; ++h)
+        if (a.vocab[h] == 0) { err = "head " + std::to_string(h) + " has a size of 0 rows"; return false; }
+    return true;
+}
+// The vocab base whose recipe gives a table of exactly `rows` rows (or that many once rounded up), 0 = none found.  For a hint only: nothing is ever picked from it.
+int64_t ple_base_for_rows(uint64_t rows, int n_heads, uint64_t divisible_by, bool* padded) {
+    if (n_heads < 1 || rows < (uint64_t) n_heads * 2) return 0;
+    const uint64_t per = rows / (uint64_t) n_heads;
+    uint64_t last = 0;
+    std::vector<uint64_t> v, o;
+    for (uint64_t k = 10000000; k >= 1; k /= 10) {
+        const uint64_t base = per / k * k;
+        if (base < 2 || base == last) continue;
+        last = base;
+        ple_recipe_sizes(n_heads, (int64_t) base, 0, v, o);
+        const uint64_t total = o.back() + v.back();
+        if (total == rows || ple_round_up(total, divisible_by) == rows) {
+            if (padded) *padded = total != rows;
+            return (int64_t) base;
+        }
+    }
+    return 0;
+}
+}  // namespace
+
+uint64_t PleHashArrays::reach() const {
+    uint64_t r = 0;
+    for (size_t i = 0; i < vocab.size() && i < offset.size(); ++i) r = std::max<uint64_t>(r, offset[i] + vocab[i]);
+    return r;
+}
+
+void ple_recipe_sizes(int n_heads, int64_t vocab_base, int layer, std::vector<uint64_t>& vocab, std::vector<uint64_t>& offset) {
+    vocab.clear();
+    offset.clear();
+    uint64_t p = vocab_base > 1 ? (uint64_t) vocab_base - 1 : 1;
+    for (int i = 0; i < layer * n_heads; ++i) p = ple_next_prime(p);   // the heads of the PLE layers before this one
+    uint64_t total = 0;
+    for (int h = 0; h < n_heads; ++h) {
+        p = ple_next_prime(p);
+        vocab.push_back(p);
+        offset.push_back(total);
+        total += p;
+    }
+}
+
+void ple_recipe_mult(int ngram, int64_t seed, int64_t token_vocab, int layer, std::vector<uint64_t>& mult) {
+    const uint64_t max_long = (1ull << 63) - 1;
+    const uint64_t half_bound = std::max<uint64_t>(1, max_long / (uint64_t) std::max<int64_t>(token_vocab, 1) / 2);
+    const uint64_t base_seed = (uint64_t) seed + 10007ull * (uint64_t) layer;
+    mult.clear();
+    for (int i = 0; i < ngram; ++i) mult.push_back(2 * (ple_splitmix64(base_seed + kPleGamma * (uint64_t) (i + 1)) % half_bound) + 1);
+}
+
+int ple_hash_from_gguf(const std::string& path, PleHashArrays& out, std::string& prefix, std::string& err) {
+    try {
+        const strata::GgufFile g(path);
+        static const std::string tail = "ple.layer_multipliers";
+        for (const auto& kv : g.metadata()) {
+            const std::string& k = kv.first;
+            if (k.size() < tail.size() || k.compare(k.size() - tail.size(), tail.size(), tail) != 0) continue;
+            const std::string pre = k.substr(0, k.size() - std::string("layer_multipliers").size());
+            const strata::MetaValue *v = g.get(pre + "head_vocab_sizes"), *f = g.get(pre + "head_offsets");
+            if (v == nullptr || f == nullptr) continue;
+            auto take = [](const strata::MetaValue& a, std::vector<uint64_t>& to) {
+                to.clear();
+                if (a.type != strata::MetaType::ARRAY || a.items.size() != a.count) return false;   // (the reader only samples a long array: not a hash array)
+                for (const auto& e : a.items) to.push_back(e.u);
+                return true;
+            };
+            PleHashArrays a;
+            if (take(kv.second, a.mult) && take(*v, a.vocab) && take(*f, a.offset)) {
+                a.eos = out.eos;
+                out = a;
+                prefix = pre;
+                return 1;
+            }
+        }
+        return 0;
+    } catch (const std::exception& e) {
+        err = e.what();
+        return -1;
+    }
+}
+
+bool ple_hash_pick(const std::string& spec_in, const std::string& table, const PleHashModel& model, PleHashPick& out, std::string& err) {
+    const std::string spec = spec_in.empty() ? "auto" : spec_in;
+    const int nh = (model.ngram - 1) * model.heads_per;
+    out.hash = model.arrays;
+    out.chosen = false;
+    out.how = model.words;
+    char b[400];
+    if (spec == "model") {
+        out.chosen = true;
+        out.how += ", as --ple-hash model asks";
+    } else if (spec == "auto" || spec == "table") {
+        std::string prefix, gerr, serr;
+        PleHashArrays th;
+        th.eos = model.arrays.eos;
+        const int got = table.empty() ? 0 : ple_hash_from_gguf(table, th, prefix, gerr);
+        if (got == 1 && ple_arrays_fit(th, model, serr)) {
+            out.hash = th;
+            out.chosen = true;
+            out.how = "the table file's own (" + prefix + "* in its metadata): " + (th.same(model.arrays) ? "the same rows as " : "NOT the rows of ") + model.words;
+        } else if (spec == "table") {
+            err = table.empty() ? "--ple-hash table needs a table (--ple-gguf FILE)"
+                                : "--ple-hash table: " + table + (got == 1 ? " carries hash settings this model cannot use: " + serr : got == 0 ? " carries no hash settings in its metadata" : ": " + gerr);
+            return false;
+        } else if (got == 1) {
+            std::fprintf(stderr, "note: the hash settings in %s do not fit this model (%s): the hash stays %s\n", table.c_str(), serr.c_str(), model.words.c_str());
+        }
+    } else if (spec.find('=') != std::string::npos) {   // the recipe with these numbers; what is left out stays the model's
+        long long base = model.vocab_base, seed = model.seed, tv = model.token_vocab, eos = model.arrays.eos, layer = 0;
+        bool g_base = false, g_seed = false, g_tv = false, g_layer = false;
+        for (size_t i = 0; i < spec.size();) {
+            const size_t e = std::min(spec.find(',', i), spec.size()), q = spec.find('=', i);
+            if (q == std::string::npos || q >= e) { err = "--ple-hash: \"" + spec.substr(i, e - i) + "\" is not key=number (keys: base, seed, vocab, eos, layer)"; return false; }
+            const std::string k = spec.substr(i, q - i), v = spec.substr(q + 1, e - q - 1);
+            char* end = nullptr;
+            const long long x = std::strtoll(v.c_str(), &end, 10);
+            if (v.empty() || *end != 0) { err = "--ple-hash: \"" + v + "\" is not a number (" + k + ")"; return false; }
+            if (k == "base") { base = x; g_base = true; }
+            else if (k == "seed") { seed = x; g_seed = true; }
+            else if (k == "vocab") { tv = x; g_tv = true; }
+            else if (k == "layer") { layer = x; g_layer = true; }
+            else if (k == "eos") {
+                if (model.eos_fixed && x != model.arrays.eos) { err = "--ple-hash: this engine cuts the n-gram context at token " + std::to_string(model.arrays.eos) + " (compiled in): eos= cannot change it here"; return false; }
+                eos = x;
+            }
+            else { err = "--ple-hash: unknown key \"" + k + "\" (keys: base, seed, vocab, eos, layer)"; return false; }
+            i = e + 1;
+        }
+        if (layer < 0) { err = "--ple-hash: layer must be at least 0"; return false; }
+        if (g_base || g_layer) {   // the head sizes and offsets
+            if (base < 2) { err = "--ple-hash: the model file states no vocab base: give base=N"; return false; }
+            ple_recipe_sizes(nh, base, (int) layer, out.hash.vocab, out.hash.offset);
+        }
+        if (g_seed || g_tv || g_layer) {   // the multipliers
+            if (seed < 0) { err = "--ple-hash: the model file states no seed: give seed=N"; return false; }
+            if (tv < 1) { err = "--ple-hash: the model file states no token vocabulary: give vocab=N"; return false; }
+            ple_recipe_mult(model.ngram, seed, tv, (int) layer, out.hash.mult);
+        }
+        out.hash.eos = (int32_t) eos;
+        out.chosen = true;
+        std::string w = "--ple-hash " + spec + " (head sizes: " + ((g_base || g_layer) ? "the primes from " + std::to_string(base) + " on" : "the model's") + "; multipliers: " +
+                        ((g_seed || g_tv || g_layer) ? "seed " + std::to_string(seed) + ", token vocab " + std::to_string(tv) : "the model's") + "; eos " + std::to_string(eos) +
+                        (layer ? "; PLE layer index " + std::to_string(layer) : "") + ")";
+        out.how = w;
+    } else {   // a file of the constants
+        std::ifstream f(spec);
+        if (!f) { err = "--ple-hash " + spec + ": cannot read the file (or it is none of auto, model, table, key=number)"; return false; }
+        const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        PleHashArrays fh;
+        fh.eos = model.arrays.eos;
+        std::string serr;
+        if (!ple_json_array(text, "layer_multipliers", fh.mult) || !ple_json_array(text, "head_vocab_sizes", fh.vocab) || !ple_json_array(text, "head_offsets", fh.offset)) {
+            err = "--ple-hash " + spec + ": the file needs the arrays \"layer_multipliers\", \"head_vocab_sizes\" and \"head_offsets\"";
+            return false;
+        }
+        if (!ple_arrays_fit(fh, model, serr)) { err = "--ple-hash " + spec + ": " + serr; return false; }
+        long long e = 0;
+        if (ple_json_number(text, "eos_token_id", e)) {
+            if (model.eos_fixed && e != model.arrays.eos) { err = "--ple-hash " + spec + ": this engine cuts the n-gram context at token " + std::to_string(model.arrays.eos) + " (compiled in): eos_token_id cannot change it here"; return false; }
+            fh.eos = (int32_t) e;
+        }
+        out.hash = fh;
+        out.chosen = true;
+        out.how = "--ple-hash " + spec;
+    }
+    if (out.hash.reach() > 0xFFFFFFFFull) {   // the reader's row numbers are 32-bit: an engine limit, like the row width
+        std::snprintf(b, sizeof b, " reaches %llu rows; this engine numbers table rows in 32 bits (at most 4294967295)", (unsigned long long) out.hash.reach());
+        err = "the n-gram hash (" + out.how + ")" + b;
+        return false;
+    }
+    return true;
+}
+
+std::string ple_fit_words(const PleHashPick& pick, const PleHashModel& model, uint64_t rows) {
+    const uint64_t reach = pick.hash.reach();
+    const uint64_t d = model.divisible_by > 0 ? (uint64_t) model.divisible_by : 1;
+    char b[480];
+    if (reach == rows) {
+        std::snprintf(b, sizeof b, "this hash reaches %llu rows, the table has exactly those", (unsigned long long) reach);
+        return b;
+    }
+    if (reach < rows && ple_round_up(reach, d) == rows) {
+        std::snprintf(b, sizeof b, "this hash reaches %llu rows; the table's last %llu rows are padding (its row count is rounded up to a multiple of %llu)", (unsigned long long) reach,
+                      (unsigned long long) (rows - reach), (unsigned long long) d);
+        return b;
+    }
+    if (reach < rows)
+        std::snprintf(b, sizeof b, "this hash reaches %llu rows; the table's last %llu rows are never read", (unsigned long long) reach, (unsigned long long) (rows - reach));
+    else
+        std::snprintf(b, sizeof b, "this hash reaches %llu rows; the %llu past the table's end read as zeros", (unsigned long long) reach, (unsigned long long) (reach - rows));
+    std::string w = b;
+    if (!pick.chosen) {
+        bool padded = false;
+        const int64_t base = ple_base_for_rows(rows, (int) pick.hash.vocab.size(), d, &padded);
+        if (base > 0) {
+            std::snprintf(b, sizeof b, ".  WARNING: a table of %llu rows is what vocab base %lld gives%s. If it was filled under that hash, these are rows of the wrong n-grams: start with --ple-hash base=%lld",
+                          (unsigned long long) rows, (long long) base, padded ? " (rounded up)" : "", (long long) base);
+            w += b;
+        } else {
+            w += ".  WARNING: the table file carries no hash settings and its size is not this hash's: if it was filled under another hash, say which with --ple-hash";
+        }
+    }
+    return w;
+}
+
+int ple_debug(const PleDebugAsk& ask, const PleHashModel& model, const PleHashPick& pick, const PleRowsFn& rows_fn) {
+    const PleHashArrays& hash = pick.hash;
+    const int nh = (int) hash.vocab.size();   // table rows one token reads
+    const size_t hw = (size_t) PLE_HEAD_DIM, pe = (size_t) nh * hw;
+    std::printf("PLE debug (host only: no GPU is started)\n");
+    std::printf("model: n-gram size %d, %d heads per n-gram = %d rows a token, %d values a row, eos %d; its hash: %s\n", model.ngram, model.heads_per, nh, PLE_HEAD_DIM, model.arrays.eos, model.words.c_str());
+    std::printf("hash: %s\n", pick.how.c_str());
+    PleTable tab;
+    PleIoOptions io;
+    io.mode = PleIo::Mmap;   // mapped, not locked: a look pins nothing
+    std::string err;
+    const bool have = !ask.table.empty();
+    if (have && nh != PLE_N_HEADS) { std::fprintf(stderr, "this build's table reader gathers %d rows a token; the hash has %d heads\n", PLE_N_HEADS, nh); return 2; }
+    if (have) {
+        if (!tab.open(ask.table, err, io)) { std::fprintf(stderr, "PLE open %s: %s\n", ask.table.c_str(), err.c_str()); return 1; }
+        std::printf("table %s: %s, %llu rows, %.2f GiB; %s\n", ask.table.c_str(), tab.format(), (unsigned long long) tab.rows(), tab.table_bytes() / 1073741824.0,
+                    ple_fit_words(pick, model, tab.rows()).c_str());
+    } else {
+        std::printf("table: none (%s); this hash reaches %llu rows\n", ask.why_no_table.c_str(), (unsigned long long) hash.reach());
+    }
+    if (ask.info) {
+        std::printf("  multipliers:");
+        for (uint64_t m : hash.mult) std::printf(" %llu", (unsigned long long) m);
+        std::printf("   (a row = the mixed tokens modulo the head's size, plus the head's first row; the context is cut at eos %d)\n", hash.eos);
+        for (int h = 0; h < nh; ++h) {
+            const uint64_t v = hash.vocab[(size_t) h], off = hash.offset[(size_t) h];
+            std::printf("  head %2d (%d-gram): %llu rows from row %llu%s\n", h, 2 + (model.heads_per > 0 ? h / model.heads_per : 0), (unsigned long long) v, (unsigned long long) off,
+                        have && off + v > tab.rows() ? (off >= tab.rows() ? "   <- all past the table's end" : "   <- runs past the table's end") : "");
+        }
+    }
+    if (!ask.rows && ask.dump.empty() && ask.compare.empty()) return 0;
+    if (ask.ids.empty()) { std::fprintf(stderr, "--ple-rows / --ple-dump / --ple-compare need the tokens (ids separated by commas)\n"); return 2; }
+    const size_t N = ask.ids.size();
+    std::vector<uint32_t> rows(N * (size_t) nh);
+    rows_fn(ask.ids.data(), (int) N, nullptr, rows.data());   // the context before the first token: the start of a sequence
+    std::vector<float> a;   // the gathered rows [N][heads * row width]: what the engine uploads, before its own transform and the layer's projections
+    if (have) {
+        a.resize(N * pe);
+        if (!tab.gather_batch(rows.data(), N, a.data(), err)) { std::fprintf(stderr, "PLE gather %s: %s\n", ask.table.c_str(), err.c_str()); return 1; }
+    }
+    if (ask.rows) {
+        size_t past = 0;
+        const int h2 = model.heads_per < nh ? model.heads_per : 0;   // the first head of the next n-gram size
+        for (size_t i = 0; i < N; ++i) {
+            std::printf("token %zu id %d:", i, ask.ids[i]);
+            for (int h = 0; h < nh; ++h) {
+                const uint32_t r = rows[i * (size_t) nh + (size_t) h];
+                const bool out = have && r >= tab.rows();
+                past += out ? 1 : 0;
+                std::printf(" %u%s", r, out ? "*" : "");
+            }
+            std::printf("\n");
+            if (have && hw >= 4) {
+                double n2 = 0.0;
+                for (size_t d = 0; d < pe; ++d) n2 += (double) a[i * pe + d] * a[i * pe + d];
+                const float* v0 = a.data() + i * pe;
+                const float* v1 = v0 + (size_t) h2 * hw;
+                std::printf("    vector: norm %.6f; head 0 starts %.6g %.6g %.6g %.6g; head %d starts %.6g %.6g %.6g %.6g\n", std::sqrt(n2), v0[0], v0[1], v0[2], v0[3], h2, v1[0], v1[1], v1[2], v1[3]);
+            }
+        }
+        if (have) std::printf("%zu of %zu rows are past the table's end (*): they read as zeros\n", past, N * (size_t) nh);
+        // the same tokens one at a time with the context carried over, as a decode step hashes them: the rows must be the ones of the pass over all of them
+        const size_t nc = (size_t) std::max(1, model.ngram - 1);
+        std::vector<int32_t> cx;
+        std::vector<uint32_t> one((size_t) nh);
+        size_t bad = 0;
+        for (size_t i = 0; i < N; ++i) {
+            rows_fn(ask.ids.data() + i, 1, cx.size() == nc ? cx.data() : nullptr, one.data());
+            for (int h = 0; h < nh; ++h) bad += one[(size_t) h] != rows[i * (size_t) nh + (size_t) h] ? 1 : 0;
+            if (cx.size() < nc) cx.assign(nc, hash.eos);   // before the first token the context is the cut token
+            for (size_t k = 0; k + 1 < nc; ++k) cx[k] = cx[k + 1];
+            cx.back() = ask.ids[i];
+        }
+        if (bad == 0) std::printf("one token at a time with the context carried over: the same rows\n");
+        else std::printf("one token at a time with the context carried over: DIFFERENT ROWS (%zu of %zu)\n", bad, N * (size_t) nh);
+        if (bad != 0) return 1;
+    }
+    if (ask.dump.empty() && ask.compare.empty()) return 0;
+    if (!have) { std::fprintf(stderr, "--ple-dump / --ple-compare need a table: --ple-gguf FILE\n"); return 2; }
+    if (!ask.dump.empty()) {
+        std::ofstream f(ask.dump, std::ios::binary);
+        f.write(reinterpret_cast<const char*>(a.data()), (std::streamsize) (a.size() * sizeof(float)));
+        if (!f) { std::fprintf(stderr, "cannot write %s\n", ask.dump.c_str()); return 1; }
+        std::printf("wrote %s: %zu tokens x %zu float32 (the rows the engine uploads for these tokens, before its own transform)\n", ask.dump.c_str(), N, pe);
+    }
+    if (!ask.compare.empty()) {
+        PleTable other;
+        if (!other.open(ask.compare, err, io)) { std::fprintf(stderr, "PLE open %s: %s\n", ask.compare.c_str(), err.c_str()); return 1; }
+        std::printf("other %s: %s, %llu rows, %.2f GiB, read at the same rows (one hash for both); %s\n", ask.compare.c_str(), other.format(), (unsigned long long) other.rows(),
+                    other.table_bytes() / 1073741824.0, ple_fit_words(pick, model, other.rows()).c_str());
+        std::vector<float> b(N * pe);
+        if (!other.gather_batch(rows.data(), N, b.data(), err)) { std::fprintf(stderr, "PLE gather %s: %s\n", ask.compare.c_str(), err.c_str()); return 1; }
+        size_t same = 0, shown = 0;
+        double worst = 0.0, sum_abs = 0.0, dot = 0.0, na = 0.0, nb = 0.0;
+        for (size_t i = 0; i < N; ++i) {
+            double mx = 0.0;
+            for (size_t d = 0; d < pe; ++d) {
+                const double x = a[i * pe + d], y = b[i * pe + d], e = std::fabs(x - y);
+                mx = std::max(mx, e);
+                sum_abs += e; dot += x * y; na += x * x; nb += y * y;
+            }
+            worst = std::max(worst, mx);
+            if (mx == 0.0) ++same;
+            else if (shown < 16) { std::printf("  token %zu id %d differs: max |a - b| %.6g\n", i, ask.ids[i], mx); ++shown; }
+        }
+        std::printf("compare: %zu of %zu tokens identical; max |a - b| %.6g, mean |a - b| %.6g, cosine %.6f%s\n", same, N, worst, sum_abs / (double) (N * pe),
+                    na > 0.0 && nb > 0.0 ? dot / std::sqrt(na * nb) : 0.0, N - same > shown ? " (the first 16 differing tokens are listed)" : "");
+    }
+    return 0;
 }
 
 }  // namespace strata::kernels

@@ -46,6 +46,11 @@ struct EngineOptions {
     int moe_tc = -1;             // routed experts of prefill batches on the tensor-core grouped kernels (0 = scalar grouped kernels; -1 = STRATA_Q4_MOE_TC, else the default)
     int moe_tc_min_tokens = -1;  // ... from this many tokens per batch (-1 = STRATA_Q4_MOE_TC_MIN_N, else 64)
     int moe_tc_mode = -1;        // activation split of the expert tensor-core kernels: 0 = hi + lo fp16 (22 bits), 1 = three terms, 4 = fp16 activations (-1 = STRATA_Q4_MOE_TC_MODE, else 0)
+    // The hash that picks the n-gram (PLE) table's rows when ple_hash_set: the one that goes with the table the run was given (--ple-hash, or the settings the table file carries); else the model's own
+    // (its config's vocab base and seed).  It must have the model's n-gram size and heads (the table's row width times the heads is the PLE layer's input).
+    PleHash ple_hash;
+    bool ple_hash_set = false;
+    int ple_trace = 0;           // --ple-trace N: print the table rows and the gathered vector of the first N tokens the engine looks up (stderr): a prompt chunk, a decode step, a verify window alike
 };
 
 class Mixers;   // q4_mixers.hpp

@@ -91,6 +91,7 @@
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/ngram.hpp"
+#include "strata/kernels/ple_hash_pick.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/s2_expert_grouped.hpp"
 #include "strata/kernels/sampler.hpp"
@@ -793,6 +794,7 @@ struct Options {
     std::string ple_gguf;              // the ORIGINAL second GGUF shard: the PLE table is not in the pack
     bool no_ple = false;              // explicit diagnostic ablation; never a normal inference default
     bool ple_any = false;             // --ple-any: --ple-gguf's table is taken as it is (the hash may reach past its end: those rows read as zeros)
+    std::string ple_hash;             // --ple-hash auto|model|table|base=N[,seed=S][,vocab=V][,layer=L]|FILE.json: the hash that picks the table's rows (strata/kernels/ple_hash_pick.hpp); "" = auto
     bool stream_token = false;        // R2.6 experiment: ordered work on the session stream
     bool check_logits = false;        // optional full-vocabulary finite scan
     bool gr_fp32_activations = false;  // pinned CUDA single-token BF16 activation contract
@@ -1260,6 +1262,16 @@ void usage() {
                  "  --no-ple             explicit diagnostic ablation of the PLE layer\n"
                  "  --ple-any            take --ple-gguf's table as it is: do not refuse one the model's n-gram hash does not fit\n"
                  "                       (a row the hash asks for past the table's end reads as zeros)\n"
+                 "  --ple-hash SPEC      the hash that picks the table's rows. A table read under another hash than the one it\n"
+                 "                       was filled with gives valid-looking rows of the wrong n-grams. auto (default): the\n"
+                 "                       settings the table file carries itself (<arch>.ple.* in its metadata), else the\n"
+                 "                       model's; model; table; base=N[,seed=S][,vocab=V][,layer=L] (head sizes = the primes\n"
+                 "                       from N on: Qwen4-35B-A3B 10000000, Qwen3.8-Flash-Next 20000000); or FILE.json with\n"
+                 "                       layer_multipliers, head_vocab_sizes and head_offsets\n"
+                 "  --ple-info | --ple-rows | --ple-dump FILE | --ple-compare OTHER.gguf   host-only looks at a table (no GPU is\n"
+                 "                       started): the hash and the table's facts; with --ids 1,2,3 the 16 rows each token\n"
+                 "                       reads and the gathered vector; the vectors as float32; two tables at the same rows.\n"
+                 "                       They take --native (the model: its hash), --ple-gguf, --no-ple and --ple-hash\n"
                  "  --ple-io direct|mmap|ram  n-gram table reads (plan v0.3 P2). direct (default): unbuffered SSD\n"
                  "                       reads, the table never enters RAM or the file cache; mmap: A/B arm;\n"
                  "                       ram: the whole table locked in RAM at start (VirtualLock on Windows,\n"
@@ -3796,6 +3808,84 @@ void peer_autonomous_guard(strata::core::PeerExperts& peer, const std::vector<in
 }
 }
 
+// (gfx1030 fork) What the model says about its PLE hash, in the form strata/kernels/ple_hash_pick.hpp takes.  A GGUF model states the arrays only (no vocab base, no seed), and this engine's
+// context cut is compiled in (ngram.hpp PLE_EOS_TOKEN_ID).
+static strata::kernels::PleHashModel ple_hash_model_of(const strata::kernels::PleConsts& c, const std::string& words, int64_t token_vocab) {
+    strata::kernels::PleHashModel m;
+    m.arrays.mult.assign(c.mult, c.mult + strata::kernels::NGRAM_SIZE);
+    m.arrays.vocab.assign(c.vocab, c.vocab + strata::kernels::PLE_N_HEADS);
+    m.arrays.offset.assign(c.offset, c.offset + strata::kernels::PLE_N_HEADS);
+    m.arrays.eos = strata::kernels::PLE_EOS_TOKEN_ID;
+    m.ngram = strata::kernels::NGRAM_SIZE;
+    m.heads_per = strata::kernels::HEADS_PER_NGRAM;
+    m.token_vocab = token_vocab;
+    m.eos_fixed = true;
+    m.words = words;
+    return m;
+}
+
+// (gfx1030 fork) `strata [--native MODEL.gguf] [--ple-gguf TABLE] [--no-ple] [--ple-hash SPEC] --ple-info | --ple-rows | --ple-dump FILE | --ple-compare OTHER.gguf [--ids 1,2,3]`: the host-only
+// looks at an n-gram (PLE) table and the hash that reads it (strata::kernels::ple_debug).  Called before any GPU is touched; every other flag of a start line is left alone, so a look is the run's
+// own command line plus one flag.  The rows are this engine's own (ngram_rows).
+static int ple_looks(int argc, char** argv) {
+    namespace K = strata::kernels;
+    std::string model, table, spec, ids_csv;
+    K::PleDebugAsk ask;
+    bool no_ple = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : ""; };
+        if (a == "--native" || a == "--model") model = next();
+        else if (a == "--ple-gguf") table = next();
+        else if (a == "--no-ple") no_ple = true;
+        else if (a == "--ple-hash") spec = next();
+        else if (a == "--ids" || a == "--tokens") ids_csv = next();
+        else if (a == "--ple-info") ask.info = true;
+        else if (a == "--ple-rows") ask.rows = true;
+        else if (a == "--ple-dump") ask.dump = next();
+        else if (a == "--ple-compare") ask.compare = next();
+    }
+    // the model's hash: the arrays its file states, else this build's
+    K::PleConsts consts = K::ple_artifact_consts();
+    std::string words = std::string("this build's built-in constants (") + strata::core::kGeometryName + ")", err;
+    if (!model.empty()) {
+        std::string shard = model;
+        try { shard = strata::gguf_split_paths(model).front(); } catch (const std::exception&) {}   // the metadata shard; a lone file is its own
+        K::PleHashArrays a;
+        std::string prefix;
+        const int got = K::ple_hash_from_gguf(shard, a, prefix, err);
+        if (got < 0) { std::fprintf(stderr, "strata: --native %s: %s\n", shard.c_str(), err.c_str()); return 1; }
+        if (got == 1) {
+            if (!K::ple_consts_from_arrays(a.mult, a.vocab, a.offset, 0, consts, err)) { std::fprintf(stderr, "strata: --native %s: its PLE hash constants are not usable: %s\n", shard.c_str(), err.c_str()); return 1; }
+            words = "the model file's own (" + prefix + "* in its metadata)";
+        } else {
+            words += "; the model file states none";
+        }
+    }
+    const K::PleHashModel mh = ple_hash_model_of(consts, words, strata::core::kCompiledGeometry.n_vocab);
+    K::PleHashPick pick;
+    K::PleConsts run{};
+    if (no_ple) table.clear();
+    if (!K::ple_hash_pick(spec, table, mh, pick, err) || !K::ple_consts_from_arrays(pick.hash.mult, pick.hash.vocab, pick.hash.offset, 0, run, err)) { std::fprintf(stderr, "strata: %s\n", err.c_str()); return 2; }
+    ask.table = table;
+    ask.why_no_table = no_ple ? "--no-ple" : "no --ple-gguf";
+    if (!ids_csv.empty()) {
+        std::vector<int64_t> v;
+        if (!parse_i64_list(ids_csv.c_str(), v, err)) { std::fprintf(stderr, "strata: --ids: %s\n", err.c_str()); return 2; }
+        ask.ids.assign(v.begin(), v.end());
+    }
+    return K::ple_debug(ask, mh, pick, [&](const int32_t* tok, int n, const int32_t* ctx, uint32_t* out) {
+        const int np = K::NGRAM_SIZE - 1;
+        std::vector<int32_t> prev((size_t) n * np);   // per token its predecessors, oldest first; TOKEN_NULL where the sequence has none
+        for (int i = 0; i < n; ++i)
+            for (int k = 0; k < np; ++k) {
+                const int j = i - np + k;   // the position of that predecessor in tok (negative: before tok[0])
+                prev[(size_t) i * np + k] = j >= 0 ? tok[j] : (ctx != nullptr ? ctx[np + j] : K::TOKEN_NULL);
+            }
+        K::ngram_rows(tok, prev.data(), n, run, out);
+    });
+}
+
 // --deterministic / STRATA_DETERMINISTIC=1 (opt-in, off by default; ioq-sweep 2026-12-01): which experts of a token run on the CPU and which on the GPU depends on timing
 // (the adaptive tier's copies landing, the prefill's CPU share), and the CPU and GPU kernels do not give the same last bits, so two runs of the same prompt can diverge.
 // This mode computes every missed expert on the GPU (--pcie-frac 1 when none is given), keeps the prefill's CPU share off (STRATA_PREFILL_CPU_SHARE=0 when it is not set) and fixes the
@@ -3838,6 +3928,9 @@ int main(int argc, char** argv) {
         }
     }
 #endif
+    // (gfx1030 fork) `strata ... --ple-info | --ple-rows | --ple-dump FILE | --ple-compare OTHER.gguf`: the host-only looks at an n-gram (PLE) table, before any GPU is touched
+    for (int i = 1; i < argc; ++i)
+        if (!std::strcmp(argv[i], "--ple-info") || !std::strcmp(argv[i], "--ple-rows") || !std::strcmp(argv[i], "--ple-dump") || !std::strcmp(argv[i], "--ple-compare")) return ple_looks(argc, argv);
     // `strata --version` / `-V` (also `strata generate --version`): the version and nothing else, before any GPU is touched
     for (int i = 1; i < argc && i < 3; ++i) {
         if (std::strcmp(argv[i], "--version") == 0 || std::strcmp(argv[i], "-V") == 0) {
@@ -4037,6 +4130,7 @@ int main(int argc, char** argv) {
             return argv[++i];
         };
         bool parsed = true;
+        if (a == "--ple-hash") { o.ple_hash = next("--ple-hash"); continue; }   // (its own statement: the chains below are at MSVC's nesting limit)
         if (a == "--help" || a == "-h") { usage(); return 0; }
         else if (a == "--gpu") { (void) next("--gpu"); }   // applied at startup, before any CUDA call
         else if (a == "--pack") o.pack = next("--pack");
@@ -6746,10 +6840,24 @@ int main(int argc, char** argv) {
         else if (pio.mode == strata::kernels::PleIo::Direct)
             std::fprintf(stderr, "strata generate: SSD keep-alive off: the SSD may fall asleep between reads\n");
         if (!wire_ple(wt)) return 1;
+        {   // The hash follows the table (strata/kernels/ple_hash_pick.hpp): --ple-hash, else the settings the --ple-gguf file carries itself, else the model's.  A table that carries none, or the
+            // model's own, leaves the constants as they were.
+            const strata::kernels::PleHashModel pm = ple_hash_model_of(ple_consts_run, "the model's own (the model file's constants, or this build's when it states none)", g.n_vocab);
+            strata::kernels::PleHashPick pick;
+            std::string perr;
+            if (!strata::kernels::ple_hash_pick(o.ple_hash, o.ple_gguf, pm, pick, perr) ||
+                !strata::kernels::ple_consts_from_arrays(pick.hash.mult, pick.hash.vocab, pick.hash.offset, 0, ple_consts_run, perr)) {
+                std::fprintf(stderr, "strata generate: %s\n", perr.c_str());
+                return 1;
+            }
+            const std::string fit = strata::kernels::ple_fit_words(pick, pm, ple_table.rows());
+            if (!o.ple_hash.empty() || !pick.hash.same(pm.arrays) || fit.find("WARNING") != std::string::npos)
+                std::fprintf(stderr, "strata generate: PLE hash: %s\nstrata generate: PLE table %s: %s\n", pick.how.c_str(), o.ple_gguf.c_str(), fit.c_str());
+        }
         ss.ple.consts = ple_consts_run;
         for (int h = 0; h < strata::kernels::PLE_N_HEADS; ++h) {   // the hash may only reach rows the table has
             if (ple_consts_run.offset[h] + ple_consts_run.vocab[h] > ple_table.rows()) {
-                std::fprintf(stderr, "strata generate: PLE head %d reaches row %llu but the table has %llu rows (the model file's hash constants do not fit its PLE table)\n",
+                std::fprintf(stderr, "strata generate: PLE head %d reaches row %llu but the table has %llu rows (the hash constants do not fit the PLE table)\n",
                              h, (unsigned long long) (ple_consts_run.offset[h] + ple_consts_run.vocab[h]), (unsigned long long) ple_table.rows());
                 if (!o.ple_any) return 1;
                 // --ple-any: the table is the person's own (another model's, a cut or a combined one): every read of a row past its end gives zeros (PleTable)

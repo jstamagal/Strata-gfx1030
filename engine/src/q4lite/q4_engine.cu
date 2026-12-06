@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -146,6 +147,7 @@ struct Q4Engine::Impl {
     std::vector<uint32_t> pre_rows;
     int32_t pre_ctx[2] = {0, 0};
     bool pre_valid = false;
+    int ple_trace_left = 0;   // --ple-trace: tokens still to print
     int V = 0;
 };
 
@@ -266,7 +268,13 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
         I.ple_host.resize(M * pe);
         I.ple_rows.resize(M * c.ngram_heads * (c.ngram - 1));
         I.pre_rows.resize(I.ple_rows.size());
-        I.hash.init(c.ngram, c.ngram_heads, c.ngram_vocab_base, c.V, c.ngram_seed, 0, c.eos_id);
+        if (opt.ple_hash_set) {   // the hash that goes with the table of this run
+            if (opt.ple_hash.ngram != c.ngram || opt.ple_hash.heads_per != c.ngram_heads) { err = "the n-gram hash given to the engine is not of the model's n-gram size and heads"; return false; }
+            I.hash = opt.ple_hash;
+        } else {
+            I.hash.init(c.ngram, c.ngram_heads, c.ngram_vocab_base, c.V, c.ngram_seed, 0, c.eos_id);
+        }
+        I.ple_trace_left = opt.ple_trace;
     }
     if (!dalloc(&I.d_argmax, static_cast<size_t>(std::max(opt.logits_rows, 16)), "argmax", err) || !dalloc(&I.d_keep, 8, "keep", err) || !dalloc(&I.d_p0, 8, "p0", err)) return false;
     if (!gpu::moe_init(opt.device)) { err = "moe_init failed"; return false; }
@@ -598,10 +606,37 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             gemv_dense(m_->head, I.xlast, n_logits, I.lg, c.V, st);
         }
     };
+    // --ple-trace: the table rows this call reads for its tokens and the vector gathered from them (host values: what is uploaded, before the engine's transform and the layer's projections)
+    auto ple_trace = [&](const uint32_t* rows, const float* vec, int n_vec, const char* how) {
+        const int nh = I.hash.n_heads;
+        const size_t pe = static_cast<size_t>(c.ple_dim), hw = nh > 0 ? pe / static_cast<size_t>(nh) : 0;
+        for (int i = 0; i < N && I.ple_trace_left > 0; ++i, --I.ple_trace_left) {
+            int p = pos_ + i, slot = I.cur;
+            if (I.seg) {
+                for (size_t j = 0; j < I.sg_slot.size(); ++j)
+                    if (i >= I.sg_row0[j] && i < I.sg_row0[j] + I.sg_n[j]) { p = I.sg_pos[j] + (i - I.sg_row0[j]); slot = I.sg_slot[j]; }
+            } else if (I.batch) {
+                p = I.bpos[i];
+                slot = I.bslot[i];
+            }
+            std::fprintf(stderr, "ple-trace: position %d slot %d token %d (%s, %d in this call) rows:", p, slot, ids[i], how, N);
+            for (int h = 0; h < nh; ++h) std::fprintf(stderr, " %u", rows[static_cast<size_t>(i) * nh + h]);
+            std::fprintf(stderr, "\n");
+            if (vec && i < n_vec && hw >= 4) {
+                const float* v0 = vec + static_cast<size_t>(i) * pe;
+                const float* v1 = v0 + static_cast<size_t>(I.hash.heads_per) * hw;
+                double n2 = 0.0;
+                for (size_t d = 0; d < pe; ++d) n2 += static_cast<double>(v0[d]) * v0[d];
+                std::fprintf(stderr, "ple-trace:     vector: norm %.6f; head 0 starts %.6g %.6g %.6g %.6g; head %d starts %.6g %.6g %.6g %.6g\n", std::sqrt(n2), v0[0], v0[1], v0[2], v0[3], I.hash.heads_per, v1[0], v1[1],
+                             v1[2], v1[3]);
+            }
+        }
+    };
     // PLE: host hash + SSD gather + upload (eager), then kernels
     auto e_ple_gather = [&](bool& ok) {
         if (I.pre_valid && static_cast<int>(I.pre_ids.size()) == N && std::equal(I.pre_ids.begin(), I.pre_ids.end(), ids) && I.pre_ctx[0] == I.ple_ctx[0] && I.pre_ctx[1] == I.ple_ctx[1]) {
             I.ple_host.swap(I.pre_host);   // gathered during the previous chunk
+            if (I.ple_trace_left > 0) ple_trace(I.pre_rows.data(), I.ple_host.data(), N, "rows hashed and gathered during the chunk before");
         } else {
             if (I.seg) {   // consecutive tokens of several sequences: each segment hashes with the context of its slot
                 const size_t stride = static_cast<size_t>(c.ngram_heads) * (c.ngram - 1);
@@ -621,6 +656,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 I.hash.rows(ids, N, I.ple_ctx, I.ple_rows.data());
             }
             if (!I.ple->gather_batch(I.ple_rows.data(), static_cast<size_t>(N), I.ple_host.data(), err)) { err = "PLE gather: " + err; ok = false; return; }
+            if (I.ple_trace_left > 0) ple_trace(I.ple_rows.data(), I.ple_host.data(), N, I.seg ? "joint prompt read" : I.batch ? "batched step" : I.win_req ? "verify window" : N == 1 ? "one token" : "chunk");
         }
         I.pre_valid = false;
         if (!cu_ok(cudaMemcpyAsync(I.ple_emb, I.ple_host.data(), static_cast<size_t>(N) * c.ple_dim * sizeof(float), cudaMemcpyHostToDevice, s), "ple H2D", err)) { ok = false; return; }
@@ -655,6 +691,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     static const bool ple_overlap = [] { const char* e = std::getenv("STRATA_Q4_D_PLE"); return !(e && e[0] == '0'); }();
     const bool ple_split = ple_overlap && I.ple && I.has_ple && N == 1 && n_logits <= 1 && !embd_in && I.graphs && !I.batch && !I.seg && !opt.capture && !opt.profile && !m_->stager && !I.win_req && !I.loop;
     bool ple_collected = !ple_split;
+    bool ple_traced_issue = false;   // --ple-trace printed this token's rows at the issue: its vector follows at the collect
     if (I.ple && I.has_ple) {
         bool pok = true;
         const auto tg0 = std::chrono::steady_clock::now();
@@ -662,6 +699,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             I.hash.rows(ids, 1, I.ple_ctx, I.ple_rows.data());
             I.pre_valid = false;
             if (!I.ple->issue(I.ple_rows.data())) { err = "PLE issue failed"; return false; }
+            if (I.ple_trace_left > 0) { ple_trace(I.ple_rows.data(), nullptr, 0, "one token, rows issued ahead"); ple_traced_issue = true; }
         } else {
             e_ple_gather(pok);
         }
@@ -775,6 +813,15 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             if (is_ple && !ple_collected) {   // the rows issued at the top of forward: wait for them now (the GPU is busy with the segments launched so far), upload, go on
                 const auto tg1 = std::chrono::steady_clock::now();
                 if (!I.ple->collect(I.ple_host.data(), err)) { err = "PLE collect: " + err; return false; }
+                if (ple_traced_issue) {
+                    const size_t pe = static_cast<size_t>(c.ple_dim), hw = I.hash.n_heads > 0 ? pe / static_cast<size_t>(I.hash.n_heads) : 0;
+                    const float* v0 = I.ple_host.data();
+                    const float* v1 = v0 + static_cast<size_t>(I.hash.heads_per) * hw;
+                    double n2 = 0.0;
+                    for (size_t d = 0; d < pe; ++d) n2 += static_cast<double>(v0[d]) * v0[d];
+                    if (hw >= 4) std::fprintf(stderr, "ple-trace:     vector: norm %.6f; head 0 starts %.6g %.6g %.6g %.6g; head %d starts %.6g %.6g %.6g %.6g\n", std::sqrt(n2), v0[0], v0[1], v0[2], v0[3], I.hash.heads_per, v1[0],
+                                             v1[1], v1[2], v1[3]);
+                }
                 if (!cu_ok(cudaMemcpyAsync(I.ple_emb, I.ple_host.data(), static_cast<size_t>(c.ple_dim) * sizeof(float), cudaMemcpyHostToDevice, s), "ple H2D", err)) return false;
                 g_ple_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg1).count();
                 ple_collected = true;
