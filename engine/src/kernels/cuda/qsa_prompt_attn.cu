@@ -2920,7 +2920,9 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     if (!qsa_pools_fp8(pools) && pools.k_q != nullptr && pools.v_q != nullptr && pools.k_scale != nullptr && pools.v_scale != nullptr &&
         pools.k_q4 == nullptr && pools.v_q4 == nullptr && s.head_dim == HD && s.n_head == (int64_t) G * s.n_head_kv &&
         cap > 0 && ids && steps && pools.page_table) {
-        if (const int digits = hip_dot4_digits(); digits != 0)
+        // the dot4 kernel's layout is 4 head triples = 12 query heads per KV head (Flash-Next); another group size (q4_lite: 8)
+        // would write past S.qd / S.sc and into the next KV head's rows (NaN logits on every prompt that reaches this path)
+        if (const int digits = G == 12 ? hip_dot4_digits() : 0; digits != 0)
             return launch_dot4(digits, q, pools, ids, steps, cap, s, attn, n_q, (cudaStream_t) stream);
     }
     if (!qsa_pools_fp8(pools) && pools.k_q != nullptr && pools.v_q != nullptr && pools.k_scale != nullptr && pools.v_scale != nullptr &&

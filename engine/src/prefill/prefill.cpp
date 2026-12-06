@@ -8257,7 +8257,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 if (direct) gu.tab = &tgu;
                                 if (pdirect) {
                                     gu.each = true;
-                                    gu.w_split = 640;
+                                    gu.w_split = kFF;   // the gate rows of one expert (n_ff of the compiled geometry: 640 Flash-Next, 512 q4_lite)
                                     for (int i = 0; i < ngx; ++i) { gu.w0[i] = dp_gate[i]; gu.w1[i] = dp_up[i]; }
                                 }
                                 m.mmq_ctx->run(gu, m.cs);
