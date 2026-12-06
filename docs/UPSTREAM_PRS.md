@@ -25,5 +25,8 @@ the pull request as posted.
 | [#1536](https://github.com/Niko1221/Strata/pull/1536) | @zsariboga | serve reuses a reply's own token ids on the next turn | `7a5d70c7` | the drained-tokens part is also behind `STRATA_PROMPT_REUSE=1` |
 | [#1525](https://github.com/Niko1221/Strata/pull/1525) | @sergqwer | Prefill: swiglu + q8_1 in one kernel, MoE combine + hyper-connection write fused | `7150d25e` | ported to HIP; both opt-in; the dequant part is left out |
 | [#2253](https://github.com/Niko1221/Strata/pull/2253) | @alanthinker | serve: the conversation cache's RAM gate releases the heap after each eviction and stops evicting when it cannot help | `d9465021` | as written; not measured here |
+| [#3381](https://github.com/Niko1221/Strata/pull/3381) | @Vop3p | gfx103x prompt attention without split and merge (`STRATA_PROMPT_ATTN_RDNA2=1`) | `6371df0e` | taken from the author's later tree (`Vop3p/Strata` `prod/q4dec`), so the group size follows the geometry; mode 1 only; `--kv fp8` pools refused; tried per query batch under `STRATA_KV_PF_SLOTS`; not measured here |
+| [#7519](https://github.com/Niko1221/Strata/pull/7519) (draft) | @Vop3p | Dense prompt GEMMs as W8A8 int8 on `v_dot4` (`STRATA_DENSE_I8=1`); the product kernel adapted from unixyo/rdna2-diffusion-sage-hip (MIT) | `69bf0fe5` | hooked into this tree's `keep_f16_next` Gemm; the dot instruction through `hip_compat::dp4a` so every AMD arch compiles; not measured here |
+| `Vop3p/Strata` `prod/q4dec` `6304c73a` | @Vop3p | `STRATA_HC_PERSIST=1` follows `hc_lr` (a memory fault on Qwen4-35B-A3B) | `2553681b` | the bf16 branch only |
 
 Commit ids are those of the branch at the time this file was written; `git log --grep 'PR #'` finds them after a rebase.

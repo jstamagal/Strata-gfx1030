@@ -82,10 +82,46 @@ These are choices per model and per PC; they go in the model's config.
   cards (UD-Q4_K_XL) about 16% of its decode speed.
 - No effect found on this PC: `--pool-workers` (0 to 12), `--host-core`, `STRATA_IO_THREADS`, `--pcie-frac`.
 
+## From the 2x RX 6900 XT patch stack (not measured here)
+
+[@Vop3p](https://github.com/Vop3p/Strata) tunes Strata for two RX 6900 XT cards and publishes the work as nine patches
+(`dual-6900xt-flash-next-tuning`, `patches/strata/0001` to `0009`, on upstream 0.2.10 to 0.2.17). On 2026-12-06 each
+of its 25 commits was read against this tree and applied by hand where this tree had nothing as good. Three things came
+over. All are off unless set, and none has run on a V620 yet: the numbers are the author's, on his cards.
+
+| Setting | What it does | The author's numbers (2x RX 6900 XT, Flash-Next) |
+|---|---|---|
+| `STRATA_DENSE_I8=1` with `STRATA_DENSE_I8_ROT=1`, `_ROT64=1`, `_QV2=1`, `_F32O=1`, `_UPMIX=1` | The dense prompt projections (attention, GDN, shared experts) as 8-bit weights and 8-bit activations on `v_dot4`, instead of the FP16 rocBLAS call. `_ROT` rotates both sides before rounding; without it his KL doubled. Needs the FP16 prompt path, a default here. | The GEMM 1.6x to 1.9x the tuned rocBLAS table. Prompt +7% at 4K, +12% at 16K, +15% at 32K, +18% at 128K. KL against FP16 inside his test's noise, with the rotation on. Not bitwise. |
+| `STRATA_PROMPT_ATTN_RDNA2=1` | Another prompt attention kernel: one block per query and KV head, no split and merge. It also runs on Qwen4-35B-A3B (8 query heads per KV head), where `STRATA_PA_DOT4` cannot and the split kernel runs today. | Prompt time -3.5% at 31K and 119K against the split kernel. Error against FP64 0.93x the split kernel's (`STRATA_PA_DOT4`: 1.33x). |
+| (a fix) `STRATA_HC_PERSIST=1` on Qwen4-35B-A3B | The persistent hyper-connection read assumed rows of 320 values and read past a 256-value row. | It ended his engine with a memory fault. Not on the default path here. |
+
+`STRATA_DENSE_I8_CHECK=N` compares the first N int8 products with the FP16 call and prints the error.
+`hip_prompt_attn_rdna2` (built beside the engine) times the new attention kernel and the dot4 kernel side by side on one card.
+
+Left out, with the reason:
+
+| From the patches | Why it is not here |
+|---|---|
+| Two-card data-parallel prompt read (`STRATA_DP_*`, 0001, 0005, 0007) | The second V620 sits on a x4 link (read from sysfs on 2026-12-06: x8 and x4). Each card would fetch the other card's layers over that link; this fork's notes put that cap near 2,600 tok/s, and a 36K prompt reads at about 2,700 today. Worth a new look once both cards have x8. |
+| Lazy batch slots, int8-only hyper-connection copies, VRAM ledger and calibration, elastic picture reader (0003) | They win back VRAM on 16 GB cards. The daily IQ3_S pack keeps every expert on the V620s already. A pack that does not fit (UD-Q4_K_XL) could gain a few hundred expert slots from them; that was not ported. |
+| `STRATA_HC_PERSIST_Q8` (0002) | `STRATA_HC_REQ8` with the wide int8 kernels is live here and measured (agent decode +7.5%, per-case median). |
+| `STRATA_F16_NOWIDEN` (0002) | `STRATA_PF_NOWIDEN`, a default here, covers more products. |
+| `STRATA_MMVQ_NW1` (0002) | `STRATA_MMVQ_ROW` and `STRATA_MMVQ_SET`, defaults here, are the same idea. |
+| `STRATA_EXP_TABLE` and the mode 9 expert kernels (0002, 0008) | Mode 8 is the default for every format here, with `STRATA_EXP_IQ2S` and `STRATA_EXPERT_DOWN_L`. The expert kernels were measured at 377 to 483 of the card's 512 GB/s: memory is the limit, not the sums mode 9 shortens. |
+| Six decode fusions, GDN pre-step fusion (0004, 0008) | They remove launches on the doorbell and fetch path. With every expert resident that path does not run, and a removed launch measured about 1.6 us here. |
+| Lookup windows of 8, `STRATA_PIPELINE_LOOKUP_RUN` (0008) | Already in this tree. |
+| Qwen4 geometry, tokenizer, drafter experts (0009) | Already in this tree through upstream. |
+| `STRATA_I8_Q4K_DOWN` (0009) | K-quant experts run on the MMQ kernels here (`STRATA_MMQ_KQ=1`). |
+| Switches the author marks unused (`STRATA_PROMPT_ATTN_RDNA2=2`, `STRATA_I8B_VAR`, `STRATA_MTP_PREFILL_TAIL`, ...) | Unused by their author. |
+
 ## Building
 
 `setup.sh` builds the engine for the card it finds. The HIP kernels need three patches to llama.cpp
 (`third_party/llama.cpp-patches/`); setup applies them when it unpacks llama.cpp.
+
+`tools/build_gfx1030_engines.sh` compiles every engine program of the tree for gfx1030 into `build-patch*` folders
+beside whatever is installed: the Strata engine, Qwen3.6, Inkling, the Qwen4-35B-A3B shape, the standalone
+`strata-q4-lite`, and `strata-ling32`. It installs nothing and touches no GPU.
 
 ## Not measured yet
 
