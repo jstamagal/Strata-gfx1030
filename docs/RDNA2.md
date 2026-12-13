@@ -114,6 +114,11 @@ Left out, with the reason:
 | `STRATA_I8_Q4K_DOWN` (0009) | K-quant experts run on the MMQ kernels here (`STRATA_MMQ_KQ=1`). |
 | Switches the author marks unused (`STRATA_PROMPT_ATTN_RDNA2=2`, `STRATA_I8B_VAR`, `STRATA_MTP_PREFILL_TAIL`, ...) | Unused by their author. |
 
+## Tried and dropped
+
+What was tried on these cards in October and November 2026 and did not land, with the reason for each, and the
+`parked/*` branches that hold the few pieces still worth a look: [RDNA2_DEAD_ENDS.md](RDNA2_DEAD_ENDS.md).
+
 ## Building
 
 `setup.sh` builds the engine for the card it finds. The HIP kernels need three patches to llama.cpp
