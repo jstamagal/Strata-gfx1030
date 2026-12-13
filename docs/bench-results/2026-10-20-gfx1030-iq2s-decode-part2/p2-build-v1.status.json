@@ -1,0 +1,16 @@
+{
+  "command": [
+    "env",
+    "CCACHE_DIR=/home/ronald_rump/inbox/agents/strata-cx-iq2d/cx/ccache",
+    "nice",
+    "-n",
+    "10",
+    "cmake",
+    "--build",
+    "build-hip",
+    "-j16"
+  ],
+  "queued": 1792489749.2459824,
+  "returncode": 0,
+  "finished": 1792489998.4129617
+}

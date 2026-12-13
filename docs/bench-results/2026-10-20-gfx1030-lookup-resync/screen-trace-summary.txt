@@ -1,0 +1,36 @@
+cx/screen9.trace
+0 p0=14 windows 5 sizes {1: 1, 3: 3, 2: 1} recovery []
+1 p0=23 windows 189 sizes {1: 47, 3: 108, 2: 34} recovery []
+2 p0=33 windows 153 sizes {1: 18, 3: 123, 2: 9, 8: 2, 7: 1} recovery []
+3 p0=26 windows 137 sizes {1: 37, 3: 70, 2: 30} recovery []
+4 p0=28 windows 109 sizes {1: 34, 2: 19, 3: 56} recovery []
+5 p0=33 windows 126 sizes {1: 11, 3: 104, 2: 11} recovery []
+6 p0=26 windows 158 sizes {1: 48, 3: 71, 2: 39} recovery []
+7 p0=28 windows 109 sizes {1: 35, 2: 28, 3: 46} recovery []
+8 p0=655 windows 50 sizes {1: 2, 3: 1, 2: 1, 8: 9, 9: 36, 5: 1} recovery [('RP', 35, 2, 8), ('RS', 37, 15, 8), ('RS', 38, 23, 8), ('RS', 39, 31, 8), ('RS', 40, 39, 9)]
+0:T1a0. 1:T3a2+ 2:T2a0. 3:T8a7+ 4:T8a7+ 5:T8a7+ 6:T8a7+ 7:T9a8+ 8:T9a8+ 9:T9a8+ 10:T9a8+ 11:T9a8+ 12:T9a8+ 13:T9a8+ 14:T9a8+ 15:T9a8+ 16:T9a8+ 17:T9a8+ 18:T9a8+ 19:T9a8+ 20:T9a8+ 21:T9a8+ 22:T9a8+ 23:T9a8+ 24:T9a8+ 25:T9a8+ 26:T9a8+ 27:T9a8+ 28:T9a8+ 29:T9a8+ 30:T9a8+ 31:T9a8+ 32:T9a8+ 33:T9a1! 34:T1a0! 35:T8a7+ 36:T8a7+ 37:T8a7+ 38:T8a7+ 39:T8a7+ 40:T9a8+ 41:T9a8+ 42:T9a8+ 43:T9a8+ 44:T9a8+ 45:T9a8+ 46:T9a8+ 47:T9a8+ 48:T9a8+ 49:T5a4.
+9 p0=3196 windows 15 sizes {1: 6, 2: 4, 3: 5} recovery []
+cx/screen10.trace
+0 p0=14 windows 5 sizes {1: 1, 3: 3, 2: 1} recovery []
+1 p0=23 windows 189 sizes {1: 47, 3: 108, 2: 34} recovery []
+2 p0=33 windows 153 sizes {1: 18, 3: 123, 2: 9, 8: 2, 7: 1} recovery []
+3 p0=26 windows 137 sizes {1: 37, 3: 70, 2: 30} recovery []
+4 p0=28 windows 109 sizes {1: 34, 2: 19, 3: 56} recovery []
+5 p0=33 windows 126 sizes {1: 11, 3: 104, 2: 11} recovery []
+6 p0=26 windows 158 sizes {1: 48, 3: 71, 2: 39} recovery []
+7 p0=28 windows 109 sizes {1: 35, 2: 28, 3: 46} recovery []
+8 p0=655 windows 46 sizes {1: 2, 3: 1, 2: 1, 8: 9, 10: 32, 6: 1} recovery [('RP', 32, 2, 8), ('RS', 34, 15, 8), ('RS', 35, 23, 8), ('RS', 36, 31, 8), ('RS', 37, 39, 10)]
+0:T1a0. 1:T3a2+ 2:T2a0. 3:T8a7+ 4:T8a7+ 5:T8a7+ 6:T8a7+ 7:T10a9+ 8:T10a9+ 9:T10a9+ 10:T10a9+ 11:T10a9+ 12:T10a9+ 13:T10a9+ 14:T10a9+ 15:T10a9+ 16:T10a9+ 17:T10a9+ 18:T10a9+ 19:T10a9+ 20:T10a9+ 21:T10a9+ 22:T10a9+ 23:T10a9+ 24:T10a9+ 25:T10a9+ 26:T10a9+ 27:T10a9+ 28:T10a9+ 29:T10a9+ 30:T10a5! 31:T1a0! 32:T8a7+ 33:T8a7+ 34:T8a7+ 35:T8a7+ 36:T8a7+ 37:T10a9+ 38:T10a9+ 39:T10a9+ 40:T10a9+ 41:T10a9+ 42:T10a9+ 43:T10a9+ 44:T10a9+ 45:T6a5.
+9 p0=3196 windows 15 sizes {1: 6, 2: 4, 3: 5} recovery []
+cx/screen11.trace
+0 p0=14 windows 5 sizes {1: 1, 3: 3, 2: 1} recovery []
+1 p0=23 windows 189 sizes {1: 47, 3: 108, 2: 34} recovery []
+2 p0=33 windows 153 sizes {1: 18, 3: 123, 2: 9, 8: 2, 7: 1} recovery []
+3 p0=26 windows 137 sizes {1: 37, 3: 70, 2: 30} recovery []
+4 p0=28 windows 109 sizes {1: 34, 2: 19, 3: 56} recovery []
+5 p0=33 windows 126 sizes {1: 11, 3: 104, 2: 11} recovery []
+6 p0=26 windows 158 sizes {1: 48, 3: 70, 2: 40} recovery []
+7 p0=28 windows 109 sizes {1: 35, 2: 28, 3: 46} recovery []
+8 p0=655 windows 43 sizes {1: 2, 3: 1, 2: 1, 8: 9, 11: 29, 9: 1} recovery [('RP', 30, 2, 8), ('RS', 32, 15, 8), ('RS', 33, 23, 8), ('RS', 34, 31, 8), ('RS', 35, 39, 11)]
+0:T1a0. 1:T3a2+ 2:T2a0. 3:T8a7+ 4:T8a7+ 5:T8a7+ 6:T8a7+ 7:T11a10+ 8:T11a10+ 9:T11a10+ 10:T11a10+ 11:T11a10+ 12:T11a10+ 13:T11a10+ 14:T11a10+ 15:T11a10+ 16:T11a10+ 17:T11a10+ 18:T11a10+ 19:T11a10+ 20:T11a10+ 21:T11a10+ 22:T11a10+ 23:T11a10+ 24:T11a10+ 25:T11a10+ 26:T11a10+ 27:T11a10+ 28:T11a4! 29:T1a0! 30:T8a7+ 31:T8a7+ 32:T8a7+ 33:T8a7+ 34:T8a7+ 35:T11a10+ 36:T11a10+ 37:T11a10+ 38:T11a10+ 39:T11a10+ 40:T11a10+ 41:T11a10+ 42:T9a8.
+9 p0=3196 windows 15 sizes {1: 6, 2: 4, 3: 5} recovery []

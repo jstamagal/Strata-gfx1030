@@ -1,0 +1,14 @@
+{
+  "command": [
+    "python3",
+    "tools/decode_probe.py",
+    "cx/p2-base.json",
+    "p2-base-1",
+    "--warm",
+    "--out",
+    "cx/probe"
+  ],
+  "queued": 1792490596.102242,
+  "returncode": 0,
+  "finished": 1792491338.3304403
+}

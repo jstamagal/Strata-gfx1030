@@ -4,7 +4,7 @@ Raw results and short reports from measurement runs, one folder per run, named b
 the Strata version, hardware and method of its own day, and none is a statement about a later release. Current numbers are in the
 [docs](../README.md) and the [README](../../README.md); how to measure is in [BENCHMARK_PROTOCOL.md](../BENCHMARK_PROTOCOL.md).
 
-This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 176 folders and 6 loose files, 3673 files in all.
+This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 179 folders and 6 loose files, 3826 files in all.
 
 
 ## 2026-09
@@ -159,6 +159,9 @@ This page is built by `python tools/bench_results_index.py` (`--check` fails whe
 | [2026-10-12-p40-sm61-kernels](2026-10-12-p40-sm61-kernels/) | Tesla P40 (sm_61): wide dequantization, the dense GEMMs as cublasSgemm (opt-in), expert mode 8 and a matvec table (2026-10-12) | 16 |
 | [2026-10-20-0.2.1-bench](2026-10-20-0.2.1-bench/) | First real strata bench run on the released 0.2.1 (terminal 0.2.1, engine 0.1.46 cuda12 Linux packages) | 43 |
 | [2026-10-20-0.2.1-idle-gpu](2026-10-20-0.2.1-idle-gpu/) | The idle GPUs (proposal 2507-0): what the existing switches do on NVIDIA | 15 |
+| [2026-10-20-gfx1030-iq2s-decode](2026-10-20-gfx1030-iq2s-decode/) | IQ2_S / IQ3 decode expert kernels on Radeon PRO V620 | 43 |
+| [2026-10-20-gfx1030-iq2s-decode-part2](2026-10-20-gfx1030-iq2s-decode-part2/) | Part 2: small IQ3 calls and Q2_0 down | 44 |
+| [2026-10-20-gfx1030-lookup-resync](2026-10-20-gfx1030-lookup-resync/) | Lookup resync and longer lookup windows | 64 |
 
 ## 2026-11
 
@@ -168,7 +171,7 @@ This page is built by `python tools/bench_results_index.py` (`--check` fails whe
 | [2026-11-03-stranded-lanes](2026-11-03-stranded-lanes/) | 2026-11-03: the stranded Ornith lanes (UnbiasedStrata /home/admin/work/lanes, 10-21/22), judged on 2x V620 | 31 |
 | [2026-11-03-upstream-merge-old-vs-new](2026-11-03-upstream-merge-old-vs-new/) | 2026-11-03: upstream 0.2.10 merge + tpk tensor-parallel port, serving speed on 2x V620 | 33 |
 | [2026-11-04-basalt-head](2026-11-04-basalt-head/) | (no Markdown page) | 6 |
-| [2026-11-04-basalt-lessons](2026-11-04-basalt-lessons/) | 2026-11-04: Qwen3.8-Flash-Next UD-Q4_K_XL, main strata engine, 2x V620 layer split 24 | 892 |
+| [2026-11-04-basalt-lessons](2026-11-04-basalt-lessons/) | 2026-11-04: Qwen3.8-Flash-Next UD-Q4_K_XL, main strata engine, 2x V620 layer split 24 | 894 |
 | [2026-11-04-q36-attn-rows](2026-11-04-q36-attn-rows/) | (no Markdown page) | 8 |
 | [2026-11-04-q38-rdna2-native-mmq](2026-11-04-q38-rdna2-native-mmq/) | (no Markdown page) | 316 |
 | [2026-11-04-router-mask](2026-11-04-router-mask/) | (no Markdown page) | 9 |

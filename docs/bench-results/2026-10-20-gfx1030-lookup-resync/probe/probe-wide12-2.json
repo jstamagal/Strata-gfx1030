@@ -1,0 +1,80 @@
+[
+ {
+  "arm": "T0",
+  "q": 0,
+  "tps": 166.3,
+  "gen": 400,
+  "offered": 276,
+  "accepted": 248,
+  "err": null,
+  "sha": "2d3876ac"
+ },
+ {
+  "arm": "T0",
+  "q": 1,
+  "tps": 105.5,
+  "gen": 260,
+  "offered": 170,
+  "accepted": 124,
+  "err": null,
+  "sha": "27cab669"
+ },
+ {
+  "arm": "T0",
+  "q": 2,
+  "tps": 104.6,
+  "gen": 202,
+  "offered": 131,
+  "accepted": 95,
+  "err": null,
+  "sha": "ed252d6f"
+ },
+ {
+  "arm": "T1",
+  "q": 0,
+  "tps": 161.3,
+  "gen": 320,
+  "offered": 219,
+  "accepted": 196,
+  "err": null,
+  "sha": "13062260"
+ },
+ {
+  "arm": "T1",
+  "q": 1,
+  "tps": 95.1,
+  "gen": 273,
+  "offered": 180,
+  "accepted": 116,
+  "err": null,
+  "sha": "18de6fee"
+ },
+ {
+  "arm": "T1",
+  "q": 2,
+  "tps": 100.0,
+  "gen": 196,
+  "offered": 120,
+  "accepted": 88,
+  "err": null,
+  "sha": "ee8b511b"
+ },
+ {
+  "arm": "C",
+  "q": "copy",
+  "tps": 345.2,
+  "gen": 400,
+  "offered": 374,
+  "accepted": 369,
+  "err": null,
+  "sha": "df432b4cfd5d",
+  "text": "```python\n\"\"\"A/B two engine builds or environments on one config: restart the server per arm, alternate arms over rounds.\n\n    python tools/ab_engine.py strata-q2_0.json A:exe=/path/a B:exe=/path/b,STRATA_EXP_MODE=0 [--rounds 3]\n\nAn arm is NAME:key=value,...; `exe` replaces the config's engine, `xargs` appends ';'-separated engine arguments,\nevery other key is set in the engine's environment.  Each round starts the server once per arm (the arms' order alternates), warms it up with one short\nanswer, then sends the same requests: greedy, fixed prompts, a short chat set and one long prompt.  Prints the\nserver's own timings (llama.cpp's `timings`: decode and prompt tokens per second) per request and the per-arm\nmedians.  Decode numbers move run to run (the adaptive expert tier, the OS), so compare medians over rounds.\n\"\"\"\nfrom __future__ import annotations\n\nimport argparse\nimport json\nimport os\nimport random\nimport statistics\nimport subprocess\nimport sys\nimport tempfile\nimport time\nimport urllib.request\nfrom pathlib import Path\n\nROOT = Path(__file__).resolve().parents[1]\nQUESTIONS = (\n    \"Write a Python function that merges two sorted lists into one sorted list, with a docstring and two tests.\",\n    \"Explain in two paragraphs how a refrigerator moves heat from inside to outside.\",\n    \"List ten practical tips for learning a new language as an adult, one sentence each.\",\n)\n\n\ndef long_prompt(words: int) -> str:\n    rng = random.Random(7)\n    vocab = (\"river stone market lantern copper winter garden signal harbor needle orbit velvet canyon ember \"\n             \"ledger quartz meadow anchor violet thunder\").split()\n    body = \" \"."
+ },
+ {
+  "arm": "P",
+  "q": "4K",
+  "tps": 1811.0,
+  "gen": 3197,
+  "err": null
+ }
+]

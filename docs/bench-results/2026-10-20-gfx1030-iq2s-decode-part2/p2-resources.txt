@@ -1,0 +1,15 @@
+.name:           _ZN6strata7kernels12_GLOBAL__N_121decode_down_q2_kernelILi8EEEvPKyPKiS6_S6_PK10block_q8_1NS0_18NativeExpertLayoutEPf
+.group_segment_fixed_size: 1024
+.vgpr_count:     155
+.sgpr_count:     31
+.private_segment_fixed_size: 0
+.vgpr_spill_count: 0
+.sgpr_spill_count: 0
+
+.name:           _ZN6strata7kernels12_GLOBAL__N_117s26_down_l_kernelILb1ELi4ELb0ELb1ELi0ELi42EEEvPKyPKiS6_S6_PK10block_q8_1NS0_18NativeExpertLayoutEPf
+.group_segment_fixed_size: 2880
+.vgpr_count:     95
+.sgpr_count:     34
+.private_segment_fixed_size: 0
+.vgpr_spill_count: 0
+.sgpr_spill_count: 0

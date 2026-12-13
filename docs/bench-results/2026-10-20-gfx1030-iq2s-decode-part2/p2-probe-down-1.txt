@@ -1,0 +1,1 @@
+p2-down-1                                    | T0  168.0  106.5  105.6 pooled  128.0 kept 80% gen 400/260/202 sha 2d3827caed25 | T1  163.0   95.7  100.9 pooled  116.7 kept 76% gen 320/273/196 sha 130618deee8b | prompt 3197 tok  1781.7 | copy  352.9 gen 400 kept 98% | serial n

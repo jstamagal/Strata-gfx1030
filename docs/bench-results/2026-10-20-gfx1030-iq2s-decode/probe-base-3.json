@@ -1,0 +1,78 @@
+[
+ {
+  "arm": "T0",
+  "q": 0,
+  "tps": 166.4,
+  "gen": 400,
+  "offered": 276,
+  "accepted": 248,
+  "err": null,
+  "sha": "2d3876ac"
+ },
+ {
+  "arm": "T0",
+  "q": 1,
+  "tps": 105.5,
+  "gen": 260,
+  "offered": 170,
+  "accepted": 124,
+  "err": null,
+  "sha": "27cab669"
+ },
+ {
+  "arm": "T0",
+  "q": 2,
+  "tps": 104.6,
+  "gen": 202,
+  "offered": 131,
+  "accepted": 95,
+  "err": null,
+  "sha": "ed252d6f"
+ },
+ {
+  "arm": "T1",
+  "q": 0,
+  "tps": 161.3,
+  "gen": 320,
+  "offered": 219,
+  "accepted": 196,
+  "err": null,
+  "sha": "13062260"
+ },
+ {
+  "arm": "T1",
+  "q": 1,
+  "tps": 95.2,
+  "gen": 273,
+  "offered": 180,
+  "accepted": 116,
+  "err": null,
+  "sha": "18de6fee"
+ },
+ {
+  "arm": "T1",
+  "q": 2,
+  "tps": 100.0,
+  "gen": 196,
+  "offered": 120,
+  "accepted": 88,
+  "err": null,
+  "sha": "ee8b511b"
+ },
+ {
+  "arm": "C",
+  "q": "copy",
+  "tps": 345.9,
+  "gen": 400,
+  "offered": 349,
+  "accepted": 344,
+  "err": null
+ },
+ {
+  "arm": "P",
+  "q": "4K",
+  "tps": 1794.5,
+  "gen": 3197,
+  "err": null
+ }
+]

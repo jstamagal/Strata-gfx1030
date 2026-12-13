@@ -270,7 +270,7 @@ Measured caveats on THIS engine:
 | Benchmark harness | `~/inbox/agents/claude/strata-ab/`: `agab2.sh` (agent/edit prompts), `pab2.sh` (long prompt), `ab2.sh` (frozen essays); per-arm logs and traces in `ab/<arm>/`; window scripts and their outputs in `staging/`, window readouts in `window<name>.out` |
 | Load state and stage medians | `strata-ab/staging/trace_t1.py --json <arm dir>` (pipeline hit/miss, per-T stage medians) |
 | Harness configs | windows run a copy of the live config; `strata-ab/qwen-iq3s.json` is the older harness copy (old `rt` drafter) |
-| Prompt sets | agent: `~/inbox/agents/claude/strata-q38-dflash2/bench/results/2026-11-04-dflash2-agent-prompts.json`; edit24: `~/inbox/agents/claude/mtpq/prompts/edit24.json`; 3-case edits `strata-ab/edit-prompts.json`; long: `strata-ab/long-prompt.json` (36K), `long-prompt-110k.json` (118K) |
+| Prompt sets | agent: `docs/bench-results/2026-11-04-basalt-lessons/prompts/agent-prompts.json`; edit24: `docs/bench-results/2026-11-04-basalt-lessons/prompts/edit24.json` (both copied into the tree on 2026-12-12; the scratch copy of the agent set is gone); 3-case edits `strata-ab/edit-prompts.json`; long: `strata-ab/long-prompt.json` (36K), `long-prompt-110k.json` (118K) |
 | Branch lanes | `~/inbox/agents/claude/strata-q38-<lane>/` worktrees, each with `REPORT.md` |
 | T=1 kernel timeline | `strata-ab/ab/t1_analysis/`; counter window prep in `~/inbox/agents/claude/t1-timeline/` |
 | Fault evidence | kernel log (`journalctl -k`, 11-05 08:13, 11:14, 11:23, 12:19, 14:33); truncated GPU cores `~/Strata_donttouch/gpucore.*.gpu` moved to `~/inbox/agents/claude/trash/2026-11-05/` |

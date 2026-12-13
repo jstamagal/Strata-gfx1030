@@ -1,0 +1,14 @@
+{
+  "command": [
+    "env",
+    "STRATA_EXP_MODE=8",
+    "STRATA_EXPERT_DOWN_L=1",
+    "STRATA_TSUM=1",
+    "STRATA_EXP_IQ2S=1",
+    "STRATA_EXP_DOWN=1",
+    "cx/hip_decode_expert_lab-p2-v2"
+  ],
+  "queued": 1792490546.4265456,
+  "returncode": 0,
+  "finished": 1792491281.9221675
+}

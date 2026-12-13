@@ -1,0 +1,13 @@
+Test project /home/ronald_rump/inbox/agents/strata-cx-resync/build-hip
+    Start 66: mmvf_rows_parity
+1/4 Test #66: mmvf_rows_parity .................   Passed    1.60 sec
+    Start 67: mmvf_plain_parity
+2/4 Test #67: mmvf_plain_parity ................   Passed    1.55 sec
+    Start 69: gr_parity
+3/4 Test #69: gr_parity ........................   Passed    0.18 sec
+    Start 81: native_multi_parity
+4/4 Test #81: native_multi_parity ..............   Passed    0.11 sec
+
+100% tests passed out of 4
+
+Total Test time (real) =   3.45 sec

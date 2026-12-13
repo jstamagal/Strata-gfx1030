@@ -1,0 +1,25 @@
+T 9 apply 0 inject 0 | old  146.3 us  fast  111.3 us | bitwise equal | hash 67c0b81e3953da51
+T 9 apply 0 inject 1 | old  147.2 us  fast  114.9 us | bitwise equal | hash cc5c34e6efabd6e4
+T 9 apply 1 inject 0 | old  151.6 us  fast  113.1 us | bitwise equal | hash 7c9e15c1af4a53c5
+T 9 apply 1 inject 1 | old  153.4 us  fast  114.2 us | bitwise equal | hash 6dac9617bca3b68a
+T 10 apply 0 inject 0 | old  152.0 us  fast  113.6 us | bitwise equal | hash 0c0e8b5cda49641f
+T 10 apply 0 inject 1 | old  155.6 us  fast  114.4 us | bitwise equal | hash 00abb0ecdd77c7bd
+T 10 apply 1 inject 0 | old  160.1 us  fast  116.2 us | bitwise equal | hash 694b56b2e677cbd0
+T 10 apply 1 inject 1 | old  163.2 us  fast  116.9 us | bitwise equal | hash c252efa9c0d8066b
+T 11 apply 0 inject 0 | old  162.7 us  fast  118.5 us | bitwise equal | hash 51ac60b3005e94c6
+T 11 apply 0 inject 1 | old  165.7 us  fast  118.9 us | bitwise equal | hash 424ba5906112e747
+T 11 apply 1 inject 0 | old  174.2 us  fast  120.4 us | bitwise equal | hash 914f6b2ff914ba7f
+T 11 apply 1 inject 1 | old  173.8 us  fast  120.7 us | bitwise equal | hash 6ad9f8d5c56563ab
+T 12 apply 0 inject 0 | old  176.8 us  fast  130.0 us | bitwise equal | hash 730724b5dd6e136c
+T 12 apply 0 inject 1 | old  180.3 us  fast  130.8 us | bitwise equal | hash b8de4342b93ff1d4
+T 12 apply 1 inject 0 | old  182.0 us  fast  133.2 us | bitwise equal | hash efaf1992f5271e0e
+T 12 apply 1 inject 1 | old  184.8 us  fast  134.4 us | bitwise equal | hash 4a4d4c60e5caf74d
+Q8 vs bf16 T 9 apply 0 | rel rms lo 0.0000 mixed 0.0009 | max |dR,dinject| 9.54e-07 | q8_1 image vs mixed rel rms 0.0055 | hash bd11a32d66c5f4d7
+Q8 vs bf16 T 9 apply 1 | rel rms lo 0.0000 mixed 0.0008 | max |dR,dinject| 9.54e-07 | q8_1 image vs mixed rel rms 0.0056 | hash 677c44b11651adb0
+Q8 vs bf16 T 10 apply 0 | rel rms lo 0.0000 mixed 0.0010 | max |dR,dinject| 9.54e-07 | q8_1 image vs mixed rel rms 0.0055 | hash 7f243b180ff741cb
+Q8 vs bf16 T 10 apply 1 | rel rms lo 0.0000 mixed 0.0008 | max |dR,dinject| 9.54e-07 | q8_1 image vs mixed rel rms 0.0056 | hash 5160c7aa12eafa01
+Q8 vs bf16 T 11 apply 0 | rel rms lo 0.0000 mixed 0.0009 | max |dR,dinject| 9.54e-07 | q8_1 image vs mixed rel rms 0.0055 | hash 4a8e056801baf97a
+Q8 vs bf16 T 11 apply 1 | rel rms lo 0.0000 mixed 0.0008 | max |dR,dinject| 9.54e-07 | q8_1 image vs mixed rel rms 0.0056 | hash 1a20ac0f881b82a1
+Q8 vs bf16 T 12 apply 0 | rel rms lo 0.0000 mixed 0.0009 | max |dR,dinject| 9.54e-07 | q8_1 image vs mixed rel rms 0.0055 | hash 68156d43756e6433
+Q8 vs bf16 T 12 apply 1 | rel rms lo 0.0000 mixed 0.0008 | max |dR,dinject| 9.54e-07 | q8_1 image vs mixed rel rms 0.0056 | hash bb1234b430ed2f6f
+fused_gr_bench: 0 differing

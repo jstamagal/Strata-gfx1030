@@ -1,0 +1,12 @@
+{
+  "command": [
+    "python3",
+    "cx/p2-guard-probe.py",
+    "base",
+    "p2-base-2",
+    "p2-probe-down-1"
+  ],
+  "queued": 1792491083.2230387,
+  "returncode": 0,
+  "finished": 1792491830.1951377
+}

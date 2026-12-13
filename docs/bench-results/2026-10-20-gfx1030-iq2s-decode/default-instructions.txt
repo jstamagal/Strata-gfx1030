@@ -1,0 +1,5 @@
+IQ type 16: 12216 bytes; 1 changed codebook-address immediate(s); all other instruction bytes identical
+IQ type 18: 13444 bytes; 1 changed codebook-address immediate(s); all other instruction bytes identical
+IQ type 21: 13564 bytes; 1 changed codebook-address immediate(s); all other instruction bytes identical
+IQ type 23: 17564 bytes; 0 changed codebook-address immediate(s); all other instruction bytes identical
+IQ type 22: 13080 bytes; 1 changed codebook-address immediate(s); all other instruction bytes identical

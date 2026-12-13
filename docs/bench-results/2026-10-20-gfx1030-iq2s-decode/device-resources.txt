@@ -1,0 +1,6 @@
+22 original: .group_segment_fixed_size: 9216; .private_segment_fixed_size: 0; .sgpr_count:     36; .vgpr_count:     134; static dot4 320
+22 final: .group_segment_fixed_size: 3136; .private_segment_fixed_size: 0; .sgpr_count:     42; .vgpr_count:     112; static dot4 160
+18 original: .group_segment_fixed_size: 2048; .private_segment_fixed_size: 0; .sgpr_count:     36; .vgpr_count:     132; static dot4 320
+18 final: .group_segment_fixed_size: 2112; .private_segment_fixed_size: 0; .sgpr_count:     36; .vgpr_count:     113; static dot4 160
+21 original: .group_segment_fixed_size: 3072; .private_segment_fixed_size: 0; .sgpr_count:     34; .vgpr_count:     148; static dot4 320
+21 final: .group_segment_fixed_size: 3136; .private_segment_fixed_size: 0; .sgpr_count:     36; .vgpr_count:     113; static dot4 160

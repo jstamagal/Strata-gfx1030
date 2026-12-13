@@ -1,0 +1,158 @@
+--- a/src/kernels/cuda/iq_kernels.cu
++++ b/src/kernels/cuda/iq_kernels.cu
+@@ -3434,0 +3435,138 @@
++#if defined(__HIPCC__)
++// Q2_0 has eight contiguous two-bit values per 16-bit word.  A 256-entry table
++// expands four values into signed bytes, replacing the generic byte-permute chain.
++struct DecodeDownQ2 {
++    __device__ static Split<42>::W load(const uint8_t* row, int kbx, int iqs, const uint32_t* grid) {
++        const block_q2_0* b = (const block_q2_0*) row + kbx;
++        Split<42>::W w;
++        w.d2 = b->d;
++        const uint16_t* qs = (const uint16_t*) b->qs + iqs * 4;
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            const uint32_t q = qs[j];
++            w.qx[j] = grid[q & 255];
++            w.qy[j] = grid[q >> 8];
++        }
++        return w;
++    }
++};
++template<bool LX, int RPW, bool SL = false, bool TS = false, int BAL = 0, int TD = 20>
++__global__ void __launch_bounds__(256) decode_down_q2_kernel(const unsigned long long* __restrict__ grp_ptr,
++                                                         const int32_t* __restrict__ grp_start,
++                                                         const int32_t* __restrict__ n_groups,
++                                                         const int32_t* __restrict__ ent_dst,
++                                                         const block_q8_1* __restrict__ hq, NativeExpertLayout L,
++                                                         float* __restrict__ out) {
++    static_assert(TD == 42);
++    __shared__ uint32_t qgrid[256];
++    uint32_t word = 0;
++#pragma unroll
++    for (int j = 0; j < 4; ++j) word |= (uint32_t) (uint8_t) (((threadIdx.x >> (2 * j)) & 3) - 1) << (8 * j);
++    qgrid[threadIdx.x] = word;
++    __syncthreads();
++    __shared__ block_q8_1 s_h[LX ? GRP_NC * S26_HMAX : 1];
++    const int g = blockIdx.y;
++    if (g >= *n_groups) return;
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    const int r0 = blockIdx.x * 8 * RPW + warp;
++    const bool live = r0 + 8 * (RPW - 1) < L.n_embd;
++    const uint8_t* blob = (const uint8_t*) grp_ptr[g];
++    const uint8_t* wr[RPW];
++#pragma unroll
++    for (int q = 0; q < RPW; ++q) wr[q] = blob + L.down_off + (size_t) (r0 + 8 * q) * L.d_row;
++    const int nb = (int) (L.n_ff / 32), hb = (int) (L.n_ff / 32);
++    const int e0 = grp_start[g], e1 = grp_start[g + 1];
++    for (int e = e0; e < e1; e += GRP_NC) {
++        const int n = min(GRP_NC, e1 - e);
++        const block_q8_1* hbase = hq;
++        int off[GRP_NC];
++        if constexpr (LX) {
++            __syncthreads();
++            for (int i = threadIdx.x; i < n * hb; i += 256) {
++                const int c = i / hb, j = i - c * hb;
++                memcpy(&s_h[c * S26_HMAX + j], &hq[(size_t) (e + c) * hb + j], sizeof(s_h[0]));
++            }
++            __syncthreads();
++#pragma unroll
++            for (int c = 0; c < GRP_NC; ++c) off[c] = min(c, n - 1) * S26_HMAX;
++            hbase = s_h;
++        } else {
++#pragma unroll
++            for (int c = 0; c < GRP_NC; ++c) off[c] = (e + min(c, n - 1)) * hb;
++        }
++        if (!live) continue;
++        float s[RPW][GRP_NC];
++#pragma unroll
++        for (int q = 0; q < RPW; ++q)
++#pragma unroll
++            for (int c = 0; c < GRP_NC; ++c) s[q][c] = 0.0f;
++        if constexpr (BAL > 0) {   // S26: 5 items per lane instead of 8 / 4, in BAL groups (loads first)
++            static_assert(TD == 20, "BAL is IQ4_NL's");
++            constexpr int NI = 2 * S26_HMAX, IT = RPW * NI / 32;
++            static_assert(RPW * NI % 32 == 0, "whole steps");
++            auto group = [&]<int G0, int... J>(std::integer_sequence<int, J...>) {
++                Split<20>::W w[sizeof...(J)];
++                int kk[sizeof...(J)];
++                bool hh[sizeof...(J)];
++                ([&] {
++                    using B = S26Bal<G0 + J, NI, RPW>;
++                    hh[J] = B::QB != B::QA && lane >= B::THR;
++                    kk[J] = B::P0 + lane - (hh[J] ? B::QB : B::QA) * NI;
++                    const uint8_t* rp = hh[J] ? wr[B::QB] : wr[B::QA];
++                    if constexpr (SL) w[J] = S26Split<20, false>::load(rp, kk[J] / 2, 2 * (kk[J] % 2));
++                    else w[J] = Split<20>::load(rp, kk[J] / 2, 2 * (kk[J] % 2));
++                }(), ...);
++                ([&] {
++                    using B = S26Bal<G0 + J, NI, RPW>;
++#pragma unroll
++                    for (int c = 0; c < GRP_NC; ++c)
++                        if (c < n) {
++                            const float v = Split<20>::apply(w[J], hbase + off[c] + kk[J] / 2, 2 * (kk[J] % 2));
++                            if (hh[J]) s[B::QB][c] += v; else s[B::QA][c] += v;
++                        }
++                }(), ...);
++            };
++            constexpr int G = (IT + BAL - 1) / BAL;
++            [&]<int... Q>(std::integer_sequence<int, Q...>) {
++                (group.template operator()<Q * G>(std::make_integer_sequence<int, (IT - Q * G < G ? IT - Q * G : G)>{}), ...);
++            }(std::make_integer_sequence<int, BAL>{});
++        } else
++        for (int k = lane; k < (nb * 32 / Fmt<TD>::qk) * Fmt<TD>::ipb; k += 32) {
++            const int kbx = k / Fmt<TD>::ipb, iqs = Fmt<TD>::step * (k % Fmt<TD>::ipb);
++            typename Split<TD>::W w[RPW];
++#pragma unroll
++            for (int q = 0; q < RPW; ++q) { if constexpr (SL && TD == 20) w[q] = S26Split<20, false>::load(wr[q], kbx, iqs); else w[q] = DecodeDownQ2::load(wr[q], kbx, iqs, qgrid); }
++#pragma unroll
++            for (int q = 0; q < RPW; ++q)
++#pragma unroll
++                for (int c = 0; c < GRP_NC; ++c)
++                    if (c < n) s[q][c] += Split<TD>::apply(w[q], hbase + off[c] + kbx * (Fmt<TD>::qk / 32), iqs);
++        }
++        if constexpr (TS) {   // S26: all RPW x GRP_NC sums in one transposed butterfly (bitwise the same sums)
++            constexpr int P = s26ts::pow2_ceil(RPW * GRP_NC);
++            float v[P];
++#pragma unroll
++            for (int j = 0; j < P; ++j) v[j] = j < RPW * GRP_NC ? s[j / GRP_NC][j % GRP_NC] : 0.0f;
++            const float sum = s26ts::tsum<P>(v, lane);
++            const int j = s26ts::tsum_token<P>(lane);
++            const int q = j / GRP_NC, c = j % GRP_NC;
++            if (lane == s26ts::tsum_lane<P>(j) && j < RPW * GRP_NC && c < n)
++                out[(size_t) ent_dst[e + c] * L.n_embd + r0 + 8 * q] = sum;
++            continue;
++        }
++#pragma unroll
++        for (int q = 0; q < RPW; ++q)
++#pragma unroll
++            for (int c = 0; c < GRP_NC; ++c)
++                if (c < n) s[q][c] = warp_sum(s[q][c]);
++#pragma unroll
++        for (int q = 0; q < RPW; ++q)
++#pragma unroll
++            for (int c = 0; c < GRP_NC; ++c)
++                if (c < n && lane == c) out[(size_t) ent_dst[e + c] * L.n_embd + r0 + 8 * q] = s[q][c];
++    }
++}
++
++
++#endif
++
+@@ -5060 +5198,4 @@
+-        if (iq2s && (L.gu_type == 22 || L.gu_type == 18 || L.gu_type == 21)) {
++        // Small entry sets favor the original IQ3 kernel on gfx1030.  Capacity is an entry
++        // count, not a token count; the measured ten-expert pack uses 10 entries/token.
++        const bool small_iq3 = L.gu_type == 18 ? cap_entries <= 10 : L.gu_type == 21 && cap_entries <= 20;
++        if (iq2s && !small_iq3 && (L.gu_type == 22 || L.gu_type == 18 || L.gu_type == 21)) {
+@@ -5161,0 +5303,10 @@
++#if defined(__HIPCC__)
++    static const bool exp_down = [] { const char* v = std::getenv("STRATA_EXP_DOWN"); return v && v[0] == '1'; }();
++    if (exp_down && L.d_type == 42 && L.n_embd == 2560 && L.n_ff == 640 &&
++        !(grid_groups > 0 && grid_groups < cap_groups)) {
++        const dim3 gdq((unsigned) (L.n_embd / 32), (unsigned) cap_groups);
++        decode_down_q2_kernel<false, 4, false, true, 0, 42><<<gdq, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
++        check("native_expert_grouped/down q2");
++        return;
++    }
++#endif

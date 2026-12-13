@@ -1,0 +1,121 @@
+Start testing: Oct 20 03:31 EDT
+----------------------------------------------------------
+66/161 Testing: mmvf_rows_parity
+66/161 Test: mmvf_rows_parity
+Command: "/home/ronald_rump/inbox/agents/strata-cx-resync/build-hip/mmvf_rows_parity"
+Directory: /home/ronald_rump/inbox/agents/strata-cx-resync/build-hip
+"mmvf_rows_parity" start time: Oct 20 03:31 EDT
+Output:
+----------------------------------------------------------
+mmvf_rows_parity: 648 cases, 2645520 values, 0 mismatches
+<end of output>
+Test time =   1.60 sec
+----------------------------------------------------------
+Test Passed.
+"mmvf_rows_parity" end time: Oct 20 03:31 EDT
+"mmvf_rows_parity" time elapsed: 00:00:01
+----------------------------------------------------------
+
+67/161 Testing: mmvf_plain_parity
+67/161 Test: mmvf_plain_parity
+Command: "/home/ronald_rump/inbox/agents/strata-cx-resync/build-hip/mmvf_rows_parity"
+Directory: /home/ronald_rump/inbox/agents/strata-cx-resync/build-hip
+"mmvf_plain_parity" start time: Oct 20 03:31 EDT
+Output:
+----------------------------------------------------------
+mmvf_rows_parity: 648 cases, 1829880 values, 0 mismatches
+<end of output>
+Test time =   1.55 sec
+----------------------------------------------------------
+Test Passed.
+"mmvf_plain_parity" end time: Oct 20 03:31 EDT
+"mmvf_plain_parity" time elapsed: 00:00:01
+----------------------------------------------------------
+
+69/161 Testing: gr_parity
+69/161 Test: gr_parity
+Command: "/home/ronald_rump/inbox/agents/strata-cx-resync/build-hip/gr_parity" "--selftest"
+Directory: /home/ronald_rump/inbox/agents/strata-cx-resync/build-hip
+"gr_parity" start time: Oct 20 03:31 EDT
+Output:
+----------------------------------------------------------
+  per-stream RMSNorm vs whole-stack        yes  (89.6091% apart, floor 5.000%)
+  /hc inside the silu vs outside           yes  (8.1439% apart, floor 5.000%)
+  SiLU on lo / sigmoid on gate, swapped    yes  (91.4869% apart, floor 5.000%)
+  mean over streams vs sum                 yes  (300.0000% apart, floor 50.000%)
+  BF16 vs FP32 activation contracts        yes  (0.1028% apart, floor 0.010%)
+
+  mixed vs reference                       worst 2.924e-08 (mean |ref| 0.2105)
+  inject vs reference                      rel 2.845e-08
+  FP32 activations vs reference: pass (mixed 7.782e-08, inject 1.138e-07)
+  restoring default activation contract: byte-identical
+  weight orientation is observable         yes (56.9% apart)
+  null w_inject writes nothing             yes
+  zero injection -> plain residual add     yes (worst rel 5.948e-08)
+  1*sigmoid vs 2*sigmoid is observable     yes (readings 50% apart, kernel within 4.36e-07)
+  every stream adds the same block output  yes (worst rel 8.733e-08)
+
+  real dims 2560/4/320 BF16 pass (mixed 8.373e-08, inject 1.986e-07)
+
+  real dims 2560/4/320 FP32 pass (mixed 1.656e-07, inject 3.281e-07)
+
+  real dims 2560/4/320 native pinned GR pass (mixed 1.706e-07, inject 1.757e-07)
+  fused GR multi parity: 8 rows
+  fused GR read + q8_1 (STRATA_QFUSE), T 1..8, direct and graph replays: pass
+  fused GR multi max-T=8 LDS launch and changing graph replay pass
+  fused GR multi parity: 9 rows
+  fused GR read + q8_1 (STRATA_QFUSE), T 1..8, direct and graph replays: pass
+  fused GR multi max-T=8 LDS launch and changing graph replay pass
+  fused GR multi parity: 12 rows
+  fused GR read + q8_1 (STRATA_QFUSE), T 1..8, direct and graph replays: pass
+  fused GR multi max-T=8 LDS launch and changing graph replay pass
+  scalar gamma 1.00000000 BF16 activation/capture pass (mixed 0.614394009, ref 0.614394009)
+  scalar final mixer BF16 pass
+  scalar gamma 1.00000000 FP32 activation/capture pass (mixed 0.614636600, ref 0.614636600)
+  scalar final mixer FP32 pass
+  scalar gamma 1.00000000 native pinned GR activation/capture pass (mixed 0.614636600, ref 0.614636600)
+  scalar final mixer native pinned GR pass
+  scalar gamma 1.00390625 BF16 activation/capture pass (mixed 0.616793990, ref 0.616793990)
+  scalar final mixer BF16 pass
+  scalar gamma 1.00390625 FP32 activation/capture pass (mixed 0.617553174, ref 0.617553174)
+  scalar final mixer FP32 pass
+  scalar gamma 1.00390625 native pinned GR activation/capture pass (mixed 0.617553174, ref 0.617553174)
+  scalar final mixer native pinned GR pass
+
+gr_read/gr_write: 0 failures
+gr_parity OK
+<end of output>
+Test time =   0.18 sec
+----------------------------------------------------------
+Test Passed.
+"gr_parity" end time: Oct 20 03:31 EDT
+"gr_parity" time elapsed: 00:00:00
+----------------------------------------------------------
+
+81/161 Testing: native_multi_parity
+81/161 Test: native_multi_parity
+Command: "/home/ronald_rump/inbox/agents/strata-cx-resync/build-hip/native_multi_parity"
+Directory: /home/ronald_rump/inbox/agents/strata-cx-resync/build-hip
+"native_multi_parity" start time: Oct 20 03:31 EDT
+Output:
+----------------------------------------------------------
+  router multi == single, random logits                bitwise (19 cases)
+  router multi == single, exact ties                   bitwise (19 cases)
+  router multi == single, NaN logits                   bitwise (19 cases)
+  router_top10 on 256 experts (non-512 fallback)       matches the host reference
+  combine k=10 + shared (float4 kernel)                bitwise (13 cases)
+  combine k=10 + shared, output misaligned             bitwise (13 cases)
+  combine k=10 without shared                          bitwise (13 cases)
+  combine k=9 + shared                                 bitwise (13 cases)
+
+native_multi: 0 failures
+native_multi_parity OK
+<end of output>
+Test time =   0.11 sec
+----------------------------------------------------------
+Test Passed.
+"native_multi_parity" end time: Oct 20 03:31 EDT
+"native_multi_parity" time elapsed: 00:00:00
+----------------------------------------------------------
+
+End testing: Oct 20 03:31 EDT

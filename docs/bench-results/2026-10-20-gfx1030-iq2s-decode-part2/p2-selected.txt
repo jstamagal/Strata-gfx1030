@@ -1,0 +1,1 @@
+v2: full 240-case q8 and output hash pass; full 80 timing rows; all 24 Q2_0 rows faster than baseline. Source and binary frozen for the four probes.

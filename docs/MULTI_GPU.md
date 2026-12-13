@@ -515,7 +515,7 @@ On 2x Radeon PRO V620 (gfx1030), the supplied IQ3_S config with a 24/24 layer sp
 and `STRATA_PL_LOOKUP_STREAK=12`, two alternating warm probe runs measured 346.20 tok/s on the copied edit
 without resync and 353.65 with it (+2.15%). Greedy/sampled chat was 126.77/115.77 and 126.80/115.77 tok/s;
 all text hashes matched. Twelve-row lookup reached 351.10 tok/s in two runs, but its mean chat rate was about
-0.2% lower than its paired baseline. Eight-row resync was faster on the copy. See the [measurement report](../cx/report.md)
+0.2% lower than its paired baseline. Eight-row resync was faster on the copy. See the [measurement report](bench-results/2026-10-20-gfx1030-lookup-resync/report.md)
 for raw results, the prompt-speed discrepancy and controlled checks, failed approaches, and untested backends.
 
 `STRATA_PL_FRESH_T` / `STRATA_PL_FRESH_MIN_P` and `STRATA_PL_GUESS_T` / `STRATA_PL_GUESS_MIN_P` (opt-in) give the

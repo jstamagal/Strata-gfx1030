@@ -1,0 +1,55 @@
+{
+  "test": "Agent/code workload on Qwen3.8-Flash-Next: DFlash2 versus MTP",
+  "generation_defaults": {"temperature": 0, "max_tokens": 1200, "seed": 101},
+  "execution": "These are synthetic benchmark tasks. Do not execute the generated code, patches or tool calls. Compare output tokens/hashes within each case, and report tokens generated and decode tok/s separately from prompt tok/s.",
+  "cases": [
+    {
+      "id": "code_async_batcher",
+      "kind": "code",
+      "messages": [
+        {"role": "system", "content": "You are implementing a focused code change. Emit only Python source, no Markdown and no explanation. Include deterministic unit tests after the implementation."},
+        {"role": "user", "content": "Implement an asyncio microbatcher for an inference server. Public API: class Batcher with __init__(self, infer, max_batch=8, wait_ms=2), async submit(self, tokens: list[int]) -> list[float], and async close(self). infer is an async callable taking list[list[int]] and returning one list[float] per request. Requirements: FIFO order among live requests; never exceed max_batch; start a batch when either max_batch is reached or wait_ms since the oldest queued request elapses; a cancelled queued request must not enter infer; cancellation after infer starts must not cancel the other requests; an infer exception reaches every still-live request in that batch and the worker survives for later batches; a mismatched result count is treated as an infer error; close drains accepted work and rejects new submits; repeated close is safe. Use asyncio.Queue, a single worker task and loop.time(), without polling sleeps. Include unittest.IsolatedAsyncioTestCase tests for order/size, a cancelled queued request, a cancelled in-flight request, error recovery, mismatched result count, and close draining. Keep the implementation compact but complete."}
+      ]
+    },
+    {
+      "id": "code_rust_committed_ring",
+      "kind": "code",
+      "messages": [
+        {"role": "system", "content": "Emit only Rust source. No Markdown or prose. Implement the types and their unit tests; use only the standard library."},
+        {"role": "user", "content": "Write a fixed-capacity committed token ring for speculative decoding. Define TokenRow { position: u64, token: u32, key: [f32; 4], value: [f32; 4] }, Snapshot { epoch: u64, next: u64 }, and Ring. Ring::new(capacity: usize) rejects zero capacity. stage(&mut self, rows: &[TokenRow]) accepts a contiguous candidate batch beginning at next, but must not alter committed rows. commit(&mut self, count: usize) commits only that prefix of the staged batch, discards the rest, and advances next by count; invalid count leaves all state unchanged. get(position) returns a row only when both absolute position and epoch match, including after wraparound. reset() increments the epoch and sets next to zero without clearing large arrays. snapshot() captures the committed cursor; restore(snapshot) refuses a different epoch and refuses rewinds exposing overwritten rows. Error cases use an enum, never panic. Include tests for prefix acceptance, complete rejection, multiple wraps, stale epochs, invalid commit atomicity, valid rewind, overwritten rewind rejection, and re-staging after rejection. Derive only what is justified and keep ownership explicit."}
+      ]
+    },
+    {
+      "id": "code_typescript_tool_dispatch",
+      "kind": "code",
+      "messages": [
+        {"role": "system", "content": "Emit TypeScript source only, without code fences or an explanation. Include table-driven tests using node:assert/strict."},
+        {"role": "user", "content": "Implement an ordered JSON-RPC 2.0 batch dispatcher for an agent's read-only tools. Input is an unknown value; methods is a Record<string, (params: unknown, signal: AbortSignal) => Promise<unknown>>. Export async function dispatch(input, methods, concurrency, signal). A request has jsonrpc exactly '2.0', a string method, optional params, and optional id that is string, finite number, or null. Missing id means notification: invoke it but emit no response. Invalid requests yield -32600 with null id; missing methods yield -32601 preserving a valid id; thrown method errors yield -32603 without leaking stack or exception text. Empty input arrays are invalid. A nonempty batch runs at most concurrency calls at once, but emitted responses follow input order. Clamp concurrency to at least one, reject non-finite values, and do not start queued calls after cancellation; represent cancellation of requests as -32800. Notifications remain silent on every error. Do not mutate the input. Add tests covering out-of-order completion, mixed notifications, invalid request shapes, unknown methods, a thrown error, a cancelled queue, empty arrays, and null ids. Avoid external packages."}
+      ]
+    },
+    {
+      "id": "json_parallel_tool_plan",
+      "kind": "tool-json",
+      "messages": [
+        {"role": "system", "content": "You are an agent planning read-only repository inspection. Return exactly one JSON object with keys tool_calls and verification. Do not execute anything. No Markdown or explanatory text. Each tool call is {id, type: 'function', function: {name, arguments}}; arguments is a JSON string, not an object. Allowed functions are read_file(path, start_line, max_lines), search_code(query, paths, regex), and run_tests(targets, environment)."},
+        {"role": "user", "content": "Plan an investigation of cancellation corrupting a speculative decoding server's cached state. Produce exactly 12 calls in dependency order, ids call_001 through call_012. Read these six files first: src/server/scheduler.py, src/server/session.py, src/decode/speculate.py, src/decode/verify.py, src/kv/ring.py, tests/test_cancel.py (start_line 1, max_lines 160 each). Then search src/server and src/decode for each of these three regexes: cancel|abort|stop, commit|rollback|truncate, epoch|generation|cursor. Then run three focused test groups: tests/test_cancel.py with PYTHONHASHSEED=0; tests/test_speculation.py and tests/test_ring.py with SPEC_FORCE_REJECT=1 and PYTHONHASHSEED=0; tests/test_prompt_cache.py with CACHE_VALIDATE=1. Add verification: an array of 12 objects, each {call_id, hypothesis, expected_evidence, next_if_missing}, with a concrete distinct hypothesis and evidence for that call. Ensure nested JSON string escaping is correct, paths match exactly, and there are no speculative claims that a call has already run."}
+      ]
+    },
+    {
+      "id": "json_patch_tool_payload",
+      "kind": "tool-json",
+      "messages": [
+        {"role": "system", "content": "Return only a JSON object suitable for an agent tool request. Schema: {tool_calls: [{id: string, name: string, arguments: object}], checks: [{name: string, assertion: string}]}. All code and unified diffs must be correctly escaped JSON strings. This is a benchmark payload; do not execute its calls."},
+        {"role": "user", "content": "Create a complete apply_patch call that adds a Python function accept_prefix(proposed, target, remaining, eos_ids) to src/decode/accept.py and unit tests to tests/test_accept.py. The function compares proposed[1:] with target starting at row zero, always counts the anchor input as consumed when remaining > 0, stops emission at the first EOS or remaining token budget, returns (consumed_count, emitted_tokens, finish_reason), and must never emit an unverified proposal or consume a rejected suffix. target holds the verifier's selected token for every candidate input row; emitted tokens must come only from target. Empty target or remaining <= 0 returns (0, [], 'length'). Include tests for full acceptance with bonus, rejection at each of the first three draft positions, zero budget, budget one, EOS in the first selected row, EOS after an accepted draft, an EOS only in a rejected proposal, and a short target. Follow with three run_tests tool calls: focused tests, the prompt-cache tests with FORCE_REJECT_EVERY=2, and a deterministic replay test with PYTHONHASHSEED=0. Provide at least eight concrete checks of index alignment, verified-only emission, budget, EOS handling and replay. Use one valid unified diff string with *** Begin Patch and *** End Patch markers inside the first call's patch argument."}
+      ]
+    },
+    {
+      "id": "json_multi_tool_result_merge",
+      "kind": "tool-json",
+      "messages": [
+        {"role": "system", "content": "You are consolidating tool results for an engineering agent. Emit only valid JSON with keys findings, next_tool_calls and invariants. Do not claim to execute anything. Preserve exact paths, ids and numeric values."},
+        {"role": "user", "content": "Tool results from a synthetic scheduler audit: search_01 found src/server/session.py reset_state at startup and on slot release; search_02 found src/decode/verify.py commits keep rows but src/decode/draft.py advances its cursor by the whole proposed batch; read_03 found src/kv/ring.py indexes slots by position modulo 2064 and checks a uint64 epoch tag; test_04 reports test_cancel_after_launch passed 10/10, test_reject_prefix failed 3/10, test_resume_after_wrap failed 2/10; trace_05 contains request R17: proposed_rows=6, accepted_drafts=1, consumed_inputs=2, target_cursor=4098, draft_cursor=4102, cancellation=false; request R18: proposed_rows=4, accepted_drafts=0, consumed_inputs=1, target_cursor=4099, draft_cursor=4106, cancellation=true. Produce six findings, each with id, severity, evidence_ids, observed_facts (an array), hypothesis, confidence in [0,1], and one falsification_test. Clearly separate observations from inferences. Produce eight next_tool_calls in order, each with id, name, arguments and depends_on, using only read_file, search_code, or run_tests. Add ten explicit invariants with an expression, rationale and regression_test. Focus on accepted-prefix accounting, cancellation lifetime, cursor alignment, epoch isolation, ring wrap, and prompt-cache resume. Do not invent additional tool measurements."}
+      ]
+    }
+  ]
+}

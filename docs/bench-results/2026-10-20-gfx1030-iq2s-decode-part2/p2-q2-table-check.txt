@@ -1,0 +1,1 @@
+All 65,536 Q2_0 packed 16-bit words: table expansion matches original byte-permute chain for both 32-bit output words. CPU integer check; GPU hash validation is separate.

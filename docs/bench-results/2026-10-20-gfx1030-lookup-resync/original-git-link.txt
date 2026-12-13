@@ -1,0 +1,1 @@
+gitdir: /home/ronald_rump/Strata_donttouch/.git/worktrees/strata-cx-resync
