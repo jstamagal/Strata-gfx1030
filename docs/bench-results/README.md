@@ -4,7 +4,7 @@ Raw results and short reports from measurement runs, one folder per run, named b
 the Strata version, hardware and method of its own day, and none is a statement about a later release. Current numbers are in the
 [docs](../README.md) and the [README](../../README.md); how to measure is in [BENCHMARK_PROTOCOL.md](../BENCHMARK_PROTOCOL.md).
 
-This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 165 folders and 3 loose files, 2300 files in all.
+This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 176 folders and 6 loose files, 3673 files in all.
 
 
 ## 2026-09
@@ -111,6 +111,7 @@ This page is built by `python tools/bench_results_index.py` (`--check` fails whe
 | [2026-10-06-community-rtxpro-v0140](2026-10-06-community-rtxpro-v0140/) | Community results: Strata 0.1.39 versus 0.1.40 on RTX PRO 6000 | 8 |
 | [2026-10-06-community-rx-6800m](2026-10-06-community-rx-6800m/) | Community benchmark on AMD Radeon RX 6800M (gfx1031) | 12 |
 | [2026-10-06-community-rx-7900-xtx](2026-10-06-community-rx-7900-xtx/) | Community benchmark on RX 7900 XTX (Windows 11) | 4 |
+| [2026-10-06-hc-req8](2026-10-06-hc-req8/) | STRATA_HC_REQ8 - measured | 3 |
 | [2026-10-06-llamacpp-0.6.0](2026-10-06-llamacpp-0.6.0/) | Strata vs llama.cpp v0.6.0 head-to-head (2026-10-06) | 25 |
 | [2026-10-06-q8-prefill8192-rtxpro](2026-10-06-q8-prefill8192-rtxpro/) | Q8 prefill: 6.7x faster with 8,192-token chunks | 6 |
 | [2026-10-07-community-2x-rtx-4000](2026-10-07-community-2x-rtx-4000/) | Community benchmark: 2x NVIDIA Quadro RTX 4000 8 GB, Xeon E5-2620 v3, 64 GB RAM | 1 |
@@ -163,6 +164,14 @@ This page is built by `python tools/bench_results_index.py` (`--check` fails whe
 
 | Folder | What | Files |
 | --- | --- | ---: |
+| [2026-11-03-q36-snapshot](2026-11-03-q36-snapshot/) | (no Markdown page) | 2 |
+| [2026-11-03-stranded-lanes](2026-11-03-stranded-lanes/) | 2026-11-03: the stranded Ornith lanes (UnbiasedStrata /home/admin/work/lanes, 10-21/22), judged on 2x V620 | 31 |
+| [2026-11-03-upstream-merge-old-vs-new](2026-11-03-upstream-merge-old-vs-new/) | 2026-11-03: upstream 0.2.10 merge + tpk tensor-parallel port, serving speed on 2x V620 | 33 |
+| [2026-11-04-basalt-head](2026-11-04-basalt-head/) | (no Markdown page) | 6 |
+| [2026-11-04-basalt-lessons](2026-11-04-basalt-lessons/) | 2026-11-04: Qwen3.8-Flash-Next UD-Q4_K_XL, main strata engine, 2x V620 layer split 24 | 892 |
+| [2026-11-04-q36-attn-rows](2026-11-04-q36-attn-rows/) | (no Markdown page) | 8 |
+| [2026-11-04-q38-rdna2-native-mmq](2026-11-04-q38-rdna2-native-mmq/) | (no Markdown page) | 316 |
+| [2026-11-04-router-mask](2026-11-04-router-mask/) | (no Markdown page) | 9 |
 | [2026-11-07-community-rtx-4060-ti-plus-rtx-3090-ud-q5-k-xl](2026-11-07-community-rtx-4060-ti-plus-rtx-3090-ud-q5-k-xl/) | Community benchmark on NVIDIA GeForce RTX 4060 Ti + NVIDIA GeForce RTX 3090 | 3 |
 | [2026-11-14-rdna2-pcie-auto](2026-11-14-rdna2-pcie-auto/) | PcieAuto on gfx103x: the decode miss split from the CPU pool's speed (#4007) | 3 |
 | [2026-11-20-q36-kv-precision](2026-11-20-q36-kv-precision/) | q36 --kv fp32/fp16/fp8/fp4 — memory width for the K/V cache | 1 |
@@ -173,6 +182,8 @@ This page is built by `python tools/bench_results_index.py` (`--check` fails whe
 | [2026-11-23-standard-rx-9070-xt-3900x-0e6041d3](2026-11-23-standard-rx-9070-xt-3900x-0e6041d3/) | Strata standard benchmark: AMD Radeon | 8 |
 | [2026-11-23-standard-rx-9070-xt-3900x-1e463ce6](2026-11-23-standard-rx-9070-xt-3900x-1e463ce6/) | Strata standard benchmark: AMD Radeon | 8 |
 | [2026-11-23-standard-rx-9070-xt-3900x-bbb73d60](2026-11-23-standard-rx-9070-xt-3900x-bbb73d60/) | Strata standard benchmark: AMD Radeon | 8 |
+| [2026-11-23-upstream-sync-ab](2026-11-23-upstream-sync-ab/) | Upstream sync 11-23: old fork build vs merged build (2x Radeon PRO V620, gfx1030) | 48 |
+| [2026-11-29-rdna2-standard-2x-v620](2026-11-29-rdna2-standard-2x-v620/) | 2x Radeon PRO V620 (gfx1030): three strata bench run standard-v1 runs, fork engine 0.1.66 (2026-11-29) | 22 |
 
 ## 2026-12
 
@@ -196,6 +207,9 @@ This page is built by `python tools/bench_results_index.py` (`--check` fails whe
 
 | File |
 | --- |
+| [2026-11-04-basalt38-read-ahead-chunks.csv](2026-11-04-basalt38-read-ahead-chunks.csv) |
+| [2026-11-04-basalt38-read-ahead.csv](2026-11-04-basalt38-read-ahead.csv) |
+| [2026-11-04-basalt38-validation.json](2026-11-04-basalt38-validation.json) |
 | [COMMUNITY.md](COMMUNITY.md) |
 | [exchange-rotation-ab.json](exchange-rotation-ab.json) |
 | [exchange-rotation-token-ids.json](exchange-rotation-token-ids.json) |
